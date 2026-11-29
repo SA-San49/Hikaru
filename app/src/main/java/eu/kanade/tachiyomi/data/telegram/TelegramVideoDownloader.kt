@@ -366,7 +366,7 @@ object TelegramVideoDownloader {
             id = syntheticId,
             source = stableNegativeId("src:$safeChannel"),
             url = "$DIRECT_URL_PREFIX$key",
-            title = safeChannel,
+            ogTitle = safeChannel,
         )
         val episode = Episode.create().copy(
             id = syntheticId,

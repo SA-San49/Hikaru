@@ -110,7 +110,7 @@ class DownloadQueueEtaEstimatorTest {
         etaSeconds: Long?,
     ): Download {
         val source = mockk<HttpSource>(relaxed = true)
-        val anime = Anime.create().copy(id = 1L, title = "Test")
+        val anime = Anime.create().copy(id = 1L, ogTitle = "Test")
         val episode = Episode.create().copy(id = 1L, animeId = 1L, name = "Ep 1")
         return Download(source, anime, episode).apply {
             this.status = status
