@@ -6,6 +6,7 @@ import android.net.Uri
 import eu.kanade.domain.telegram.TelegramPreferences
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -63,6 +64,13 @@ class TelegramCatalogueSource(
     private val telegramPrefs: TelegramPreferences by lazy { Injekt.get() }
     private val mergedUrlOverrides = ConcurrentHashMap<String, String>()
     private val keepCacheOnNextRefresh = AtomicBoolean(false)
+    private val sourcePrefs by lazy { getSourcePreferences() }
+
+    private fun isAutoGroupingEnabled(): Boolean =
+        sourcePrefs.getBoolean(PREF_AUTO_GROUPING, true)
+
+    private fun useOriginalFileNameForEpisodes(): Boolean =
+        sourcePrefs.getBoolean(PREF_USE_ORIGINAL_FILENAME, false)
 
     @Volatile
     private var lastMoreAvailable: Boolean = false
@@ -109,6 +117,20 @@ class TelegramCatalogueSource(
             value = DEFAULT_QUALITY
             summary = "%s"
         }.also(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_AUTO_GROUPING
+            title = "Auto grouping"
+            summary = "Automatically group related episodes into one series"
+            setDefaultValue(true)
+        }.also(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_USE_ORIGINAL_FILENAME
+            title = "Use original file name at episode list"
+            summary = "Show original Telegram file or video name instead of Episode numbers"
+            setDefaultValue(false)
+        }.also(screen::addPreference)
     }
 
     fun preferredQuality(): String = DEFAULT_QUALITY
@@ -152,7 +174,7 @@ class TelegramCatalogueSource(
                 seenSeriesKeys.clear()
                 seriesCache.clear()
                 val grouped = applyUserMerges(
-                    TelegramAnimeParser.groupVideosAndPosters(
+                    buildCatalogueGroups(
                         videos = collectedVideos.values.toList(),
                         images = collectedImages.values.toList(),
                     ),
@@ -204,7 +226,7 @@ class TelegramCatalogueSource(
                 batch.images.forEach { collectedImages[it.messageId] = it }
 
                 val grouped = applyUserMerges(
-                    TelegramAnimeParser.groupVideosAndPosters(
+                    buildCatalogueGroups(
                         videos = collectedVideos.values.toList(),
                         images = collectedImages.values.toList(),
                     ),
@@ -278,7 +300,7 @@ class TelegramCatalogueSource(
                     list.forEach { collectedImages[it.messageId] = it }
                 }
             }
-            val grouped = applyUserMerges(TelegramAnimeParser.groupVideosAndPosters(validVideos, images))
+            val grouped = applyUserMerges(buildCatalogueGroups(validVideos, images))
             val resolved = resolveMissingPosters(chatId, grouped)
             val items = resolved.map { seriesToSAnime(chatId, it) }
             return AnimesPage(items, !res.exhausted && res.nextCursor != 0L && items.isNotEmpty())
@@ -417,11 +439,25 @@ class TelegramCatalogueSource(
 
             var cachedSeries = seriesCache[groupKey]
             for (k in allMatchKeys) {
-                seriesCache[k]?.videos?.forEach { pv ->
-                    if (isValidEpisodeVideo(pv.video) && pv.video.messageId !in excludedIds) {
-                        merged[pv.video.messageId] = pv
+                if (k.startsWith(ITEM_KEY_PREFIX)) {
+                    val mid = k.removePrefix(ITEM_KEY_PREFIX).toLongOrNull()
+                    if (mid != null && mid !in excludedIds) {
+                        val v = collectedVideos[mid]
+                            ?: if (chatId != 0L && Td.ensureReady(appContext)) Td.chatVideoById(chatId, mid) else null
+                        if (v != null && isValidEpisodeVideo(v)) {
+                            merged[v.messageId] = TelegramAnimeParser.ParsedVideo(v, TelegramAnimeParser.parseVideo(v))
+                        }
+                    }
+                } else {
+                    seriesCache[k]?.videos?.forEach { pv ->
+                        if (isValidEpisodeVideo(pv.video) && pv.video.messageId !in excludedIds) {
+                            merged[pv.video.messageId] = pv
+                        }
                     }
                 }
+            }
+            if (allMatchKeys.all { it.startsWith(ITEM_KEY_PREFIX) } && merged.isNotEmpty()) {
+                return buildEpisodeListFromParsed(merged.values.toList(), mergeRule)
             }
             val coldStart = merged.isEmpty()
 
@@ -578,9 +614,10 @@ class TelegramCatalogueSource(
             return postVideos.mapIndexed { idx, v ->
                 val parsed = TelegramAnimeParser.parseVideo(v)
                 val epNum = parsed.episodeNumber ?: (idx + 1).toFloat()
+                val epDisplay = resolveEpisodeDisplayName(v, parsed.episodeLabel)
                 SEpisode.create().apply {
-                    url = buildTdItemUrl(v)
-                    name = parsed.episodeLabel
+                    url = buildTdItemUrl(v, parsed, epDisplay)
+                    name = epDisplay
                     episode_number = epNum
                     date_upload = v.date.toLong() * 1000L
                     scanlator = listOfNotNull(
@@ -596,8 +633,9 @@ class TelegramCatalogueSource(
         val height = single?.height ?: (uri.getQueryParameter("h")?.toIntOrNull() ?: 0)
         val size = single?.size ?: (uri.getQueryParameter("size")?.toLongOrNull() ?: 0L)
         val dateSec = single?.date?.toLong() ?: (uri.getQueryParameter("date")?.toLongOrNull() ?: 0L)
-        val epTitle = single?.let { TelegramAnimeParser.parseVideo(it).episodeLabel }
+        val rawEpTitle = single?.let { TelegramAnimeParser.parseVideo(it).episodeLabel }
             ?: uri.getQueryParameter("title").orEmpty().ifBlank { anime.title }
+        val epTitle = if (single != null) resolveEpisodeDisplayName(single, rawEpTitle) else rawEpTitle
         return listOf(
             SEpisode.create().apply {
                 url = single?.let { buildTdItemUrl(it) } ?: anime.url
@@ -1145,25 +1183,36 @@ class TelegramCatalogueSource(
                 )
             }
             if (excludedVideos.isNotEmpty()) {
-                val splitByKey = excludedVideos.groupBy { it.parsed.groupKey }
-                for ((origKey, splitList) in splitByKey) {
+                val splitBuckets: List<Pair<String, List<TelegramAnimeParser.ParsedVideo>>> =
+                    if (rule.memberKeys.isEmpty()) {
+                        excludedVideos.map { it.parsed.groupKey to listOf(it) }
+                    } else {
+                        excludedVideos.groupBy { it.parsed.groupKey }.entries.map { it.key to it.value }
+                    }
+                for ((origKey, splitList) in splitBuckets) {
                     val sortedSplit = splitList.sortedWith(TelegramAnimeParser.EPISODE_SORT_COMPARATOR)
                     val firstParsed = sortedSplit.first().parsed
                     val splitKey = "unmerged:$origKey:${sortedSplit.first().video.messageId}"
                     val umsgCsv = sortedSplit.joinToString(",") { it.video.messageId.toString() }
                     val splitChatId = sortedSplit.first().video.chatId
+                    val unmergedDisplay = if (rule.memberKeys.isEmpty()) {
+                        val epTag = firstParsed.episodeLabel.takeIf { it.isNotBlank() }
+                        if (epTag != null) "${firstParsed.seriesTitle} • $epTag" else firstParsed.displayTitle
+                    } else {
+                        firstParsed.displayTitle
+                    }
                     mergedUrlOverrides[splitKey] = "/tg/series?chat=$splitChatId" +
                         "&key=${Uri.encode(origKey)}" +
                         "&unmerged=1&umsg=${Uri.encode(umsgCsv)}" +
                         "&title=${Uri.encode(firstParsed.seriesTitle)}" +
-                        "&disp=${Uri.encode(firstParsed.displayTitle)}" +
+                        "&disp=${Uri.encode(unmergedDisplay)}" +
                         "&season=${firstParsed.effectiveSeason}" +
                         "&rawSeason=${firstParsed.rawSeason}" +
                         "&final=${firstParsed.isFinalSeason}" +
                         "&kind=${firstParsed.kind.name}"
                     out += TelegramAnimeParser.GroupedSeries(
                         groupKey = splitKey,
-                        displayTitle = firstParsed.displayTitle,
+                        displayTitle = unmergedDisplay,
                         seriesTitle = firstParsed.seriesTitle,
                         baseKey = firstParsed.baseKey,
                         rawSeason = firstParsed.rawSeason,
@@ -1276,9 +1325,10 @@ class TelegramCatalogueSource(
                 resTag?.let(::add)
                 if (v.size > 0L) add(formatBytes(v.size))
             }
+            val epDisplay = resolveEpisodeDisplayName(v, item.epLabel)
             SEpisode.create().apply {
-                url = buildTdItemUrl(v, parsed, item.epLabel)
-                name = item.epLabel
+                url = buildTdItemUrl(v, parsed, epDisplay)
+                name = epDisplay
                 episode_number = item.epNum
                 date_upload = v.date.toLong() * 1000L
                 scanlator = metaParts.joinToString(" • ").ifBlank { entry.title }
@@ -1324,6 +1374,54 @@ class TelegramCatalogueSource(
         return null
     }
 
+
+    private fun resolveEpisodeDisplayName(v: Td.ChatVideo, defaultLabel: String): String {
+        if (!useOriginalFileNameForEpisodes()) return defaultLabel
+        return v.fileName.trim()
+            .ifBlank { v.title.trim() }
+            .ifBlank { defaultLabel }
+    }
+
+    private fun buildCatalogueGroups(
+        videos: List<Td.ChatVideo>,
+        images: List<Td.ChatImage>,
+    ): List<TelegramAnimeParser.GroupedSeries> {
+        val autoGrouped = TelegramAnimeParser.groupVideosAndPosters(videos = videos, images = images)
+        if (isAutoGroupingEnabled()) return autoGrouped
+
+        val posterByGroupKey = autoGrouped.associateBy { it.groupKey }
+        return videos
+            .sortedByDescending { it.messageId }
+            .map { video ->
+                val parsed = TelegramAnimeParser.parseVideo(video)
+                val ownerGroup = posterByGroupKey[parsed.groupKey]
+                val itemKey = "$ITEM_KEY_PREFIX${video.messageId}"
+                val rawDisplay = TelegramAnimeParser.bestRawName(video.fileName, video.caption, video.title)
+                    .trim()
+                    .ifBlank { parsed.displayTitle }
+                TelegramAnimeParser.GroupedSeries(
+                    groupKey = itemKey,
+                    displayTitle = rawDisplay,
+                    seriesTitle = parsed.seriesTitle.ifBlank { rawDisplay },
+                    baseKey = parsed.baseKey,
+                    rawSeason = parsed.rawSeason,
+                    effectiveSeason = parsed.effectiveSeason,
+                    kind = parsed.kind,
+                    videos = listOf(TelegramAnimeParser.ParsedVideo(video, parsed)),
+                    posterFileId = ownerGroup?.posterFileId ?: 0,
+                    posterFallbackThumb = video.thumb ?: ownerGroup?.posterFallbackThumb,
+                    latestMessageId = video.messageId,
+                    latestDate = video.date,
+                    earliestMessageId = video.messageId,
+                    aliasKeys = setOf(itemKey),
+                    hasRealPoster = ownerGroup?.hasRealPoster == true,
+                    posterChatId = ownerGroup?.posterChatId ?: 0L,
+                    posterMessageId = ownerGroup?.posterMessageId ?: 0L,
+                    isFinalSeason = parsed.isFinalSeason,
+                )
+            }
+    }
+
     companion object {
         private const val PAGE_LIMIT = 40
         private const val CATALOGUE_SCAN_MESSAGES = 200
@@ -1337,6 +1435,9 @@ class TelegramCatalogueSource(
         private const val MIN_ANIMATION_SECS = 3
         private const val MIN_ANIMATION_BYTES = 2L * 1024L * 1024L
         private const val PREF_PREFERRED_QUALITY = "preferred_quality"
+        private const val PREF_AUTO_GROUPING = "tg_auto_grouping"
+        private const val PREF_USE_ORIGINAL_FILENAME = "tg_use_original_filename"
         private const val DEFAULT_QUALITY = "original"
+        private const val ITEM_KEY_PREFIX = "item:"
     }
 }

@@ -116,29 +116,43 @@ object TelegramSeriesMergeStore {
         seriesKey: String,
         messageIds: Set<Long>,
         unmergedMemberKeys: Set<String> = emptySet(),
+        seriesTitle: String = "",
+        seriesUrl: String = "",
     ): Boolean {
         if (seriesKey.isBlank() || messageIds.isEmpty()) return false
         val currentAll = getOrParse(prefs.mergedSeries().get()).toMutableMap()
         val currentForSource = currentAll[sourceId].orEmpty()
-        val rule = currentForSource.firstOrNull {
+        val existingRule = currentForSource.firstOrNull {
             it.targetKey == seriesKey || seriesKey in it.memberKeys
-        } ?: return false
-
-        val dropKeys = unmergedMemberKeys.filterTo(HashSet()) { it != rule.targetKey }
-        val remainingMembers = rule.memberKeys.filterNot { it in dropKeys }
-        val remainingOrder = rule.orderedKeys.filterNot { it in dropKeys }
-        val updatedExcluded = (rule.excludedMessageIds + messageIds).toSet()
-
-        val dissolve = remainingMembers.isEmpty() && dropKeys.isNotEmpty()
-        val nextRules = if (dissolve) {
-            currentForSource.filterNot { it == rule }
-        } else {
-            val updatedRule = rule.copy(
-                memberKeys = remainingMembers,
-                orderedKeys = remainingOrder.ifEmpty { listOf(rule.targetKey) + remainingMembers },
-                excludedMessageIds = updatedExcluded,
+        }
+        val nextRules = if (existingRule == null) {
+            val autoUnmergeRule = MergedSeriesRule(
+                targetKey = seriesKey,
+                targetTitle = seriesTitle.ifBlank { seriesKey },
+                targetUrl = seriesUrl,
+                memberKeys = emptyList(),
+                memberTitles = emptyList(),
+                orderedKeys = listOf(seriesKey),
+                excludedMessageIds = messageIds.toSet(),
             )
-            currentForSource.map { if (it == rule) updatedRule else it }
+            currentForSource + autoUnmergeRule
+        } else {
+            val dropKeys = unmergedMemberKeys.filterTo(HashSet()) { it != existingRule.targetKey }
+            val remainingMembers = existingRule.memberKeys.filterNot { it in dropKeys }
+            val remainingOrder = existingRule.orderedKeys.filterNot { it in dropKeys }
+            val updatedExcluded = (existingRule.excludedMessageIds + messageIds).toSet()
+
+            val dissolve = remainingMembers.isEmpty() && dropKeys.isNotEmpty()
+            if (dissolve) {
+                currentForSource.filterNot { it == existingRule }
+            } else {
+                val updatedRule = existingRule.copy(
+                    memberKeys = remainingMembers,
+                    orderedKeys = remainingOrder.ifEmpty { listOf(existingRule.targetKey) + remainingMembers },
+                    excludedMessageIds = updatedExcluded,
+                )
+                currentForSource.map { if (it == existingRule) updatedRule else it }
+            }
         }
 
         if (nextRules.isEmpty()) {

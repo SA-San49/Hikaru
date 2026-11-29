@@ -326,6 +326,8 @@ class Downloader(
         downloaderJob?.cancel()
         downloaderJob = null
         activeDownloads.clear()
+        val tgDirectKeys = _queueState.value
+            .mapNotNull { dl -> dl.anime.url.takeIf { it.startsWith(TELEGRAM_DIRECT_PREFIX) }?.removePrefix(TELEGRAM_DIRECT_PREFIX) }
         _queueState.update {
             it.forEach { download ->
                 download.status = Download.State.NOT_DOWNLOADED
@@ -334,6 +336,9 @@ class Downloader(
             }
             store.clear()
             emptyList()
+        }
+        tgDirectKeys.forEach { key ->
+            eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.onDownloadCancelled(key)
         }
         notifier.dismissProgress()
         notifier.dismissAll()
@@ -368,7 +373,7 @@ class Downloader(
         if (autoStart) start()
     }
 
-    fun addAllToQueue(downloads: List<Download>) {
+    fun addAllToQueue(downloads: List<Download>, startNow: Boolean = true) {
         _queueState.update { current ->
             val new = current.toMutableList()
             downloads.forEach { download ->
@@ -385,7 +390,7 @@ class Downloader(
             store.addAll(new)
             new
         }
-        start()
+        if (startNow) start()
     }
 
     fun removeFromQueue(anime: Anime) {
@@ -407,6 +412,9 @@ class Downloader(
 
     fun removeFromQueue(episodes: List<Episode>) {
         val episodeIds = episodes.map { it.id }
+        val removedTgKeys = queueState.value
+            .filter { it.episode.id in episodeIds && it.anime.url.startsWith(TELEGRAM_DIRECT_PREFIX) }
+            .map { it.anime.url.removePrefix(TELEGRAM_DIRECT_PREFIX) }
         queueState.value.filter { it.episode.id in episodeIds }.forEach {
             if (it.episode.id in activeDownloads.keys) {
                 activeDownloads[it.episode.id]?.cancel()
@@ -418,6 +426,9 @@ class Downloader(
             val new = current.filterNot { it.episode.id in episodeIds }
             store.removeAll(current.filter { it.episode.id in episodeIds })
             new
+        }
+        removedTgKeys.forEach { key ->
+            eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.onDownloadCancelled(key)
         }
         if (_queueState.value.isEmpty()) stop()
     }
@@ -517,6 +528,10 @@ class Downloader(
     }
 
     private suspend fun downloadEpisode(download: Download) {
+        if (download.anime.url.startsWith(TELEGRAM_DIRECT_PREFIX)) {
+            downloadTelegramDirect(download)
+            return
+        }
         val previousState = download.interruptedState ?: download.status
         download.interruptedState = null
 
@@ -1804,7 +1819,36 @@ class Downloader(
         }
     }
 
+
+    private suspend fun downloadTelegramDirect(download: Download) {
+        val key = download.anime.url.removePrefix(TELEGRAM_DIRECT_PREFIX)
+        try {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            download.status = Download.State.DOWNLOADING
+            notifyProgress(download)
+            eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.runQueuedDownload(
+                context = context,
+                download = download,
+                onProgressUpdate = { notifyProgress(download) },
+            )
+            download.status = Download.State.DOWNLOADED
+            notifyProgress(download)
+            _queueState.update { it - download }
+            store.remove(download)
+            notifier.dismissProgress(download)
+        } catch (e: CancellationException) {
+            eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.onDownloadCancelled(key)
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Telegram direct download failed: ${download.episode.name}" }
+            download.status = Download.State.ERROR
+            notifyProgress(download)
+            notifier.onError(e.message)
+        }
+    }
+
     companion object {
+        private const val TELEGRAM_DIRECT_PREFIX = "/tg/direct/"
         const val TMP_DIR_SUFFIX = "_tmp"
         const val WARNING_NOTIF_TIMEOUT_MS = 30_000L
     }

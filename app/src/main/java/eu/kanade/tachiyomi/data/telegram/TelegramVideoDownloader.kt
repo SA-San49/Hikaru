@@ -3,28 +3,40 @@ package eu.kanade.tachiyomi.data.telegram
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.edit
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.system.toast
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import logcat.LogPriority
 import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONObject
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.anime.model.Anime
+import tachiyomi.domain.episode.model.Episode
 import tachiyomi.domain.storage.service.StorageManager
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -33,7 +45,9 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 
+@Suppress("TooManyFunctions")
 object TelegramVideoDownloader {
 
     enum class Status {
@@ -49,26 +63,92 @@ object TelegramVideoDownloader {
         val status: Status,
         val progress: Float = 0f,
         val error: String? = null,
+        val filePath: String? = null,
+        val mediaUri: String? = null,
     )
 
-    private const val MAX_CONCURRENT_DOWNLOADS = 2
+    private data class SavedTarget(
+        val filePath: String? = null,
+        val mediaUri: String? = null,
+    )
+
+    private sealed interface QueuedPayload {
+        val channelTitle: String
+        val displayTitle: String
+
+        data class TdVideo(
+            override val channelTitle: String,
+            val video: Td.ChatVideo,
+        ) : QueuedPayload {
+            override val displayTitle: String
+                get() = video.title.ifBlank { video.fileName }.ifBlank { "Video #${video.messageId}" }
+        }
+
+        data class WebVideo(
+            override val channelTitle: String,
+            val video: TelegramVideo,
+        ) : QueuedPayload {
+            override val displayTitle: String
+                get() = video.title.ifBlank { "Video #${video.messageId}" }
+        }
+    }
+
+    private class TelegramDirectSource(
+        private val channelTitle: String,
+    ) : HttpSource() {
+        override val name: String = "Telegram • $channelTitle"
+        override val baseUrl: String = "https://t.me"
+        override val lang: String = "all"
+        override val supportsLatest: Boolean = false
+        override val id: Long = stableNegativeId("src:$channelTitle")
+
+        override fun equals(other: Any?): Boolean =
+            other is TelegramDirectSource && other.id == id
+
+        override fun hashCode(): Int = id.hashCode()
+
+        override fun popularAnimeRequest(page: Int): Request = throw UnsupportedOperationException()
+        override fun popularAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
+        override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
+        override fun latestUpdatesParse(response: Response): AnimesPage = throw UnsupportedOperationException()
+        override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request =
+            throw UnsupportedOperationException()
+        override fun searchAnimeParse(response: Response): AnimesPage = throw UnsupportedOperationException()
+        override fun animeDetailsParse(response: Response): SAnime = throw UnsupportedOperationException()
+        override fun episodeListParse(response: Response): List<SEpisode> = throw UnsupportedOperationException()
+        override fun episodeVideoParse(response: Response): SEpisode = throw UnsupportedOperationException()
+        override fun hosterListParse(response: Response): List<Hoster> = throw UnsupportedOperationException()
+        override fun videoListParse(response: Response, hoster: Hoster): List<Video> =
+            throw UnsupportedOperationException()
+        override fun videoListParse(response: Response): List<Video> = throw UnsupportedOperationException()
+        override fun videoUrlParse(response: Response): String = throw UnsupportedOperationException()
+    }
+
+    private const val PREF_NAME = "telegram_direct_downloads"
+    private const val DIRECT_URL_PREFIX = "/tg/direct/"
     private const val TD_DOWNLOAD_PRIORITY = 32
     private const val TD_POLL_TIMEOUT_MS = 250L
     private const val TD_STALL_TIMEOUT_MS = 120_000L
     private const val RETRY_DELAY_MS = 400L
+    private const val NOTIFY_INTERVAL_MS = 350L
     private const val COPY_BUFFER_BYTES = 65_536
     private const val PROGRESS_STEP_BYTES = 262_144L
     private const val MAX_ACTIVE_PROGRESS = 0.99f
     private const val FULL_PROGRESS = 1f
+    private const val PERCENT_DIVISOR = 100f
+    private const val MILLIS_PER_SECOND = 1000L
     private const val MAX_UNIQUE_ATTEMPTS = 99
     private const val MIN_EXT_LENGTH = 2
     private const val MAX_EXT_LENGTH = 5
+    private const val FNV_OFFSET = -3750763034362895579L
+    private const val FNV_PRIME = 1099511628211L
+    private const val LONG_POSITIVE_MASK = 0x7FFF_FFFF_FFFF_FFFFL
     private val ALLOWED_EXTENSIONS = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "ts")
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val semaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
     private val storageManager by lazy { Injekt.get<StorageManager>() }
     private val networkHelper by lazy { Injekt.get<NetworkHelper>() }
+    private val downloadManager by lazy { Injekt.get<DownloadManager>() }
+    private val payloads = ConcurrentHashMap<String, QueuedPayload>()
 
     private val _states = MutableStateFlow<Map<String, DownloadItemState>>(emptyMap())
     val states: StateFlow<Map<String, DownloadItemState>> = _states.asStateFlow()
@@ -77,155 +157,314 @@ object TelegramVideoDownloader {
 
     fun keyForWeb(channel: String, messageId: Long): String = "web:$channel:$messageId"
 
+    fun syncWithDisk(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val persisted = LinkedHashMap<String, DownloadItemState>()
+        val staleKeys = mutableListOf<String>()
+        prefs.all.forEach { (key, raw) ->
+            val rawStr = raw as? String ?: return@forEach
+            val obj = runCatching { JSONObject(rawStr) }.getOrNull() ?: return@forEach
+            val path = obj.optString("path").takeIf { it.isNotBlank() }
+            val uri = obj.optString("uri").takeIf { it.isNotBlank() }
+            val title = obj.optString("title").ifBlank { key }
+            if (targetExists(context, path, uri)) {
+                persisted[key] = DownloadItemState(
+                    key = key,
+                    title = title,
+                    status = Status.COMPLETED,
+                    progress = FULL_PROGRESS,
+                    filePath = path,
+                    mediaUri = uri,
+                )
+            } else {
+                staleKeys += key
+            }
+        }
+        if (staleKeys.isNotEmpty()) {
+            prefs.edit { staleKeys.forEach(::remove) }
+        }
+        val activeKeys = downloadManager.queueState.value
+            .mapNotNull { dl ->
+                dl.anime.url.takeIf { it.startsWith(DIRECT_URL_PREFIX) }
+                    ?.removePrefix(DIRECT_URL_PREFIX)
+                    ?.let { it to dl }
+            }
+            .toMap()
+        _states.update { current ->
+            val merged = LinkedHashMap(persisted)
+            current.forEach { (k, st) ->
+                if (st.status == Status.FAILED && k !in merged) {
+                    merged[k] = st
+                }
+            }
+            activeKeys.forEach { (k, dl) ->
+                val status = when (dl.status) {
+                    Download.State.DOWNLOADING,
+                    Download.State.FINALIZING,
+                    Download.State.MERGING,
+                    Download.State.DECRYPTING,
+                    -> Status.DOWNLOADING
+                    Download.State.ERROR -> Status.FAILED
+                    else -> Status.QUEUED
+                }
+                val ratio = (dl.progress / PERCENT_DIVISOR).coerceIn(0f, MAX_ACTIVE_PROGRESS)
+                merged[k] = DownloadItemState(
+                    key = k,
+                    title = dl.episode.name,
+                    status = status,
+                    progress = ratio,
+                )
+            }
+            merged
+        }
+    }
+
     fun enqueueTd(context: Context, channelTitle: String, videos: List<Td.ChatVideo>) {
         if (videos.isEmpty()) return
         val appContext = context.applicationContext
+        syncWithDisk(appContext)
         val toQueue = videos.filter { video ->
-            val key = keyForTd(video.chatId, video.messageId)
-            val current = _states.value[key]?.status
-            current != Status.QUEUED && current != Status.DOWNLOADING
+            val st = _states.value[keyForTd(video.chatId, video.messageId)]?.status
+            st != Status.QUEUED && st != Status.DOWNLOADING && st != Status.COMPLETED
         }
         if (toQueue.isEmpty()) {
-            context.toast("Already downloading")
+            context.toast("Already downloaded or in queue")
             return
         }
-        toQueue.forEach { video ->
+        val downloads = toQueue.map { video ->
             val key = keyForTd(video.chatId, video.messageId)
-            setState(
-                DownloadItemState(
-                    key = key,
-                    title = video.title,
-                    status = Status.QUEUED,
-                    progress = 0f,
-                ),
+            val payload = QueuedPayload.TdVideo(channelTitle, video)
+            payloads[key] = payload
+            setState(DownloadItemState(key = key, title = payload.displayTitle, status = Status.QUEUED))
+            createQueueDownload(
+                key = key,
+                channelTitle = channelTitle,
+                episodeName = payload.displayTitle,
+                dateSec = video.date.toLong(),
+                totalSize = video.size,
             )
         }
+        downloadManager.enqueueDirectDownloads(downloads)
         context.toast(
-            if (toQueue.size == 1) {
-                "Downloading ${toQueue.first().title}"
-            } else {
-                "Downloading ${toQueue.size} videos"
-            },
+            if (downloads.size == 1) "Added to queue: ${toQueue.first().title}" else "Added ${downloads.size} videos to queue",
         )
-        toQueue.forEach { video ->
-            scope.launch {
-                semaphore.withPermit {
-                    runTdDownload(appContext, channelTitle, video)
-                }
-            }
-        }
     }
 
     fun enqueueWeb(context: Context, channelTitle: String, videos: List<TelegramVideo>) {
         if (videos.isEmpty()) return
         val appContext = context.applicationContext
+        syncWithDisk(appContext)
         val toQueue = videos.filter { video ->
-            val key = keyForWeb(video.channel, video.messageId)
-            val current = _states.value[key]?.status
-            current != Status.QUEUED && current != Status.DOWNLOADING
+            val st = _states.value[keyForWeb(video.channel, video.messageId)]?.status
+            st != Status.QUEUED && st != Status.DOWNLOADING && st != Status.COMPLETED
         }
         if (toQueue.isEmpty()) {
-            context.toast("Already downloading")
+            context.toast("Already downloaded or in queue")
             return
         }
-        toQueue.forEach { video ->
+        val downloads = toQueue.map { video ->
             val key = keyForWeb(video.channel, video.messageId)
-            setState(
-                DownloadItemState(
-                    key = key,
-                    title = video.title,
-                    status = Status.QUEUED,
-                    progress = 0f,
-                ),
+            val payload = QueuedPayload.WebVideo(channelTitle, video)
+            payloads[key] = payload
+            setState(DownloadItemState(key = key, title = payload.displayTitle, status = Status.QUEUED))
+            createQueueDownload(
+                key = key,
+                channelTitle = channelTitle,
+                episodeName = payload.displayTitle,
+                dateSec = 0L,
+                totalSize = -1L,
             )
         }
+        downloadManager.enqueueDirectDownloads(downloads)
         context.toast(
-            if (toQueue.size == 1) {
-                "Downloading ${toQueue.first().title}"
-            } else {
-                "Downloading ${toQueue.size} videos"
-            },
+            if (downloads.size == 1) "Added to queue: ${toQueue.first().title}" else "Added ${downloads.size} videos to queue",
         )
-        toQueue.forEach { video ->
-            scope.launch {
-                semaphore.withPermit {
-                    runWebDownload(appContext, channelTitle, video)
+    }
+
+    fun cancelQueued(key: String) {
+        val dl = downloadManager.queueState.value.firstOrNull {
+            it.anime.url == "$DIRECT_URL_PREFIX$key"
+        }
+        if (dl != null) {
+            downloadManager.cancelQueuedDownloads(listOf(dl))
+        }
+        onDownloadCancelled(key)
+    }
+
+    fun onDownloadCancelled(key: String) {
+        payloads.remove(key)
+        _states.update { current -> current - key }
+    }
+
+    @Suppress("TooGenericExceptionCaught")
+    fun deleteDownloaded(context: Context, key: String, showToast: Boolean = true): Boolean {
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val state = _states.value[key]
+        var filePath = state?.filePath
+        var mediaUri = state?.mediaUri
+        var title = state?.title ?: key
+        if (filePath.isNullOrBlank() && mediaUri.isNullOrBlank()) {
+            prefs.getString(key, null)?.let { raw ->
+                runCatching { JSONObject(raw) }.getOrNull()?.let { obj ->
+                    filePath = obj.optString("path").takeIf { it.isNotBlank() }
+                    mediaUri = obj.optString("uri").takeIf { it.isNotBlank() }
+                    title = obj.optString("title").ifBlank { title }
                 }
             }
         }
+        var deleted = false
+        if (!filePath.isNullOrBlank()) {
+            deleted = runCatching { File(filePath).let { !it.exists() || it.delete() } }.getOrDefault(false)
+        }
+        if (!deleted && !mediaUri.isNullOrBlank()) {
+            deleted = runCatching {
+                val parsed = Uri.parse(mediaUri)
+                UniFile.fromUri(appContext, parsed)?.delete() == true ||
+                    appContext.contentResolver.delete(parsed, null, null) > 0
+            }.getOrDefault(false)
+        }
+        prefs.edit { remove(key) }
+        _states.update { current -> current - key }
+        if (showToast) {
+            appContext.toast(if (deleted) "Deleted $title" else "Removed $title")
+        }
+        return deleted
+    }
+
+    fun deleteMultiple(context: Context, keys: List<String>) {
+        if (keys.isEmpty()) return
+        keys.forEach { key -> deleteDownloaded(context, key, showToast = false) }
+        context.applicationContext.toast(
+            if (keys.size == 1) "Deleted 1 video" else "Deleted ${keys.size} videos",
+        )
+    }
+
+    suspend fun runQueuedDownload(
+        context: Context,
+        download: Download,
+        onProgressUpdate: () -> Unit,
+    ) {
+        val key = download.anime.url.removePrefix(DIRECT_URL_PREFIX)
+        val payload = payloads[key] ?: throw IOException("Telegram video metadata missing; please retry")
+        when (payload) {
+            is QueuedPayload.TdVideo -> runTdDownload(context, key, payload, download, onProgressUpdate)
+            is QueuedPayload.WebVideo -> runWebDownload(context, key, payload, download, onProgressUpdate)
+        }
+    }
+
+    private fun createQueueDownload(
+        key: String,
+        channelTitle: String,
+        episodeName: String,
+        dateSec: Long,
+        totalSize: Long,
+    ): Download {
+        val safeChannel = channelTitle.ifBlank { "Telegram" }
+        val syntheticId = stableNegativeId(key)
+        val anime = Anime.create().copy(
+            id = syntheticId,
+            source = stableNegativeId("src:$safeChannel"),
+            url = "$DIRECT_URL_PREFIX$key",
+            title = safeChannel,
+        )
+        val episode = Episode.create().copy(
+            id = syntheticId,
+            animeId = syntheticId,
+            url = "$DIRECT_URL_PREFIX$key",
+            name = episodeName,
+            dateUpload = dateSec * MILLIS_PER_SECOND,
+        )
+        val dl = Download(
+            source = TelegramDirectSource(safeChannel),
+            anime = anime,
+            episode = episode,
+        )
+        dl.video = Video(
+            url = "$DIRECT_URL_PREFIX$key",
+            videoUrl = "$DIRECT_URL_PREFIX$key",
+            quality = "Telegram",
+        )
+        dl.engineType = "Normal"
+        if (totalSize > 0L) dl.totalSize = totalSize
+        return dl
     }
 
     @Suppress("TooGenericExceptionCaught")
     private suspend fun runTdDownload(
         context: Context,
-        channelTitle: String,
-        video: Td.ChatVideo,
+        key: String,
+        payload: QueuedPayload.TdVideo,
+        download: Download,
+        onProgressUpdate: () -> Unit,
     ) {
-        val key = keyForTd(video.chatId, video.messageId)
+        val video = payload.video
         var heldFileId = 0
         try {
-            setState(DownloadItemState(key = key, title = video.title, status = Status.DOWNLOADING))
+            setState(DownloadItemState(key = key, title = payload.displayTitle, status = Status.DOWNLOADING))
             val resolved = resolveTdFile(video)
             heldFileId = resolved.first
             Td.holdFileDownload(heldFileId)
             Td.clearDownloadError(heldFileId)
-            val sourceFile = waitForTdFileComplete(key, video, heldFileId, resolved.second)
+            val sourceFile = waitForTdFileComplete(key, video, heldFileId, resolved.second, download, onProgressUpdate)
+            currentCoroutineContext().ensureActive()
             val targetName = buildTargetFilename(
                 preferredName = video.fileName,
                 fallbackTitle = video.title,
                 sourcePath = sourceFile.name,
                 fallbackUrl = null,
             )
-            saveStreamToDownloads(
+            download.status = Download.State.FINALIZING
+            onProgressUpdate()
+            val saved = saveStreamToDownloads(
                 context = context,
-                channelTitle = channelTitle,
+                channelTitle = payload.channelTitle,
                 fileName = targetName,
                 totalBytes = sourceFile.length(),
-                onProgress = { ratio ->
-                    setState(
-                        DownloadItemState(
-                            key = key,
-                            title = video.title,
-                            status = Status.DOWNLOADING,
-                            progress = ratio,
-                        ),
-                    )
-                },
             ) { output ->
                 FileInputStream(sourceFile).use { input ->
-                    copyWithProgress(input, output, sourceFile.length()) { ratio ->
+                    copyWithProgress(input, output, sourceFile.length()) { copied, total ->
+                        download.update(copied, total, false)
+                        val ratio = if (total > 0L) (copied.toFloat() / total.toFloat()).coerceIn(0f, FULL_PROGRESS) else 0f
                         setState(
                             DownloadItemState(
                                 key = key,
-                                title = video.title,
+                                title = payload.displayTitle,
                                 status = Status.DOWNLOADING,
                                 progress = ratio,
                             ),
                         )
+                        onProgressUpdate()
                     }
                 }
             }
+            persistSaved(context, key, payload.displayTitle, saved)
             setState(
                 DownloadItemState(
                     key = key,
-                    title = video.title,
+                    title = payload.displayTitle,
                     status = Status.COMPLETED,
                     progress = FULL_PROGRESS,
+                    filePath = saved.filePath,
+                    mediaUri = saved.mediaUri,
                 ),
             )
+            payloads.remove(key)
             withUIContext { context.toast("Saved $targetName") }
+        } catch (e: CancellationException) {
+            onDownloadCancelled(key)
+            throw e
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Telegram video download failed: ${video.title}" }
-            val msg = e.message ?: "Download failed"
             setState(
                 DownloadItemState(
                     key = key,
-                    title = video.title,
+                    title = payload.displayTitle,
                     status = Status.FAILED,
-                    error = msg,
+                    error = e.message ?: "Download failed",
                 ),
             )
-            withUIContext { context.toast("Download failed: ${video.title}") }
+            throw e
         } finally {
             if (heldFileId != 0) {
                 Td.releaseFileDownload(heldFileId)
@@ -236,69 +475,87 @@ object TelegramVideoDownloader {
     @Suppress("TooGenericExceptionCaught")
     private suspend fun runWebDownload(
         context: Context,
-        channelTitle: String,
-        video: TelegramVideo,
+        key: String,
+        payload: QueuedPayload.WebVideo,
+        download: Download,
+        onProgressUpdate: () -> Unit,
     ) {
-        val key = keyForWeb(video.channel, video.messageId)
+        val video = payload.video
         try {
-            setState(DownloadItemState(key = key, title = video.title, status = Status.DOWNLOADING))
+            setState(DownloadItemState(key = key, title = payload.displayTitle, status = Status.DOWNLOADING))
             val req = Request.Builder()
                 .url(video.url)
                 .header("User-Agent", networkHelper.defaultUserAgentProvider())
                 .header("Referer", "https://t.me/")
                 .build()
             var targetName = ""
+            lateinit var saved: SavedTarget
             networkHelper.client.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) throw IOException("HTTP ${res.code}")
                 val body = res.body ?: throw IOException("Empty response body")
                 val totalBytes = body.contentLength()
+                if (totalBytes > 0L) download.totalSize = totalBytes
                 targetName = buildTargetFilename(
                     preferredName = "",
                     fallbackTitle = video.title,
                     sourcePath = null,
                     fallbackUrl = video.url,
                 )
-                saveStreamToDownloads(
+                saved = saveStreamToDownloads(
                     context = context,
-                    channelTitle = channelTitle,
+                    channelTitle = payload.channelTitle,
                     fileName = targetName,
                     totalBytes = totalBytes,
-                    onProgress = {},
                 ) { output ->
                     body.byteStream().use { input ->
-                        copyWithProgress(input, output, totalBytes) { ratio ->
+                        var lastNotify = 0L
+                        copyWithProgress(input, output, totalBytes) { copied, total ->
+                            download.update(copied, total, false)
+                            val ratio = if (total > 0L) (copied.toFloat() / total.toFloat()).coerceIn(0f, MAX_ACTIVE_PROGRESS) else 0f
                             setState(
                                 DownloadItemState(
                                     key = key,
-                                    title = video.title,
+                                    title = payload.displayTitle,
                                     status = Status.DOWNLOADING,
                                     progress = ratio,
                                 ),
                             )
+                            val now = System.currentTimeMillis()
+                            if (now - lastNotify >= NOTIFY_INTERVAL_MS) {
+                                lastNotify = now
+                                onProgressUpdate()
+                            }
                         }
                     }
                 }
             }
+            persistSaved(context, key, payload.displayTitle, saved)
             setState(
                 DownloadItemState(
                     key = key,
-                    title = video.title,
+                    title = payload.displayTitle,
                     status = Status.COMPLETED,
                     progress = FULL_PROGRESS,
+                    filePath = saved.filePath,
+                    mediaUri = saved.mediaUri,
                 ),
             )
+            payloads.remove(key)
             withUIContext { context.toast("Saved $targetName") }
+        } catch (e: CancellationException) {
+            onDownloadCancelled(key)
+            throw e
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Telegram web video download failed: ${video.url}" }
             setState(
                 DownloadItemState(
                     key = key,
-                    title = video.title,
+                    title = payload.displayTitle,
                     status = Status.FAILED,
                     error = e.message ?: "Download failed",
                 ),
             )
-            withUIContext { context.toast("Download failed: ${video.title}") }
+            throw e
         }
     }
 
@@ -326,22 +583,29 @@ object TelegramVideoDownloader {
         return fileId to finalSize
     }
 
-    @Suppress("CyclomaticComplexMethod", "ReturnCount")
+    @Suppress("CyclomaticComplexMethod", "LongParameterList", "ReturnCount")
     private suspend fun waitForTdFileComplete(
         key: String,
         video: Td.ChatVideo,
         fileId: Int,
         expectedSize: Long,
+        download: Download,
+        onProgressUpdate: () -> Unit,
     ): File {
         var state = Td.stateOf(fileId)
         val initialFile = state?.path?.takeIf { it.isNotBlank() }?.let(::File)
         if (state?.complete == true && initialFile != null && initialFile.exists()) {
+            val doneSize = maxOf(expectedSize, initialFile.length())
+            download.update(doneSize, doneSize, false)
+            onProgressUpdate()
             return initialFile
         }
         Td.request(fileId, 0L, 0L, TD_DOWNLOAD_PRIORITY)
         var lastProgress = -1L
         var lastProgressAt = System.currentTimeMillis()
+        var lastNotifyAt = 0L
         while (true) {
+            currentCoroutineContext().ensureActive()
             val rev = Td.revision.value
             state = Td.fileState(fileId) ?: Td.stateOf(fileId)
             val err = Td.downloadError(fileId)
@@ -355,21 +619,27 @@ object TelegramVideoDownloader {
             val path = state?.path.orEmpty()
             val file = path.takeIf { it.isNotBlank() }?.let(::File)
             val ratio = (ready.toFloat() / total.toFloat()).coerceIn(0f, MAX_ACTIVE_PROGRESS)
+            download.update(ready, total, false)
             setState(
                 DownloadItemState(
                     key = key,
-                    title = video.title,
+                    title = video.title.ifBlank { video.fileName },
                     status = Status.DOWNLOADING,
                     progress = ratio,
                 ),
             )
+            val now = System.currentTimeMillis()
+            if (now - lastNotifyAt >= NOTIFY_INTERVAL_MS) {
+                lastNotifyAt = now
+                onProgressUpdate()
+            }
             if (state?.complete == true && file != null && file.exists()) {
                 return file
             }
             if (ready != lastProgress) {
                 lastProgress = ready
-                lastProgressAt = System.currentTimeMillis()
-            } else if (System.currentTimeMillis() - lastProgressAt > TD_STALL_TIMEOUT_MS) {
+                lastProgressAt = now
+            } else if (now - lastProgressAt > TD_STALL_TIMEOUT_MS) {
                 throw IOException("Telegram download timed out")
             }
             if (state?.active != true && state?.complete != true) {
@@ -379,37 +649,37 @@ object TelegramVideoDownloader {
         }
     }
 
-    private fun copyWithProgress(
+    private suspend fun copyWithProgress(
         input: InputStream,
         output: OutputStream,
         totalBytes: Long,
-        onProgress: (Float) -> Unit,
+        onProgress: (Long, Long) -> Unit,
     ) {
         val buf = ByteArray(COPY_BUFFER_BYTES)
         var copied = 0L
         var nextReportAt = PROGRESS_STEP_BYTES
         while (true) {
+            currentCoroutineContext().ensureActive()
             val read = input.read(buf)
             if (read <= 0) break
             output.write(buf, 0, read)
             copied += read
             if (totalBytes > 0L && copied >= nextReportAt) {
-                onProgress((copied.toFloat() / totalBytes.toFloat()).coerceIn(0f, MAX_ACTIVE_PROGRESS))
+                onProgress(copied, totalBytes)
                 nextReportAt = copied + PROGRESS_STEP_BYTES
             }
         }
         output.flush()
     }
 
-    @Suppress("ReturnCount", "LongParameterList")
-    private fun saveStreamToDownloads(
+    @Suppress("ReturnCount")
+    private suspend fun saveStreamToDownloads(
         context: Context,
         channelTitle: String,
         fileName: String,
         totalBytes: Long,
-        onProgress: (Float) -> Unit,
-        writer: (OutputStream) -> Unit,
-    ) {
+        writer: suspend (OutputStream) -> Unit,
+    ): SavedTarget {
         val safeChannel = DiskUtil.buildValidFilename(channelTitle.ifBlank { "Telegram" })
         val baseDownloads = storageManager.getDownloadsDirectory()
         if (baseDownloads != null && baseDownloads.exists()) {
@@ -418,9 +688,8 @@ object TelegramVideoDownloader {
             val uniqueName = uniqueUniFilename(chanDir, fileName)
             val target = chanDir.createFile(uniqueName)
                 ?: throw IOException("Cannot create download file: $uniqueName")
-            target.openOutputStream().use(writer)
-            onProgress(FULL_PROGRESS)
-            return
+            target.openOutputStream().use { writer(it) }
+            return SavedTarget(filePath = target.filePath, mediaUri = target.uri.toString())
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
@@ -439,15 +708,14 @@ object TelegramVideoDownloader {
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IOException("Cannot create MediaStore download entry")
             try {
-                resolver.openOutputStream(uri)?.use(writer)
+                resolver.openOutputStream(uri)?.use { writer(it) }
                     ?: throw IOException("Cannot open download output stream")
                 val done = ContentValues().apply {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
                 resolver.update(uri, done, null, null)
-                onProgress(FULL_PROGRESS)
-                return
-            } catch (e: IOException) {
+                return SavedTarget(mediaUri = uri.toString())
+            } catch (e: Exception) {
                 resolver.delete(uri, null, null)
                 throw e
             }
@@ -458,9 +726,32 @@ object TelegramVideoDownloader {
             throw IOException("Cannot create download directory")
         }
         val outFile = uniqueLocalFile(dir, fileName)
-        outFile.outputStream().use(writer)
+        outFile.outputStream().use { writer(it) }
         MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), null, null)
-        onProgress(FULL_PROGRESS)
+        return SavedTarget(filePath = outFile.absolutePath)
+    }
+
+    private fun persistSaved(context: Context, key: String, title: String, saved: SavedTarget) {
+        val prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val obj = JSONObject().apply {
+            put("title", title)
+            saved.filePath?.let { put("path", it) }
+            saved.mediaUri?.let { put("uri", it) }
+        }
+        prefs.edit { putString(key, obj.toString()) }
+    }
+
+    @Suppress("ReturnCount", "TooGenericExceptionCaught")
+    private fun targetExists(context: Context, path: String?, uriStr: String?): Boolean {
+        if (!path.isNullOrBlank() && File(path).exists()) return true
+        if (!uriStr.isNullOrBlank()) {
+            return runCatching {
+                val uri = Uri.parse(uriStr)
+                UniFile.fromUri(context, uri)?.exists() == true ||
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } == true
+            }.getOrDefault(false)
+        }
+        return false
     }
 
     @Suppress("ReturnCount")
@@ -521,6 +812,16 @@ object TelegramVideoDownloader {
         "avi" -> "video/x-msvideo"
         "ts" -> "video/mp2t"
         else -> "video/mp4"
+    }
+
+    private fun stableNegativeId(key: String): Long {
+        var h = FNV_OFFSET
+        for (ch in key) {
+            h = h xor ch.code.toLong()
+            h *= FNV_PRIME
+        }
+        val positive = (h and LONG_POSITIVE_MASK).coerceAtLeast(1L)
+        return -positive
     }
 
     private fun setState(state: DownloadItemState) {

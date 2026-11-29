@@ -37,6 +37,7 @@ import java.io.File
  * and retrieved through dependency injection. You can use this class to queue new episodes or query
  * downloaded episodes.
  */
+@Suppress("TooManyFunctions")
 class DownloadManager(
     private val context: Context,
     private val localFileSystem: LocalAnimeSourceFileSystem = Injekt.get(),
@@ -170,6 +171,11 @@ class DownloadManager(
      *
      * @param downloads the list of downloads to enqueue.
      */
+    fun enqueueDirectDownloads(downloads: List<Download>, autoStart: Boolean = true) {
+        if (downloads.isEmpty()) return
+        downloader.addAllToQueue(downloads, startNow = autoStart)
+    }
+
     fun addDownloadsToStartOfQueue(downloads: List<Download>) {
         if (downloads.isEmpty()) return
         queueState.value.toMutableList().apply {
@@ -548,7 +554,7 @@ class DownloadManager(
                             if (status == Download.State.DOWNLOADING) {
                                 kotlinx.coroutines.flow.flow {
                                     while (true) {
-                                        kotlinx.coroutines.delay(1000)
+                                        kotlinx.coroutines.delay(PROGRESS_POLL_INTERVAL_MS)
                                         emit(download)
                                     }
                                 }
@@ -566,4 +572,8 @@ class DownloadManager(
                     .asFlow(),
             )
         }
+
+    private companion object {
+        const val PROGRESS_POLL_INTERVAL_MS = 400L
+    }
 }

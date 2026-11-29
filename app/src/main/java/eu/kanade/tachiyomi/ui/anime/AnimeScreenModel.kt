@@ -644,9 +644,11 @@ class AnimeScreenModel(
                     dialog = null,
                     selectedSeason = savedSeason,
                     skipDupeEpisodes = libraryPreferences.skipDupeEpisodes().get(),
-                    isTelegramMerged = (animeSource as? TelegramCatalogueSource)?.let {
-                        TelegramSeriesMergeStore.hasMergeForUrl(telegramPreferences, it.id, anime.url)
-                    } ?: false,
+                    isTelegramMerged = isTelegramSeriesUnmergeable(
+                        source = animeSource,
+                        anime = anime,
+                        episodeCount = initialEpisodes.size,
+                    ),
                     hideMissingEpisodes = libraryPreferences.hideMissingEpisodes().get(),
                 )
             }
@@ -735,6 +737,11 @@ class AnimeScreenModel(
                             processedSeasonItems = seasonItems.toImmutableList(),
                             availableScanlators = availableScanlators.toImmutableList(),
                             excludedScanlators = excludedScanlators.toImmutableSet(),
+                            isTelegramMerged = isTelegramSeriesUnmergeable(
+                                source = it.source,
+                                anime = correctedAnime,
+                                episodeCount = episodes.size,
+                            ),
                         )
                     }
                     if (correctedAnime.cast.isNullOrEmpty()) {
@@ -761,8 +768,12 @@ class AnimeScreenModel(
 
             if (isActive) {
                 val isLocal = initialAnime.isLocal()
+                val isTelegram = animeSource is TelegramCatalogueSource
+                if (isTelegram) {
+                    downloadCache.invalidateCache()
+                }
                 val needRefreshInfo = !initialAnime.initialized
-                val needRefreshEpisode = initialEpisodes.isEmpty() || isLocal
+                val needRefreshEpisode = initialEpisodes.isEmpty() || isLocal || isTelegram
 
                 if (needRefreshInfo || needRefreshEpisode) {
                     if (isLocal && needRefreshInfo && needRefreshEpisode) {
@@ -798,6 +809,7 @@ class AnimeScreenModel(
                     src.invalidateCache(current.url)
                 } else if (src is TelegramCatalogueSource) {
                     src.invalidateSeriesPosterCache(current.url)
+                    downloadCache.invalidateCache()
                 }
             }
             val canFetchConcurrently = current != null && current.fetchType != FetchType.Seasons
@@ -2277,6 +2289,17 @@ class AnimeScreenModel(
         }
     }
 
+    private fun isTelegramSeriesUnmergeable(
+        source: Source?,
+        anime: Anime,
+        episodeCount: Int,
+    ): Boolean {
+        val tg = source as? TelegramCatalogueSource ?: return false
+        if (TelegramSeriesMergeStore.isUnmergedEntryUrl(anime.url)) return false
+        if (TelegramSeriesMergeStore.hasMergeForUrl(telegramPreferences, tg.id, anime.url)) return true
+        return anime.url.startsWith("/tg/series") && episodeCount > 1
+    }
+
     fun unmergeTelegramEpisodes(selectedEpisodes: List<Episode>) {
         val state = successState ?: return
         val src = state.source as? TelegramCatalogueSource ?: return
@@ -2303,6 +2326,8 @@ class AnimeScreenModel(
             seriesKey = seriesKey,
             messageIds = selectedMsgIds,
             unmergedMemberKeys = droppedMemberKeys,
+            seriesTitle = state.anime.title,
+            seriesUrl = state.anime.url,
         )
         toggleAllSelection(false)
         if (!changed) return
@@ -2314,10 +2339,10 @@ class AnimeScreenModel(
             updateSuccessState {
                 it.copySuccess(
                     isRefreshingData = false,
-                    isTelegramMerged = TelegramSeriesMergeStore.hasMergeForUrl(
-                        telegramPreferences,
-                        src.id,
-                        it.anime.url,
+                    isTelegramMerged = isTelegramSeriesUnmergeable(
+                        source = src,
+                        anime = it.anime,
+                        episodeCount = it.episodes.size,
                     ),
                 )
             }

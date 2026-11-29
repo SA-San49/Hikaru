@@ -385,7 +385,7 @@ private fun formatQueueEta(seconds: Long): String {
         days > 0 -> "~${days}d ${hours}h"
         hours > 0 -> "~${hours}h ${minutes}m"
         minutes > 0 -> "~${minutes}m ${seconds % 60}s"
-        else -> "<1 min"
+        else -> "~${seconds}s"
     }
 }
 

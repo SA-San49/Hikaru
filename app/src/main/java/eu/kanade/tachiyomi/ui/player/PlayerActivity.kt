@@ -204,8 +204,8 @@ class PlayerActivity : BaseActivity() {
         private const val TG_DEMUXER_BACK_BYTES = 6 * 1024 * 1024
         private const val TG_EXT_DEMUXER_MAX_BYTES = 24 * 1024 * 1024
         private const val TG_EXT_DEMUXER_BACK_BYTES = 8 * 1024 * 1024
-        private const val TG_LAVF_PROBESIZE = "524288"
-        private const val TG_LAVF_ANALYZE_SECS = "1.0"
+        private const val TG_LAVF_PROBESIZE = "2097152"
+        private const val TG_LAVF_ANALYZE_SECS = "2.5"
         private const val TG_PROBE_ATTEMPTS = 15
         private const val TG_PROBE_DELAY_MS = 200L
         private val IMAGE_TRACK_CODECS = setOf("mjpeg", "png", "webp", "gif", "bmp", "tiff")
@@ -1034,11 +1034,17 @@ class PlayerActivity : BaseActivity() {
         when (eventId) {
             MPVLib.mpvEventId.MPV_EVENT_FILE_LOADED -> {
                 PlayerStats.isAdaptiveDowngraded.value = false
+                runOnUiThread { player.ensureSurfaceSynced() }
                 viewModel.viewModelScope.launchIO { fileLoaded() }
+            }
+            MPVLib.mpvEventId.MPV_EVENT_VIDEO_RECONFIG -> {
+                runOnUiThread { player.ensureSurfaceSynced() }
+                viewModel.restoreAspectRatio()
             }
             MPVLib.mpvEventId.MPV_EVENT_SEEK -> viewModel.isLoading.update { true }
             MPVLib.mpvEventId.MPV_EVENT_PLAYBACK_RESTART -> {
                 player.isExiting = false
+                runOnUiThread { player.ensureSurfaceSynced() }
                 viewModel.restoreAspectRatio()
             }
         }
@@ -1485,7 +1491,7 @@ class PlayerActivity : BaseActivity() {
         if (player.isExiting) return
         if (video == null) return
 
-        if (!player.initialized) {
+        if (!player.isReadyForPlayback) {
             player.queueOrPlayVideo(video, position) { v, pos ->
                 runOnUiThread { setVideo(v, pos) }
             }
@@ -1494,8 +1500,10 @@ class PlayerActivity : BaseActivity() {
 
         // Re-apply saved subtitle properties before every file load. Some mpv
         // runtime defaults can overwrite options set during initialization.
+        player.ensureSurfaceSynced()
         player.applySubtitlePreferences()
         MPVLib.setPropertyString("audio-display", "no")
+        MPVLib.setPropertyString("vid", "auto")
         setHttpOptions(video)
         applyTelegramStreamingOptions(video)
 
@@ -1789,6 +1797,7 @@ class PlayerActivity : BaseActivity() {
         val count = MPVLib.getPropertyInt("track-list/count") ?: 0
         if (count <= 1) return
         var selectedIsImage = false
+        var selectedRealVidId: Int? = null
         var firstRealVidId: Int? = null
         for (i in 0 until count) {
             if (MPVLib.getPropertyString("track-list/$i/type") != "video") continue
@@ -1800,11 +1809,15 @@ class PlayerActivity : BaseActivity() {
             if (!isImg && firstRealVidId == null) {
                 firstRealVidId = id
             }
-            if (selected && isImg) {
-                selectedIsImage = true
+            if (selected) {
+                if (isImg) {
+                    selectedIsImage = true
+                } else {
+                    selectedRealVidId = id
+                }
             }
         }
-        if (selectedIsImage && firstRealVidId != null) {
+        if ((selectedIsImage || selectedRealVidId == null) && firstRealVidId != null) {
             MPVLib.setPropertyInt("vid", firstRealVidId)
         }
     }

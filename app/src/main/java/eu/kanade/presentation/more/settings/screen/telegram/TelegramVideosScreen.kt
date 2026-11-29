@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Search
@@ -47,6 +48,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -107,6 +109,7 @@ private const val TILE_ASPECT_RATIO = 16f / 9f
 private const val POSTER_ASPECT_RATIO = 2f / 3f
 private const val ROW_ALPHA = 0.35f
 private const val SELECTED_ALPHA = 0.55f
+private const val DELETE_BADGE_HEX = 0xFFFF8A80
 private const val OVERLAY_SCRIM_ALPHA = 0.62f
 
 private enum class TgView(val key: String, val label: String) {
@@ -156,6 +159,7 @@ internal fun TelegramChatVideos(
     }
 
     LaunchedEffect(chatId) {
+        withContext(Dispatchers.IO) { TelegramVideoDownloader.syncWithDisk(context) }
         val walk = withContext(Dispatchers.IO) {
             walkChatVideos(chatId, 0L, TD_FIRST_WALK, TD_PAGE)
         }
@@ -342,7 +346,18 @@ internal fun TelegramChatVideos(
                     },
                     onLongClick = { video -> toggleSelection(video.messageId) },
                     onDownload = { video ->
-                        TelegramVideoDownloader.enqueueTd(context, title, listOf(video))
+                        val key = TelegramVideoDownloader.keyForTd(video.chatId, video.messageId)
+                        when (downloadStates[key]?.status) {
+                            TelegramVideoDownloader.Status.COMPLETED -> {
+                                scope.launch(Dispatchers.IO) {
+                                    TelegramVideoDownloader.deleteDownloaded(context, key)
+                                }
+                            }
+                            TelegramVideoDownloader.Status.QUEUED,
+                            TelegramVideoDownloader.Status.DOWNLOADING,
+                            -> TelegramVideoDownloader.cancelQueued(key)
+                            else -> TelegramVideoDownloader.enqueueTd(context, title, listOf(video))
+                        }
                     },
                 )
             } else if (loaded == null) {
@@ -392,7 +407,18 @@ internal fun TelegramChatVideos(
                     },
                     onLongClick = { video -> toggleSelection(video.messageId) },
                     onDownload = { video ->
-                        TelegramVideoDownloader.enqueueTd(context, title, listOf(video))
+                        val key = TelegramVideoDownloader.keyForTd(video.chatId, video.messageId)
+                        when (downloadStates[key]?.status) {
+                            TelegramVideoDownloader.Status.COMPLETED -> {
+                                scope.launch(Dispatchers.IO) {
+                                    TelegramVideoDownloader.deleteDownloaded(context, key)
+                                }
+                            }
+                            TelegramVideoDownloader.Status.QUEUED,
+                            TelegramVideoDownloader.Status.DOWNLOADING,
+                            -> TelegramVideoDownloader.cancelQueued(key)
+                            else -> TelegramVideoDownloader.enqueueTd(context, title, listOf(video))
+                        }
                     },
                 ) {
                     item(key = "telegram-td-more") {
@@ -418,10 +444,28 @@ internal fun TelegramChatVideos(
 
         if (selectedIds.isNotEmpty()) {
             val selectedVideos = activeSourceList.filter { it.messageId in selectedIds }
+            val completedKeys = selectedVideos.mapNotNull { v ->
+                val k = TelegramVideoDownloader.keyForTd(v.chatId, v.messageId)
+                k.takeIf { downloadStates[k]?.status == TelegramVideoDownloader.Status.COMPLETED }
+            }
+            val downloadableVideos = selectedVideos.filter { v ->
+                val st = downloadStates[TelegramVideoDownloader.keyForTd(v.chatId, v.messageId)]?.status
+                st != TelegramVideoDownloader.Status.COMPLETED &&
+                    st != TelegramVideoDownloader.Status.QUEUED &&
+                    st != TelegramVideoDownloader.Status.DOWNLOADING
+            }
             SelectionDownloadBar(
                 selectedCount = selectedVideos.size,
+                downloadableCount = downloadableVideos.size,
+                deletableCount = completedKeys.size,
                 onDownload = {
-                    TelegramVideoDownloader.enqueueTd(context, title, selectedVideos)
+                    TelegramVideoDownloader.enqueueTd(context, title, downloadableVideos)
+                    selectedIds = emptySet()
+                },
+                onDelete = {
+                    scope.launch(Dispatchers.IO) {
+                        TelegramVideoDownloader.deleteMultiple(context, completedKeys)
+                    }
                     selectedIds = emptySet()
                 },
             )
@@ -451,6 +495,7 @@ internal fun TelegramChannelVideos(
     }
 
     LaunchedEffect(channel) {
+        withContext(Dispatchers.IO) { TelegramVideoDownloader.syncWithDisk(context) }
         val page = withContext(Dispatchers.IO) { TelegramWeb.loadPage(channel) }
         videos = page?.videos ?: emptyList()
         unpublished = page?.unpublished ?: 0
@@ -572,7 +617,18 @@ internal fun TelegramChannelVideos(
                             },
                             onLongClick = { toggleSelection(video.messageId) },
                             onDownload = {
-                                TelegramVideoDownloader.enqueueWeb(context, title, listOf(video))
+                                val key = TelegramVideoDownloader.keyForWeb(video.channel, video.messageId)
+                                when (downloadStates[key]?.status) {
+                                    TelegramVideoDownloader.Status.COMPLETED -> {
+                                        scope.launch(Dispatchers.IO) {
+                                            TelegramVideoDownloader.deleteDownloaded(context, key)
+                                        }
+                                    }
+                                    TelegramVideoDownloader.Status.QUEUED,
+                                    TelegramVideoDownloader.Status.DOWNLOADING,
+                                    -> TelegramVideoDownloader.cancelQueued(key)
+                                    else -> TelegramVideoDownloader.enqueueWeb(context, title, listOf(video))
+                                }
                             },
                         )
                     }
@@ -616,10 +672,28 @@ internal fun TelegramChannelVideos(
 
         if (selectedIds.isNotEmpty()) {
             val selectedVideos = videos.orEmpty().filter { it.messageId in selectedIds }
+            val completedKeys = selectedVideos.mapNotNull { v ->
+                val k = TelegramVideoDownloader.keyForWeb(v.channel, v.messageId)
+                k.takeIf { downloadStates[k]?.status == TelegramVideoDownloader.Status.COMPLETED }
+            }
+            val downloadableVideos = selectedVideos.filter { v ->
+                val st = downloadStates[TelegramVideoDownloader.keyForWeb(v.channel, v.messageId)]?.status
+                st != TelegramVideoDownloader.Status.COMPLETED &&
+                    st != TelegramVideoDownloader.Status.QUEUED &&
+                    st != TelegramVideoDownloader.Status.DOWNLOADING
+            }
             SelectionDownloadBar(
                 selectedCount = selectedVideos.size,
+                downloadableCount = downloadableVideos.size,
+                deletableCount = completedKeys.size,
                 onDownload = {
-                    TelegramVideoDownloader.enqueueWeb(context, title, selectedVideos)
+                    TelegramVideoDownloader.enqueueWeb(context, title, downloadableVideos)
+                    selectedIds = emptySet()
+                },
+                onDelete = {
+                    scope.launch(Dispatchers.IO) {
+                        TelegramVideoDownloader.deleteMultiple(context, completedKeys)
+                    }
                     selectedIds = emptySet()
                 },
             )
@@ -1186,9 +1260,9 @@ private fun DownloadStatusGraphic(
         }
         TelegramVideoDownloader.Status.COMPLETED -> {
             Icon(
-                imageVector = Icons.Outlined.CheckCircle,
-                contentDescription = "Downloaded",
-                tint = MaterialTheme.colorScheme.primary,
+                imageVector = Icons.Outlined.Delete,
+                contentDescription = "Delete downloaded video",
+                tint = if (tint == Color.White) Color(DELETE_BADGE_HEX) else MaterialTheme.colorScheme.error,
                 modifier = Modifier.size(18.dp),
             )
         }
@@ -1219,7 +1293,10 @@ private fun SelectionBadge(modifier: Modifier = Modifier) {
 @Composable
 private fun SelectionDownloadBar(
     selectedCount: Int,
+    downloadableCount: Int,
+    deletableCount: Int,
     onDownload: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     Surface(
         tonalElevation = 4.dp,
@@ -1234,18 +1311,35 @@ private fun SelectionDownloadBar(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "$selectedCount video(s) selected",
+                text = "$selectedCount selected",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
             )
-            Button(onClick = onDownload) {
-                Icon(
-                    imageVector = Icons.Outlined.Download,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("Download")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (deletableCount > 0) {
+                    OutlinedButton(onClick = onDelete) {
+                        Icon(
+                            imageVector = Icons.Outlined.Delete,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                if (downloadableCount > 0) {
+                    Button(onClick = onDownload) {
+                        Icon(
+                            imageVector = Icons.Outlined.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Download")
+                    }
+                }
             }
         }
     }

@@ -17,6 +17,7 @@ import uy.kohesive.injekt.api.get
 import java.util.concurrent.ConcurrentHashMap
 
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.ceil
 
 data class Download(
     val source: HttpSource,
@@ -74,9 +75,13 @@ data class Download(
     
     // PERFORMANCE: Atomic accumulators for lock-free metric updates
     private val totalBytesAccumulator = AtomicLong(0)
+    val downloadedBytesCount: Long
+        get() = totalBytesAccumulator.get()
     private var lastUpdateTime: Long = System.currentTimeMillis()
     private val lastBytesRead = AtomicLong(0)
     private val speedSamples = java.util.concurrent.CopyOnWriteArrayList<Double>()
+    @Volatile
+    private var ewmaSpeedBytesPerSec: Double = 0.0
 
     /**
      * Updates the status of the download
@@ -125,22 +130,25 @@ data class Download(
         lastBytesRead.set(0)
         totalBytesAccumulator.set(0)
         speedSamples.clear()
+        ewmaSpeedBytesPerSec = 0.0
     }
 
     private fun calculateSpeed(bytesRead: Long) {
         val now = System.currentTimeMillis()
         val timeDiff = (now - lastUpdateTime) / 1000.0
-        
-        // SMOOTHING: Only calculate metrics every 500ms to avoid CPU thrashing
-        if (timeDiff >= 0.5) { 
-            val bytesDiff = bytesRead - lastBytesRead.get()
+
+        // Refresh metrics every 400ms using fast-adapting EWMA for responsive speed and ETA.
+        if (timeDiff >= SPEED_SAMPLE_INTERVAL_SECS) {
+            val bytesDiff = (bytesRead - lastBytesRead.get()).coerceAtLeast(0L)
             val currentSpeed = bytesDiff / timeDiff
-            
-            // Lock-free sampling using CopyOnWriteArrayList and Atomic updates
-            speedSamples.add(currentSpeed)
-            if (speedSamples.size > 5) speedSamples.removeAt(0)
-            val smoothSpeed = speedSamples.average()
-            speedBytesPerSecond = smoothSpeed.coerceAtLeast(0.0)
+            val prevSpeed = ewmaSpeedBytesPerSec
+            val smoothSpeed = if (prevSpeed <= 0.0) {
+                currentSpeed
+            } else {
+                (EWMA_CURRENT_WEIGHT * currentSpeed) + (EWMA_PREVIOUS_WEIGHT * prevSpeed)
+            }.coerceAtLeast(0.0)
+            ewmaSpeedBytesPerSec = smoothSpeed
+            speedBytesPerSecond = smoothSpeed
 
             speed = when {
                 smoothSpeed > 1024 * 1024 -> "%.2f MB/s".format(smoothSpeed / (1024 * 1024))
@@ -148,34 +156,27 @@ data class Download(
                 else -> "${smoothSpeed.toLong()} B/s"
             }
 
-            // Update Downloaded Size String
             downloadedSize = formatSize(bytesRead)
-            // ANZ -->
-            // Only display total size when totalSize is strictly greater than bytesRead
-            if (totalSize > bytesRead) { // ANZ
+            if (totalSize > bytesRead) {
                 downloadedSize += " / " + formatSize(totalSize)
             }
-            // ANZ <--
 
-            // Calculate ETA
-            // ANZ -->
-            if (totalSize > bytesRead && smoothSpeed > 0) {
+            if (totalSize > bytesRead && smoothSpeed > 0.0) {
                 val remainingBytes = totalSize - bytesRead
-                val remainingSeconds = (remainingBytes / smoothSpeed).toLong().coerceAtLeast(0L)
+                val remainingSeconds = ceil(remainingBytes / smoothSpeed).toLong().coerceAtLeast(1L)
                 etaSecondsRemaining = remainingSeconds
                 eta = formatRemainingTime(remainingSeconds)
-            } else if (totalDuration > 0 && progress > 0 && smoothSpeed > 0) { // ANZ
+            } else if (totalDuration > 0 && progress > 0 && smoothSpeed > 0.0) {
                 val downloadedFraction = (progress / 100.0).coerceIn(0.01, 1.0)
                 val estimatedTotal = bytesRead / downloadedFraction
                 val remainingBytes = (estimatedTotal - bytesRead).toLong().coerceAtLeast(0L)
-                val remainingSeconds = (remainingBytes / smoothSpeed).toLong().coerceAtLeast(0L)
+                val remainingSeconds = ceil(remainingBytes / smoothSpeed).toLong().coerceAtLeast(1L)
                 etaSecondsRemaining = remainingSeconds
                 eta = formatRemainingTime(remainingSeconds)
             } else {
                 etaSecondsRemaining = null
                 eta = ""
             }
-            // ANZ <--
 
             lastUpdateTime = now
             lastBytesRead.set(bytesRead)
@@ -212,6 +213,10 @@ data class Download(
     }
 
     companion object {
+        private const val SPEED_SAMPLE_INTERVAL_SECS = 0.4
+        private const val EWMA_CURRENT_WEIGHT = 0.45
+        private const val EWMA_PREVIOUS_WEIGHT = 0.55
+
         suspend fun fromEpisodeId(
             episodeId: Long,
             getEpisode: GetEpisode = Injekt.get(),
