@@ -406,8 +406,8 @@ object CloudStorageClient {
         val cleaned = raw
             .replace("..", "_")
             .replace('/', '_')
-            .replace('\', '_')
-            .replace(Regex("[\x00-\x1F:*?"<>|]"), "_")
+            .replace('\\', '_')
+            .replace(Regex("[\\u0000-\\u001F:*?\"<>|]"), "_")
             .trim()
             .trim('.')
         return cleaned.ifBlank { "cloud_video.mp4" }

@@ -340,7 +340,7 @@ object MegaApiClient {
             val enc = megaBase64Decode(encAttrB64)
             val cipher = Cipher.getInstance("AES/CBC/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(attrKey, "AES"), IvParameterSpec(ByteArray(AES_KEY_BYTES)))
-            val plain = String(cipher.doFinal(enc), Charsets.UTF_8).trimEnd(' ')
+            val plain = String(cipher.doFinal(enc), Charsets.UTF_8).trimEnd('\u0000')
             if (!plain.startsWith("MEGA{")) return ""
             JSONObject(plain.removePrefix("MEGA")).optString("n")
         }.getOrDefault("")
