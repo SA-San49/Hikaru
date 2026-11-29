@@ -10,6 +10,7 @@ internal data class DownloadQueueSummary(
     val waitingCount: Int = 0,
     val failedCount: Int = 0,
     val progressPercent: Int = 0,
+    val progressFraction: Float = 0f,
     val speedBytesPerSecond: Long = 0L,
     val etaSeconds: Long? = null,
 )

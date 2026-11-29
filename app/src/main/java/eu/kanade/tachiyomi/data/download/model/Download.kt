@@ -86,6 +86,22 @@ data class Download(
     val downloadedBytesCount: Long
         get() = totalBytesAccumulator.get()
 
+    val exactProgressFraction: Float
+        get() {
+            val total = totalSize
+            if (total > 0L) {
+                return (totalBytesAccumulator.get().toDouble() / total.toDouble())
+                    .toFloat()
+                    .coerceIn(0f, 1f)
+            }
+            if (totalSegments > 0) {
+                return (downloadedSegments.toDouble() / totalSegments.toDouble())
+                    .toFloat()
+                    .coerceIn(0f, 1f)
+            }
+            return (progress / PERCENT_MAX_DOUBLE).toFloat().coerceIn(0f, 1f)
+        }
+
     @Transient
     private var speedWindow: ArrayDeque<Pair<Long, Long>>? = null
 
@@ -135,11 +151,11 @@ data class Download(
         calculateSpeed(clampedBytes, forceMetricsRefresh = false)
     }
 
-    fun refreshMetricsIfActive() {
+    fun refreshMetricsIfActive(force: Boolean = false) {
         if (status != State.DOWNLOADING) return
         val currentBytes = totalBytesAccumulator.get()
         if (currentBytes > 0L) {
-            calculateSpeed(currentBytes, forceMetricsRefresh = false)
+            calculateSpeed(currentBytes, forceMetricsRefresh = force)
         }
     }
 
@@ -303,13 +319,13 @@ data class Download(
         private const val PERCENT_MAX_DOUBLE = 100.0
         private const val MIN_PROGRESS_FRACTION = 0.01
         private const val MILLIS_PER_SECOND_DOUBLE = 1000.0
-        private const val SPEED_WINDOW_MS = 4_000L
-        private const val SPEED_COMPUTE_INTERVAL_MS = 350L
-        private const val MIN_SAMPLE_PUSH_MS = 150L
-        private const val MIN_SPEED_WINDOW_SECS = 0.35
-        private const val STALL_ZERO_TIMEOUT_MS = 5_000L
-        private const val EWMA_CURRENT_WEIGHT = 0.60
-        private const val EWMA_PREVIOUS_WEIGHT = 0.40
+        private const val SPEED_WINDOW_MS = 6_000L
+        private const val SPEED_COMPUTE_INTERVAL_MS = 1_250L
+        private const val MIN_SAMPLE_PUSH_MS = 200L
+        private const val MIN_SPEED_WINDOW_SECS = 0.50
+        private const val STALL_ZERO_TIMEOUT_MS = 6_500L
+        private const val EWMA_CURRENT_WEIGHT = 0.35
+        private const val EWMA_PREVIOUS_WEIGHT = 0.65
         private const val BYTES_PER_KB = 1024L
         private const val BYTES_PER_MB = 1024L * 1024L
         private const val BYTES_PER_GB = 1024L * 1024L * 1024L

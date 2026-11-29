@@ -974,7 +974,7 @@ class Downloader(
                                 }
 
                                 val request = Request.Builder()
-                                    .url(video.videoUrl)
+                                    .url(downloadUrl)
                                     .headers(headers)
                                     .header("Range", "bytes=$start-$end")
                                     .build()

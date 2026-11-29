@@ -762,9 +762,21 @@ fun PlayerControls(
         val anime by viewModel.currentAnime.collectAsState()
         val playlist by viewModel.currentPlaylist.collectAsState()
 
+        val effectiveEpisodeDisplayMode = remember(anime?.source, anime?.displayMode) {
+            val src = anime?.source?.let {
+                uy.kohesive.injekt.Injekt.get<tachiyomi.domain.source.service.SourceManager>().get(it)
+            }
+            if ((src as? eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource)
+                    ?.useOriginalFileNameForEpisodes() == true
+            ) {
+                tachiyomi.domain.anime.model.Anime.EPISODE_DISPLAY_NAME
+            } else {
+                anime?.displayMode
+            }
+        }
         PlayerDialogs(
             dialogShown = dialog,
-            episodeDisplayMode = anime?.displayMode,
+            episodeDisplayMode = effectiveEpisodeDisplayMode,
             episodeList = playlist,
             currentEpisodeIndex = viewModel.getCurrentEpisodeIndex(),
             dateRelativeTime = viewModel.relativeTime,

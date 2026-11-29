@@ -132,6 +132,18 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         setupExhLogging()
         LogcatLogger.install(XLogLogcatLogger())
 
+        // Start TDLib immediately in its own parallel IO coroutine so Telegram is ready
+        // without waiting behind ExtensionManager / SourceManager / Database warmup.
+        ProcessLifecycleOwner.get().lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val telegramPrefs = Injekt.get<TelegramPreferences>()
+                val hasCreds = telegramPrefs.apiId().get() > 0 && telegramPrefs.apiHash().get().isNotBlank()
+                if (hasCreds || Td.hasSavedSession(this@App) || telegramPrefs.browseSources().get().isNotBlank()) {
+                    Td.init(this@App)
+                }
+            }
+        }
+
         // Startup Optimization: Initialize non-critical components on background thread
         ProcessLifecycleOwner.get().lifecycleScope.launch(Dispatchers.IO) {
             if (!WorkManager.isInitialized()) {
@@ -152,12 +164,6 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             Injekt.get<NetworkHelper>()
             Injekt.get<eu.kanade.tachiyomi.extension.ExtensionManager>()
             Injekt.get<SourceManager>()
-            runCatching {
-                val telegramPrefs = Injekt.get<TelegramPreferences>()
-                if (Td.hasSavedSession(this@App) || telegramPrefs.browseSources().get().isNotBlank()) {
-                    Td.init(this@App)
-                }
-            }
             Injekt.get<DownloadManager>()
             Injekt.get<eu.kanade.tachiyomi.data.download.DownloadCache>()
             Injekt.get<eu.kanade.tachiyomi.data.cache.ChapterCache>()

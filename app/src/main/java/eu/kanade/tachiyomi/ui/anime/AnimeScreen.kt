@@ -352,7 +352,9 @@ class AnimeScreen(
 
                 is AnimeScreenModel.Dialog.ShowQualities -> {
                     EpisodeOptionsDialogScreen.onDismissDialog = onDismissRequest
-                    val episodeTitle = if (dialog.anime.displayMode == Anime.EPISODE_DISPLAY_NUMBER) {
+                    val forceOriginalName = (dialog.source as? eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource)
+                        ?.useOriginalFileNameForEpisodes() == true
+                    val episodeTitle = if (!forceOriginalName && dialog.anime.displayMode == Anime.EPISODE_DISPLAY_NUMBER) {
                         stringResource(
                             MR.strings.display_mode_episode,
                             formatEpisodeNumber(dialog.episode.episodeNumber),

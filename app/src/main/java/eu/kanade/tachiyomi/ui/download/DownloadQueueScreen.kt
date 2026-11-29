@@ -1,6 +1,9 @@
 package eu.kanade.tachiyomi.ui.download
 
 import android.view.LayoutInflater
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -60,6 +63,8 @@ import tachiyomi.presentation.core.components.Pill
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.EmptyScreen
+
+private const val QUEUE_PROGRESS_ANIM_MS = 1_250
 
 data object DownloadQueueScreen : Screen {
 
@@ -184,9 +189,6 @@ data object DownloadQueueScreen : Screen {
                         scope.launchUI {
                             screenModel.getDownloadStatusFlow().collect(screenModel::onStatusChange)
                         }
-                        scope.launchUI {
-                            screenModel.getDownloadProgressFlow().collect(screenModel::onUpdateDownloadedPages)
-                        }
                         screenModel.controllerBinding.root
                     },
                     update = {
@@ -233,8 +235,16 @@ data object DownloadQueueScreen : Screen {
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
+                val animatedOverviewProgress by animateFloatAsState(
+                    targetValue = summary.progressFraction.coerceIn(0f, 1f),
+                    animationSpec = tween(
+                        durationMillis = QUEUE_PROGRESS_ANIM_MS,
+                        easing = LinearEasing,
+                    ),
+                    label = "queueOverviewProgress",
+                )
                 LinearProgressIndicator(
-                    progress = { summary.progressPercent / 100f },
+                    progress = { animatedOverviewProgress },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(

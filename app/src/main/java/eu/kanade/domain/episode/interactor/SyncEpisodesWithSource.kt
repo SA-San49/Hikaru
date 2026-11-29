@@ -95,7 +95,11 @@ class SyncEpisodesWithSource(
         for (dbEp in dbEpisodes) {
             dbEpisodesByUrl.putIfAbsent(dbEp.url, dbEp)
             if (dbEp.isRecognizedNumber) {
-                val cleanName = with(EpisodeSanitizer) { dbEp.name.sanitize(anime.title) }
+                val cleanName = if (keepRawTelegramName) {
+                    dbEp.name.trim()
+                } else {
+                    with(EpisodeSanitizer) { dbEp.name.sanitize(anime.title) }
+                }
                 val key = RecognizedEpisodeKey(dbEp.episodeNumber, dbEp.scanlator, cleanName)
                 dbEpisodesByRecognizedKey.putIfAbsent(key, dbEp)
             }
@@ -125,10 +129,10 @@ class SyncEpisodesWithSource(
 
             val dbEpisode = dbEpisodesByUrl[episode.url]
                 ?: run {
-                    val incomingCleanName = if (source is HttpSource) {
+                    val incomingCleanName = if (source is HttpSource && !keepRawTelegramName) {
                         with(EpisodeSanitizer) { episode.name.sanitize(anime.title) }
                     } else {
-                        episode.name
+                        episode.name.trim()
                     }
                     dbEpisodesByRecognizedKey[
                         RecognizedEpisodeKey(episode.episodeNumber, episode.scanlator, incomingCleanName),

@@ -63,9 +63,8 @@ class DownloadQueueScreenModel(
 
     internal val queueSummary = combine(
         downloadManager.queueState,
-        downloadManager.progressFlow().sample(SUMMARY_REFRESH_MS).map { Unit }.onStart { emit(Unit) },
         activeTicker,
-    ) { downloads, _, _ -> createQueueSummary(downloads) }
+    ) { downloads, _ -> createQueueSummary(downloads) }
         .stateIn(
             screenModelScope,
             SharingStarted.Eagerly,
@@ -152,9 +151,8 @@ class DownloadQueueScreenModel(
                         dl.status == Download.State.DECRYPTING ||
                         dl.status == Download.State.FINALIZING
                     ) {
-                        dl.refreshMetricsIfActive()
+                        dl.refreshMetricsIfActive(force = true)
                         onUpdateProgress(dl)
-                        onUpdateDownloadedPages(dl)
                     }
                 }
             }
@@ -179,15 +177,18 @@ class DownloadQueueScreenModel(
         }
         val trackedItems = active + queuedItems
         val allKnownSizes = trackedItems.isNotEmpty() && trackedItems.all { it.totalSize > 0L }
-        val progress = when {
-            remainingCount == 0 -> 0
+        val progressFraction = when {
+            remainingCount == 0 -> 0f
             allKnownSizes -> {
                 val totalBytes = trackedItems.sumOf { it.totalSize }.coerceAtLeast(1L)
                 val doneBytes = trackedItems.sumOf { it.downloadedBytesCount.coerceIn(0L, it.totalSize) }
-                ((PERCENT_MAX_INT * doneBytes) / totalBytes).toInt().coerceIn(0, PERCENT_MAX_INT)
+                (doneBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
             }
-            else -> (active.sumOf { it.progress } / remainingCount).coerceIn(0, PERCENT_MAX_INT)
+            else -> (active.sumOf { it.exactProgressFraction.toDouble() } / remainingCount)
+                .toFloat()
+                .coerceIn(0f, 1f)
         }
+        val progress = (progressFraction * PERCENT_MAX_INT).toInt().coerceIn(0, PERCENT_MAX_INT)
 
         return DownloadQueueSummary(
             remainingCount = remainingCount,
@@ -195,6 +196,7 @@ class DownloadQueueScreenModel(
             waitingCount = waitingCount,
             failedCount = failedCount,
             progressPercent = progress,
+            progressFraction = progressFraction,
             speedBytesPerSecond = active.sumOf { it.speedBytesPerSecond.toLong().coerceAtLeast(0L) },
             etaSeconds = DownloadQueueEtaEstimator.estimateFromDownloads(
                 downloads = downloads,
@@ -238,7 +240,6 @@ class DownloadQueueScreenModel(
 
     fun onStatusChange(download: Download) {
         onUpdateProgress(download)
-        onUpdateDownloadedPages(download)
     }
 
     private fun onUpdateProgress(download: Download) {
@@ -264,7 +265,7 @@ class DownloadQueueScreenModel(
     }
 
     private companion object {
-        const val SUMMARY_REFRESH_MS = 400L
+        const val SUMMARY_REFRESH_MS = 1_250L
         const val PERCENT_MAX_INT = 100
     }
 }

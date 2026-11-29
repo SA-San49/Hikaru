@@ -137,8 +137,12 @@ object Td {
     private const val BUSY_TIMEOUT_MS = 30_000L
     private const val MIN_PHONE_LEN = 8
     private const val API_HASH_HEX_LEN = 32
+    private const val CHAT_LOAD_INITIAL_PAGE = 40
     private const val CHAT_LOAD_PAGE = 100
     private const val CHAT_LOAD_MAX = 2_000
+    private const val CHAT_PUBLISH_DEBOUNCE_MS = 100L
+    private const val PURGE_STARTUP_DELAY_MS = 15_000L
+    private const val ARCHIVE_LOAD_DELAY_MS = 350L
     private const val SEARCH_CHATS_LIMIT = 20
     private const val SEARCH_CHATS_TAKE = 12
     private const val LINK_TAIL = 10
@@ -257,11 +261,19 @@ object Td {
     private val pausedByProbe = ConcurrentHashMap<Int, AtomicInteger>()
     private val chunkBufferJobs = ConcurrentHashMap<Int, Job>()
     private val activeFileDownloads = Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
+    private val chatsDirty = AtomicBoolean(false)
+    private val chatsPublishScheduled = AtomicBoolean(false)
+    private val purgeScheduled = AtomicBoolean(false)
 
     fun init(context: Context) {
         appContext = context.applicationContext
-        if (!isCacheMediaEnabled()) {
-            scope.launch { purgeMediaFiles(context.applicationContext) }
+        if (!isCacheMediaEnabled() && purgeScheduled.compareAndSet(false, true)) {
+            scope.launch {
+                delay(PURGE_STARTUP_DELAY_MS)
+                if (!isCacheMediaEnabled()) {
+                    purgeMediaFiles(context.applicationContext)
+                }
+            }
         }
         if (client != null) return
         if (loadError != null) {
@@ -389,6 +401,7 @@ object Td {
             _auth.value = Auth.Unavailable
             return
         }
+        runCatching { Client.execute(TdApi.SetLogVerbosityLevel(0)) }
         runCatching {
             Client.create(
                 { update -> onUpdate(update) },
@@ -555,9 +568,26 @@ object Td {
 
     fun loadChats() {
         val c = client ?: return
+        runCatching {
+            c.send(TdApi.SetOption("use_quick_ack", TdApi.OptionValueBoolean(true)), null, null)
+        }
         scope.launch { refreshMe() }
-        loadChatPage(c, TdApi.ChatListMain(), 0)
-        loadChatPage(c, TdApi.ChatListArchive(), 0)
+        runCatching {
+            c.send(
+                TdApi.LoadChats(TdApi.ChatListMain(), CHAT_LOAD_INITIAL_PAGE),
+                Client.ResultHandler { result ->
+                    schedulePublishChats(immediate = true)
+                    if (result !is TdApi.Error) {
+                        scope.launch {
+                            delay(ARCHIVE_LOAD_DELAY_MS)
+                            loadChatPage(c, TdApi.ChatListMain(), CHAT_LOAD_INITIAL_PAGE)
+                            loadChatPage(c, TdApi.ChatListArchive(), 0)
+                        }
+                    }
+                },
+                null,
+            )
+        }.onFailure { note(it) }
     }
 
     private fun loadChatPage(c: Client, list: TdApi.ChatList, loaded: Int) {
@@ -611,41 +641,41 @@ object Td {
             is TdApi.UpdateAuthorizationState -> onAuthState(update.authorizationState)
             is TdApi.UpdateUser -> {
                 userValues[update.user.id] = update.user
-                publishChats()
+                schedulePublishChats()
             }
             is TdApi.UpdateNewChat -> {
                 chatValues[update.chat.id] = update.chat
                 absorbPositions(update.chat.id, update.chat.positions)
-                publishChats()
+                schedulePublishChats()
             }
             is TdApi.UpdateChatPosition -> {
                 absorbPosition(update.chatId, update.position)
-                publishChats()
+                schedulePublishChats()
             }
             is TdApi.UpdateChatLastMessage -> {
                 absorbPositions(update.chatId, update.positions)
-                publishChats()
+                schedulePublishChats()
             }
             is TdApi.UpdateChatTitle -> {
                 chatValues[update.chatId]?.let { c ->
                     c.title = update.title
-                    publishChats()
+                    schedulePublishChats()
                 }
             }
             is TdApi.UpdateChatPhoto -> {
                 chatValues[update.chatId]?.let { c ->
                     c.photo = update.photo
-                    publishChats()
+                    schedulePublishChats()
                 }
             }
-            is TdApi.UpdateChatReadInbox -> publishChats()
+            is TdApi.UpdateChatReadInbox -> schedulePublishChats()
             is TdApi.UpdateChatRemovedFromList -> {
                 forgetInList(update.chatId, update.chatList)
-                publishChats()
+                schedulePublishChats()
             }
             is TdApi.UpdateChatAddedToList -> {
                 leftBehind.remove(update.chatId)
-                publishChats()
+                schedulePublishChats()
             }
             is TdApi.UpdateFile -> {
                 fileValues[update.file.id] = update.file
@@ -794,6 +824,26 @@ object Td {
     private fun errorText(e: TdApi.Error): String =
         "Telegram said ${e.code}: ${e.message.ifBlank { "refused" }}"
 
+    private fun schedulePublishChats(immediate: Boolean = false) {
+        chatsDirty.set(true)
+        if (!chatsPublishScheduled.compareAndSet(false, true)) return
+        scope.launch {
+            if (!immediate) {
+                delay(CHAT_PUBLISH_DEBOUNCE_MS)
+            }
+            while (chatsDirty.getAndSet(false)) {
+                publishChats()
+                if (chatsDirty.get()) {
+                    delay(CHAT_PUBLISH_DEBOUNCE_MS)
+                }
+            }
+            chatsPublishScheduled.set(false)
+            if (chatsDirty.get()) {
+                schedulePublishChats()
+            }
+        }
+    }
+
     private fun publishChats() {
         val me = myId
         val saved = savedChatId
@@ -866,7 +916,10 @@ object Td {
     suspend fun ensureReady(context: Context? = appContext, timeoutMs: Long = 12_000L): Boolean {
         if (isSignedIn()) return true
         val ctx = context ?: appContext
-        if (ctx != null && client == null) {
+        if (ctx != null && (client == null || _auth.value is Auth.Idle || _auth.value is Auth.Closed)) {
+            if (client == null) {
+                started.set(false)
+            }
             init(ctx)
         }
         val state = withTimeoutOrNull(timeoutMs) {

@@ -56,10 +56,15 @@ import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.more.components.ExpressiveStatusPill
 import eu.kanade.presentation.more.components.MoreSection
+import eu.kanade.presentation.more.settings.screen.cloud.CloudProviderBadge
+import eu.kanade.presentation.more.settings.screen.cloud.CloudStorageScreen
 import eu.kanade.presentation.more.settings.screen.telegram.TelegramScreen
 import eu.kanade.presentation.theme.LocalSettingsAccentColor
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.data.cloud.CloudProvider
+import eu.kanade.tachiyomi.data.cloud.CloudSession
+import eu.kanade.tachiyomi.data.cloud.CloudStorageStore
 import eu.kanade.tachiyomi.data.telegram.Td
 import eu.kanade.tachiyomi.data.telegram.TelegramBrowseSources
 import eu.kanade.tachiyomi.data.telegram.TelegramChannels
@@ -104,7 +109,9 @@ object ExternalStorageAndServicesScreen : Screen() {
 
         LaunchedEffect(Unit) {
             Td.init(context)
+            CloudStorageStore.ensureLoaded(context)
         }
+        val cloudSessions by CloudStorageStore.sessions.collectAsState()
 
         fun setCacheMediaEnabled(enabled: Boolean) {
             telegramPrefs.cacheMedia().set(enabled)
@@ -211,6 +218,34 @@ object ExternalStorageAndServicesScreen : Screen() {
                                 checked = cacheMedia,
                                 onCheckedChange = ::setCacheMediaEnabled,
                             )
+                        }
+                    }
+                }
+                item(key = "cloud-storages") {
+                    MoreSection(
+                        title = "Cloud storage",
+                        accentColor = accentColor,
+                    ) {
+                        Column {
+                            CloudProvider.entries.forEachIndexed { index, provider ->
+                                if (index > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 74.dp, end = 20.dp)
+                                            .height(0.5.dp)
+                                            .background(
+                                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
+                                            ),
+                                    )
+                                }
+                                CloudStorageConnectorRow(
+                                    provider = provider,
+                                    session = cloudSessions[provider],
+                                    accentColor = accentColor,
+                                    onClick = { navigator.push(CloudStorageScreen(provider)) },
+                                )
+                            }
                         }
                     }
                 }
@@ -400,4 +435,63 @@ internal fun TelegramMediaCacheDialog(
             }
         },
     )
+}
+
+@Composable
+private fun CloudStorageConnectorRow(
+    provider: CloudProvider,
+    session: CloudSession?,
+    accentColor: Color,
+    onClick: () -> Unit,
+) {
+    val isConnected = session != null && session.accessToken.isNotBlank()
+    val subtitle = when {
+        isConnected && session.accountLabel.isNotBlank() -> session.accountLabel
+        isConnected -> "Connected"
+        else -> provider.authMode.label
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CloudProviderBadge(provider = provider)
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = provider.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                if (isConnected) {
+                    ExpressiveStatusPill(
+                        text = "CONNECTED",
+                        containerColor = accentColor.copy(alpha = 0.2f),
+                        contentColor = accentColor,
+                        borderColor = accentColor.copy(alpha = 0.45f),
+                    )
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 }
