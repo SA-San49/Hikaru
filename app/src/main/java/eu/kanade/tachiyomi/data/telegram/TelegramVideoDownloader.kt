@@ -6,6 +6,8 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.content.edit
 import com.hippo.unifile.UniFile
@@ -33,7 +35,6 @@ import logcat.LogPriority
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
-import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.anime.model.Anime
 import tachiyomi.domain.episode.model.Episode
@@ -228,7 +229,7 @@ object TelegramVideoDownloader {
             st != Status.QUEUED && st != Status.DOWNLOADING && st != Status.COMPLETED
         }
         if (toQueue.isEmpty()) {
-            context.toast("Already downloaded or in queue")
+            showToast(appContext, "Already downloaded or in queue")
             return
         }
         val downloads = toQueue.map { video ->
@@ -245,7 +246,8 @@ object TelegramVideoDownloader {
             )
         }
         downloadManager.enqueueDirectDownloads(downloads)
-        context.toast(
+        showToast(
+            appContext,
             if (downloads.size == 1) "Added to queue: ${toQueue.first().title}" else "Added ${downloads.size} videos to queue",
         )
     }
@@ -259,7 +261,7 @@ object TelegramVideoDownloader {
             st != Status.QUEUED && st != Status.DOWNLOADING && st != Status.COMPLETED
         }
         if (toQueue.isEmpty()) {
-            context.toast("Already downloaded or in queue")
+            showToast(appContext, "Already downloaded or in queue")
             return
         }
         val downloads = toQueue.map { video ->
@@ -276,7 +278,8 @@ object TelegramVideoDownloader {
             )
         }
         downloadManager.enqueueDirectDownloads(downloads)
-        context.toast(
+        showToast(
+            appContext,
             if (downloads.size == 1) "Added to queue: ${toQueue.first().title}" else "Added ${downloads.size} videos to queue",
         )
     }
@@ -327,7 +330,7 @@ object TelegramVideoDownloader {
         prefs.edit { remove(key) }
         _states.update { current -> current - key }
         if (showToast) {
-            appContext.toast(if (deleted) "Deleted $title" else "Removed $title")
+            showToast(appContext, if (deleted) "Deleted $title" else "Removed $title")
         }
         return deleted
     }
@@ -335,7 +338,8 @@ object TelegramVideoDownloader {
     fun deleteMultiple(context: Context, keys: List<String>) {
         if (keys.isEmpty()) return
         keys.forEach { key -> deleteDownloaded(context, key, showToast = false) }
-        context.applicationContext.toast(
+        showToast(
+            context,
             if (keys.size == 1) "Deleted 1 video" else "Deleted ${keys.size} videos",
         )
     }
@@ -450,7 +454,7 @@ object TelegramVideoDownloader {
                 ),
             )
             payloads.remove(key)
-            withUIContext { context.toast("Saved $targetName") }
+            showToast(context, "Saved $targetName")
         } catch (e: CancellationException) {
             onDownloadCancelled(key)
             throw e
@@ -541,7 +545,7 @@ object TelegramVideoDownloader {
                 ),
             )
             payloads.remove(key)
-            withUIContext { context.toast("Saved $targetName") }
+            showToast(context, "Saved $targetName")
         } catch (e: CancellationException) {
             onDownloadCancelled(key)
             throw e
@@ -822,6 +826,15 @@ object TelegramVideoDownloader {
         }
         val positive = (h and LONG_POSITIVE_MASK).coerceAtLeast(1L)
         return -positive
+    }
+
+    private fun showToast(context: Context, message: String) {
+        val appContext = context.applicationContext
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            appContext.toast(message)
+        } else {
+            Handler(Looper.getMainLooper()).post { appContext.toast(message) }
+        }
     }
 
     private fun setState(state: DownloadItemState) {

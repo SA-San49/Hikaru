@@ -177,6 +177,7 @@ object Td {
     private const val CHUNK_POLL_MS = 40L
     private const val CHUNK_IDLE_POLL_MS = 100L
     private const val PREWARM_MAX_IDLE_MS = 10_000L
+    private const val COLD_CHAT_RETRY_DELAY_MS = 250L
     private val IMAGE_EXTENSIONS = setOf(
         ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic", ".tiff",
     )
@@ -1035,6 +1036,7 @@ object Td {
         var scanned = 0
         var note: String? = null
 
+        var coldRetried = false
         while (scanned < targetMessages) {
             var historyError: String? = null
             val history = query(TdApi.GetChatHistory(chatId, cursor, 0, HISTORY_PAGE, false)) {
@@ -1044,7 +1046,14 @@ object Td {
                 if (historyError != null) note = note ?: historyError
                 break
             }
-            if (history.messages.isEmpty()) break
+            if (history.messages.isEmpty()) {
+                if (cursor == 0L && scanned == 0 && !coldRetried) {
+                    coldRetried = true
+                    delay(COLD_CHAT_RETRY_DELAY_MS)
+                    continue
+                }
+                break
+            }
             var next = Long.MAX_VALUE
             for (m in history.messages) {
                 scanned++
@@ -1058,6 +1067,36 @@ object Td {
                 break
             }
             cursor = next
+        }
+
+        if (videos.isEmpty()) {
+            val fallbackFilters = listOf(
+                TdApi.SearchMessagesFilterVideo(),
+                TdApi.SearchMessagesFilterDocument(),
+            )
+            var fallbackOldestId = Long.MAX_VALUE
+            for (filter in fallbackFilters) {
+                val hits = query(
+                    TdApi.SearchChatMessages(
+                        chatId,
+                        null,
+                        "",
+                        null,
+                        before,
+                        0,
+                        SEARCH_HITS_PER_CALL,
+                        filter,
+                    ),
+                ) as? TdApi.FoundChatMessages ?: continue
+                for (m in hits.messages) {
+                    sawMessages = true
+                    if (m.id < fallbackOldestId) fallbackOldestId = m.id
+                    videoOf(chatId, m)?.let { videos.putIfAbsent(it.messageId, it) }
+                }
+            }
+            if (fallbackOldestId != Long.MAX_VALUE && (cursor == 0L || fallbackOldestId < cursor)) {
+                cursor = fallbackOldestId
+            }
         }
 
         val mergedImages = photoDeferred.await()

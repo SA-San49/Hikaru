@@ -115,6 +115,9 @@ internal object DownloadQueueEtaEstimator {
             0L
         }
 
+        if (waiting.isEmpty() && active.size == 1 && downloading.size == 1) {
+            return downloading.first().etaSecondsRemaining ?: bytesEta.takeIf { it > 0L }
+        }
         val maxSingleActiveEta = activeEtas.maxOrNull() ?: 0L
         val combinedEta = max(maxSingleActiveEta, bytesEta + unknownEta)
         return combinedEta.takeIf { it > 0L } ?: activeEtas.maxOrNull()

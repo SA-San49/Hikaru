@@ -38,7 +38,14 @@ class DownloadQueueScreenModel(
     val state = _state.asStateFlow()
 
     private val activeTicker = downloadManager.queueState
-        .map { downloads -> downloads.any { it.status == Download.State.DOWNLOADING } }
+        .map { downloads ->
+            downloads.any {
+                it.status == Download.State.DOWNLOADING ||
+                    it.status == Download.State.MERGING ||
+                    it.status == Download.State.DECRYPTING ||
+                    it.status == Download.State.FINALIZING
+            }
+        }
         .distinctUntilChanged()
         .flatMapLatest { hasActive ->
             if (hasActive) {
@@ -135,6 +142,23 @@ class DownloadQueueScreenModel(
                 }
                 .collectLatest { newList -> _state.update { newList } }
         }
+
+        screenModelScope.launch {
+            activeTicker.collect {
+                downloadManager.queueState.value.forEach { dl ->
+                    if (
+                        dl.status == Download.State.DOWNLOADING ||
+                        dl.status == Download.State.MERGING ||
+                        dl.status == Download.State.DECRYPTING ||
+                        dl.status == Download.State.FINALIZING
+                    ) {
+                        dl.refreshMetricsIfActive()
+                        onUpdateProgress(dl)
+                        onUpdateDownloadedPages(dl)
+                    }
+                }
+            }
+        }
     }
 
     private fun createQueueSummary(downloads: List<Download>): DownloadQueueSummary {
@@ -150,10 +174,19 @@ class DownloadQueueScreenModel(
         val failedCount = downloads.count { it.status == Download.State.ERROR }
         val remainingCount = active.size + waitingCount + failedCount
         val maxConcurrentDownloads = downloadManager.maxConcurrentDownloads
-        val progress = if (remainingCount == 0) {
-            0
-        } else {
-            (active.sumOf { it.progress } / remainingCount).coerceIn(0, 100)
+        val queuedItems = downloads.filter {
+            it.status == Download.State.QUEUE || it.status == Download.State.PAUSED
+        }
+        val trackedItems = active + queuedItems
+        val allKnownSizes = trackedItems.isNotEmpty() && trackedItems.all { it.totalSize > 0L }
+        val progress = when {
+            remainingCount == 0 -> 0
+            allKnownSizes -> {
+                val totalBytes = trackedItems.sumOf { it.totalSize }.coerceAtLeast(1L)
+                val doneBytes = trackedItems.sumOf { it.downloadedBytesCount.coerceIn(0L, it.totalSize) }
+                ((PERCENT_MAX_INT * doneBytes) / totalBytes).toInt().coerceIn(0, PERCENT_MAX_INT)
+            }
+            else -> (active.sumOf { it.progress } / remainingCount).coerceIn(0, PERCENT_MAX_INT)
         }
 
         return DownloadQueueSummary(
@@ -219,12 +252,19 @@ class DownloadQueueScreenModel(
     }
 
     private fun getHolder(download: Download): DownloadHolder? {
-        return if (::controllerBinding.isInitialized) {
-            controllerBinding.root.findViewHolderForItemId(download.episode.id) as? DownloadHolder
-        } else null
+        if (!::controllerBinding.isInitialized) return null
+        val recycler = controllerBinding.root
+        val targetId = download.episode.id
+        for (i in 0 until recycler.childCount) {
+            val child = recycler.getChildAt(i) ?: continue
+            val holder = recycler.getChildViewHolder(child) as? DownloadHolder ?: continue
+            if (holder.boundEpisodeId == targetId) return holder
+        }
+        return recycler.findViewHolderForItemId(targetId) as? DownloadHolder
     }
 
     private companion object {
         const val SUMMARY_REFRESH_MS = 400L
+        const val PERCENT_MAX_INT = 100
     }
 }

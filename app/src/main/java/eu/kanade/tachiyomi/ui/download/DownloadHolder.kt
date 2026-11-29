@@ -29,6 +29,9 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
 
     private lateinit var download: Download
 
+    val boundEpisodeId: Long?
+        get() = if (::download.isInitialized) download.episode.id else null
+
     /**
      * Binds this holder with the given category.
      *

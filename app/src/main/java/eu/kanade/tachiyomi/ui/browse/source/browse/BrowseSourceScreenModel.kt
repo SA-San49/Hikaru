@@ -193,6 +193,14 @@ class BrowseSourceScreenModel(
                     mutableState.update { it.copy(mergeRevision = it.mergeRevision + 1L) }
                 }
                 .launchIn(screenModelScope)
+
+            TelegramCatalogueSource.preferenceRevision
+                .drop(1)
+                .onEach {
+                    source.markKeepCacheOnRefresh()
+                    mutableState.update { it.copy(mergeRevision = it.mergeRevision + 1L) }
+                }
+                .launchIn(screenModelScope)
         }
     }
 

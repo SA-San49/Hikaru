@@ -771,6 +771,12 @@ class AnimeScreenModel(
                 val isTelegram = animeSource is TelegramCatalogueSource
                 if (isTelegram) {
                     downloadCache.invalidateCache()
+                    TelegramCatalogueSource.preferenceRevision
+                        .drop(1)
+                        .onEach {
+                            fetchEpisodesFromSource(manualFetch = false)
+                        }
+                        .launchIn(screenModelScope)
                 }
                 val needRefreshInfo = !initialAnime.initialized
                 val needRefreshEpisode = initialEpisodes.isEmpty() || isLocal || isTelegram

@@ -82,7 +82,7 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
             player.setOptionString("gpu-shader-cache-dir", cacheDir)
             player.setOptionString("icc-cache-dir", cacheDir)
             player.setOptionString("msg-level", "all=$logLvl")
-            player.setOptionString("force-window", "yes")
+            player.setOptionString("force-window", "no")
             initOptions(vo)
         }
         mpv = engine
@@ -113,6 +113,7 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         if (surfaceAttached || mpv?.isInitialized != true) return
         super.surfaceCreated(holder)
         surfaceAttached = true
+        mpv?.setPropertyString("force-window", "yes")
         val frame = holder.surfaceFrame
         if (frame.width() > 0 && frame.height() > 0) {
             mpv?.setPropertyString("android-surface-size", "${frame.width()}x${frame.height()}")

@@ -15,7 +15,6 @@ import tachiyomi.domain.source.service.SourceManager
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.util.concurrent.ConcurrentHashMap
-
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 
@@ -56,52 +55,73 @@ data class Download(
 
     // Rich Notification Fields
     @Transient var speed: String = ""
+
     @Transient var eta: String = ""
+
     @Transient var etaSecondsRemaining: Long? = null
+
     @Transient var speedBytesPerSecond: Double = 0.0
     var totalSize: Long = -1L
     var totalDuration: Long = 0L
+
     @Transient var downloadedSize: String = ""
+
     @Transient var downloadedSegments: Int = 0
     var totalSegments: Int = 0
+
     @Transient var activeThreads: Int = 0
     var engineType: String = "" // "HLS", "DASH", or "Normal"
+
     @Transient var interruptedState: State? = null
-    
+
     // 1DM-style granular progress
     @Transient val partProgress = ConcurrentHashMap<Int, Float>()
+
     @Transient val segmentProgress = ConcurrentHashMap<Int, Boolean>()
+
     @Transient var lastNotifiedTime: Long = 0L
-    
+
     // PERFORMANCE: Atomic accumulators for lock-free metric updates
     private val totalBytesAccumulator = AtomicLong(0)
     val downloadedBytesCount: Long
         get() = totalBytesAccumulator.get()
-    private var lastUpdateTime: Long = System.currentTimeMillis()
-    private val lastBytesRead = AtomicLong(0)
-    private val speedSamples = java.util.concurrent.CopyOnWriteArrayList<Double>()
+
+    @Transient
+    private var speedWindow: ArrayDeque<Pair<Long, Long>>? = null
+
+    @Transient
+    private var lastByteGrowthTime: Long = 0L
+
+    @Transient
+    private var lastObservedBytes: Long = 0L
+
+    @Transient
+    private var lastMetricComputeTime: Long = 0L
+
     @Volatile
     private var ewmaSpeedBytesPerSec: Double = 0.0
+
+    private fun ensureSpeedWindow(): ArrayDeque<Pair<Long, Long>> =
+        speedWindow ?: ArrayDeque<Pair<Long, Long>>().also { speedWindow = it }
 
     /**
      * Updates the status of the download
      */
     override fun update(bytesRead: Long, contentLength: Long, done: Boolean) {
-        if (contentLength > 0) {
+        if (contentLength > 0L) {
             totalSize = contentLength
         }
-        totalBytesAccumulator.set(bytesRead)
-        
-        // ANZ -->
-        val newProgress = when { // ANZ
-            totalSize > 0 -> (100 * bytesRead / totalSize).toInt().coerceIn(0, 100)
-            totalSegments > 0 -> (100 * downloadedSegments / totalSegments).toInt().coerceIn(0, 100)
+        val clampedBytes = bytesRead.coerceAtLeast(0L)
+        totalBytesAccumulator.set(clampedBytes)
+
+        val newProgress = when {
+            totalSize > 0L -> (PERCENT_MAX_INT * clampedBytes / totalSize).toInt().coerceIn(0, PERCENT_MAX_INT)
+            totalSegments > 0 -> (PERCENT_MAX_INT * downloadedSegments / totalSegments).toInt().coerceIn(0, PERCENT_MAX_INT)
             progress > 0 -> progress
             else -> 0
         }
-        // ANZ <--
-        
-        calculateSpeed(bytesRead)
+
+        calculateSpeed(clampedBytes, forceMetricsRefresh = done)
 
         if (progress != newProgress) progress = newProgress
     }
@@ -110,10 +130,20 @@ data class Download(
      * Updates only the speed of the download
      */
     fun updateSpeed(bytesRead: Long) {
-        totalBytesAccumulator.set(bytesRead)
-        calculateSpeed(bytesRead)
+        val clampedBytes = bytesRead.coerceAtLeast(0L)
+        totalBytesAccumulator.set(clampedBytes)
+        calculateSpeed(clampedBytes, forceMetricsRefresh = false)
     }
 
+    fun refreshMetricsIfActive() {
+        if (status != State.DOWNLOADING) return
+        val currentBytes = totalBytesAccumulator.get()
+        if (currentBytes > 0L) {
+            calculateSpeed(currentBytes, forceMetricsRefresh = false)
+        }
+    }
+
+    @Synchronized
     fun clearProgress() {
         progress = 0
         speed = ""
@@ -126,76 +156,132 @@ data class Download(
         activeThreads = 0
         partProgress.clear()
         segmentProgress.clear()
-        lastUpdateTime = System.currentTimeMillis()
-        lastBytesRead.set(0)
-        totalBytesAccumulator.set(0)
-        speedSamples.clear()
+        totalBytesAccumulator.set(0L)
+        ensureSpeedWindow().clear()
+        lastByteGrowthTime = 0L
+        lastObservedBytes = 0L
+        lastMetricComputeTime = 0L
         ewmaSpeedBytesPerSec = 0.0
     }
 
-    private fun calculateSpeed(bytesRead: Long) {
+    @Suppress("CyclomaticComplexMethod", "ReturnCount")
+    @Synchronized
+    private fun calculateSpeed(bytesRead: Long, forceMetricsRefresh: Boolean) {
+        downloadedSize = if (totalSize > bytesRead) {
+            "${formatSize(bytesRead)} / ${formatSize(totalSize)}"
+        } else {
+            formatSize(bytesRead)
+        }
+
+        if (bytesRead <= 0L) return
+
         val now = System.currentTimeMillis()
-        val timeDiff = (now - lastUpdateTime) / 1000.0
+        val window = ensureSpeedWindow()
+        if (window.isEmpty()) {
+            window.addLast(now to bytesRead)
+            lastByteGrowthTime = now
+            lastObservedBytes = bytesRead
+            lastMetricComputeTime = now
+            return
+        }
 
-        // Refresh metrics every 400ms using fast-adapting EWMA for responsive speed and ETA.
-        if (timeDiff >= SPEED_SAMPLE_INTERVAL_SECS) {
-            val bytesDiff = (bytesRead - lastBytesRead.get()).coerceAtLeast(0L)
-            val currentSpeed = bytesDiff / timeDiff
-            val prevSpeed = ewmaSpeedBytesPerSec
-            val smoothSpeed = if (prevSpeed <= 0.0) {
-                currentSpeed
+        if (bytesRead < lastObservedBytes) {
+            window.clear()
+            window.addLast(now to bytesRead)
+            lastByteGrowthTime = now
+            lastObservedBytes = bytesRead
+            lastMetricComputeTime = now
+            return
+        }
+
+        if (bytesRead > lastObservedBytes) {
+            lastObservedBytes = bytesRead
+            lastByteGrowthTime = now
+            if (now - window.last().first >= MIN_SAMPLE_PUSH_MS) {
+                window.addLast(now to bytesRead)
             } else {
-                (EWMA_CURRENT_WEIGHT * currentSpeed) + (EWMA_PREVIOUS_WEIGHT * prevSpeed)
-            }.coerceAtLeast(0.0)
-            ewmaSpeedBytesPerSec = smoothSpeed
-            speedBytesPerSecond = smoothSpeed
-
-            speed = when {
-                smoothSpeed > 1024 * 1024 -> "%.2f MB/s".format(smoothSpeed / (1024 * 1024))
-                smoothSpeed > 1024 -> "%.1f KB/s".format(smoothSpeed / 1024)
-                else -> "${smoothSpeed.toLong()} B/s"
+                window.removeLast()
+                window.addLast(now to bytesRead)
             }
+        }
 
-            downloadedSize = formatSize(bytesRead)
-            if (totalSize > bytesRead) {
-                downloadedSize += " / " + formatSize(totalSize)
-            }
+        val cutoff = now - SPEED_WINDOW_MS
+        while (window.size > 2 && window[1].first <= cutoff) {
+            window.removeFirst()
+        }
 
-            if (totalSize > bytesRead && smoothSpeed > 0.0) {
-                val remainingBytes = totalSize - bytesRead
-                val remainingSeconds = ceil(remainingBytes / smoothSpeed).toLong().coerceAtLeast(1L)
-                etaSecondsRemaining = remainingSeconds
-                eta = formatRemainingTime(remainingSeconds)
-            } else if (totalDuration > 0 && progress > 0 && smoothSpeed > 0.0) {
-                val downloadedFraction = (progress / 100.0).coerceIn(0.01, 1.0)
-                val estimatedTotal = bytesRead / downloadedFraction
-                val remainingBytes = (estimatedTotal - bytesRead).toLong().coerceAtLeast(0L)
-                val remainingSeconds = ceil(remainingBytes / smoothSpeed).toLong().coerceAtLeast(1L)
-                etaSecondsRemaining = remainingSeconds
-                eta = formatRemainingTime(remainingSeconds)
-            } else {
-                etaSecondsRemaining = null
-                eta = ""
-            }
+        if (!forceMetricsRefresh && (now - lastMetricComputeTime) < SPEED_COMPUTE_INTERVAL_MS) {
+            return
+        }
 
-            lastUpdateTime = now
-            lastBytesRead.set(bytesRead)
+        val oldest = window.first()
+        val elapsedSec = (now - oldest.first) / MILLIS_PER_SECOND_DOUBLE
+        if (elapsedSec < MIN_SPEED_WINDOW_SECS) {
+            return
+        }
+
+        val windowBytes = (lastObservedBytes - oldest.second).coerceAtLeast(0L)
+        val rawWindowSpeed = if (now - lastByteGrowthTime >= STALL_ZERO_TIMEOUT_MS) {
+            0.0
+        } else {
+            windowBytes / elapsedSec
+        }
+        val smoothSpeed = if (ewmaSpeedBytesPerSec <= 0.0) {
+            rawWindowSpeed
+        } else if (rawWindowSpeed <= 0.0) {
+            0.0
+        } else {
+            (EWMA_CURRENT_WEIGHT * rawWindowSpeed) + (EWMA_PREVIOUS_WEIGHT * ewmaSpeedBytesPerSec)
+        }.coerceAtLeast(0.0)
+
+        ewmaSpeedBytesPerSec = smoothSpeed
+        speedBytesPerSecond = smoothSpeed
+        lastMetricComputeTime = now
+
+        speed = when {
+            smoothSpeed >= BYTES_PER_MB -> "%.2f MB/s".format(smoothSpeed / BYTES_PER_MB)
+            smoothSpeed >= BYTES_PER_KB -> "%.1f KB/s".format(smoothSpeed / BYTES_PER_KB)
+            else -> "${smoothSpeed.toLong()} B/s"
+        }
+
+        if (totalSize > bytesRead && smoothSpeed > 0.0) {
+            val remainingBytes = totalSize - bytesRead
+            val remainingSeconds = ceil(remainingBytes / smoothSpeed).toLong().coerceAtLeast(1L)
+            etaSecondsRemaining = remainingSeconds
+            eta = formatRemainingTime(remainingSeconds)
+        } else if (totalDuration > 0L && progress > 0 && smoothSpeed > 0.0) {
+            val downloadedFraction = (progress / PERCENT_MAX_DOUBLE).coerceIn(MIN_PROGRESS_FRACTION, 1.0)
+            val estimatedTotal = bytesRead / downloadedFraction
+            val remainingBytes = (estimatedTotal - bytesRead).toLong().coerceAtLeast(0L)
+            val remainingSeconds = ceil(remainingBytes / smoothSpeed).toLong().coerceAtLeast(1L)
+            etaSecondsRemaining = remainingSeconds
+            eta = formatRemainingTime(remainingSeconds)
+        } else {
+            etaSecondsRemaining = null
+            eta = ""
         }
     }
 
     private fun formatRemainingTime(seconds: Long): String {
         return when {
-            seconds >= 3600 -> "%dh %dm %ds".format(seconds / 3600, (seconds % 3600) / 60, seconds % 60)
-            seconds >= 60 -> "%dm %ds".format(seconds / 60, seconds % 60)
+            seconds >= SECONDS_PER_HOUR -> "%dh %dm %ds".format(
+                seconds / SECONDS_PER_HOUR,
+                (seconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE,
+                seconds % SECONDS_PER_MINUTE,
+            )
+            seconds >= SECONDS_PER_MINUTE -> "%dm %ds".format(
+                seconds / SECONDS_PER_MINUTE,
+                seconds % SECONDS_PER_MINUTE,
+            )
             else -> "%ds".format(seconds)
         }
     }
 
     private fun formatSize(bytes: Long): String {
         return when {
-            bytes >= 1024 * 1024 * 1024 -> "%.2f GB".format(bytes.toDouble() / (1024 * 1024 * 1024))
-            bytes >= 1024 * 1024 -> "%.1f MB".format(bytes.toDouble() / (1024 * 1024))
-            bytes >= 1024 -> "%.1f KB".format(bytes.toDouble() / 1024)
+            bytes >= BYTES_PER_GB -> "%.2f GB".format(bytes.toDouble() / BYTES_PER_GB)
+            bytes >= BYTES_PER_MB -> "%.1f MB".format(bytes.toDouble() / BYTES_PER_MB)
+            bytes >= BYTES_PER_KB -> "%.1f KB".format(bytes.toDouble() / BYTES_PER_KB)
             else -> "$bytes B"
         }
     }
@@ -213,9 +299,22 @@ data class Download(
     }
 
     companion object {
-        private const val SPEED_SAMPLE_INTERVAL_SECS = 0.4
-        private const val EWMA_CURRENT_WEIGHT = 0.45
-        private const val EWMA_PREVIOUS_WEIGHT = 0.55
+        private const val PERCENT_MAX_INT = 100
+        private const val PERCENT_MAX_DOUBLE = 100.0
+        private const val MIN_PROGRESS_FRACTION = 0.01
+        private const val MILLIS_PER_SECOND_DOUBLE = 1000.0
+        private const val SPEED_WINDOW_MS = 4_000L
+        private const val SPEED_COMPUTE_INTERVAL_MS = 350L
+        private const val MIN_SAMPLE_PUSH_MS = 150L
+        private const val MIN_SPEED_WINDOW_SECS = 0.35
+        private const val STALL_ZERO_TIMEOUT_MS = 5_000L
+        private const val EWMA_CURRENT_WEIGHT = 0.60
+        private const val EWMA_PREVIOUS_WEIGHT = 0.40
+        private const val BYTES_PER_KB = 1024L
+        private const val BYTES_PER_MB = 1024L * 1024L
+        private const val BYTES_PER_GB = 1024L * 1024L * 1024L
+        private const val SECONDS_PER_MINUTE = 60L
+        private const val SECONDS_PER_HOUR = 3600L
 
         suspend fun fromEpisodeId(
             episodeId: Long,

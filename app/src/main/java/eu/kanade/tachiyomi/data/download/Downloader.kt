@@ -1004,7 +1004,7 @@ class Downloader(
                                                     (localDownloaded.toDouble() / partTotalSize.coerceAtLeast(1L)).toFloat().coerceIn(0f, 1f)
 
                                                 val now = System.currentTimeMillis()
-                                                if (now - lastUpdate > 500L) {
+                                                if (now - lastUpdate >= 300L) {
                                                     download.update(downloadedBytes.sum(), size, false)
                                                     notifier.onProgressChange(download)
                                                     store.update(download)
@@ -1102,7 +1102,7 @@ class Downloader(
                             }
 
                             val now = System.currentTimeMillis()
-                            if (now - lastUpdate > 500L) {
+                            if (now - lastUpdate >= 300L) {
                                 download.update(totalRead, size, false)
                                 notifier.onProgressChange(download)
                                 lastUpdate = now
@@ -1608,7 +1608,7 @@ class Downloader(
             }
             // ANZ <--
             
-            if (now - lastUpdate > 500L) {
+            if (now - lastUpdate >= 300L) {
                 lastUpdate = now
                 notifier.onProgressChange(download)
                 store.update(download)
