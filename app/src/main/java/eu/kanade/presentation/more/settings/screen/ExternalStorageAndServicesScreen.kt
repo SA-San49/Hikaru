@@ -58,6 +58,7 @@ import eu.kanade.presentation.more.components.ExpressiveStatusPill
 import eu.kanade.presentation.more.components.MoreSection
 import eu.kanade.presentation.more.settings.screen.cloud.CloudProviderBadge
 import eu.kanade.presentation.more.settings.screen.cloud.CloudStorageScreen
+import eu.kanade.presentation.more.settings.screen.cloud.formatQuotaSummary
 import eu.kanade.presentation.more.settings.screen.telegram.TelegramScreen
 import eu.kanade.presentation.theme.LocalSettingsAccentColor
 import eu.kanade.presentation.util.Screen
@@ -446,52 +447,68 @@ private fun CloudStorageConnectorRow(
 ) {
     val isConnected = session != null && session.accessToken.isNotBlank()
     val subtitle = when {
-        isConnected && session.accountLabel.isNotBlank() -> session.accountLabel
-        isConnected -> "Connected"
-        else -> provider.authMode.label
+        isConnected -> buildString {
+            append(session.accountLabel.ifBlank { "Connected" })
+            val quota = formatQuotaSummary(session)
+            if (quota.isNotBlank()) {
+                append(" • ")
+                append(quota)
+            }
+        }
+        else -> provider.tagline
     }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CloudProviderBadge(provider = provider)
-        Spacer(Modifier.width(14.dp))
+        Spacer(modifier = Modifier.width(16.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = provider.displayName,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                if (isConnected) {
-                    ExpressiveStatusPill(
-                        text = "CONNECTED",
-                        containerColor = accentColor.copy(alpha = 0.2f),
-                        contentColor = accentColor,
-                        borderColor = accentColor.copy(alpha = 0.45f),
-                    )
-                }
-            }
-            Spacer(Modifier.height(2.dp))
             Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = provider.displayName,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
+                ),
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 1.dp),
+            )
         }
-        Icon(
-            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Spacer(modifier = Modifier.width(8.dp))
+        if (isConnected) {
+            ExpressiveStatusPill(
+                text = "CONNECTED",
+                containerColor = accentColor.copy(alpha = 0.2f),
+                contentColor = accentColor,
+                borderColor = accentColor.copy(alpha = 0.45f),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+        }
+        Surface(
+            modifier = Modifier.size(28.dp),
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                )
+            }
+        }
     }
 }

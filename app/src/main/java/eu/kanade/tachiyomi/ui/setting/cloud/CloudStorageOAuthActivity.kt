@@ -12,12 +12,14 @@ class CloudStorageOAuthActivity : BaseOAuthLoginActivity() {
 
     override fun handleResult(data: Uri?) {
         lifecycleScope.launch {
-            val result = CloudOAuthManager.handleCallback(this@CloudStorageOAuthActivity, data)
+            val result = CloudOAuthManager.handleDeepLink(this@CloudStorageOAuthActivity, data)
             result.onSuccess { session ->
-                toast(
-                    "Connected to ${session.provider.displayName}",
-                    Toast.LENGTH_LONG,
-                )
+                if (session != null) {
+                    toast(
+                        "Connected to ${session.provider.displayName}",
+                        Toast.LENGTH_LONG,
+                    )
+                }
             }.onFailure { err ->
                 toast(
                     err.message ?: "Cloud sign-in failed",

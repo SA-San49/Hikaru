@@ -21,7 +21,6 @@ data class PendingOAuthAttempt(
 
 @Suppress("TooManyFunctions")
 object CloudStorageStore {
-
     private const val PREF_FILE = "cloud_storage_prefs"
     private const val KEY_SESSION_PREFIX = "session_"
     private const val KEY_CLIENT_ID_PREFIX = "client_id_"
@@ -70,6 +69,8 @@ object CloudStorageStore {
             put("apiHost", session.apiHost)
             put("extraSecret", session.extraSecret)
             put("authVariant", session.authVariant)
+            put("quotaUsedBytes", session.quotaUsedBytes)
+            put("quotaTotalBytes", session.quotaTotalBytes)
         }.toString()
         prefs(context).edit {
             putString(KEY_SESSION_PREFIX + session.provider.id, json)
@@ -132,6 +133,10 @@ object CloudStorageStore {
         }
     }
 
+    fun clearPendingOAuthAttempt(context: Context) {
+        prefs(context).edit { remove(KEY_PENDING_OAUTH) }
+    }
+
     /**
      * Atomically validates and consumes the single-use OAuth state issued by this app.
      * Rejects missing, mismatched, or expired callbacks so another app cannot forge a sign-in.
@@ -144,14 +149,11 @@ object CloudStorageStore {
     ): PendingOAuthAttempt? {
         val p = prefs(context)
         val raw = p.getString(KEY_PENDING_OAUTH, null)
-        // Consume unconditionally so a state token can never be replayed.
         p.edit { remove(KEY_PENDING_OAUTH) }
         if (raw.isNullOrBlank() || returnedState.isNullOrBlank()) return null
-
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val provider = CloudProvider.fromId(obj.optString("provider")) ?: return null
         if (expectedProvider != null && expectedProvider != provider) return null
-
         val savedState = obj.optString("state")
         val issuedAt = obj.optLong("issuedAtMs", 0L)
         val now = System.currentTimeMillis()
@@ -163,7 +165,6 @@ object CloudStorageStore {
             returnedState.toByteArray(Charsets.UTF_8),
         )
         if (!stateMatches) return null
-
         return PendingOAuthAttempt(
             provider = provider,
             state = savedState,
@@ -189,6 +190,8 @@ object CloudStorageStore {
             apiHost = obj.optString("apiHost"),
             extraSecret = obj.optString("extraSecret"),
             authVariant = obj.optString("authVariant"),
+            quotaUsedBytes = obj.optLong("quotaUsedBytes", -1L),
+            quotaTotalBytes = obj.optLong("quotaTotalBytes", -1L),
         )
     }
 

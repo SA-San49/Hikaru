@@ -1,91 +1,147 @@
 package eu.kanade.tachiyomi.data.cloud
 
-import java.util.Locale
+import androidx.annotation.DrawableRes
+import eu.kanade.tachiyomi.R
 
 enum class CloudAuthMode(val label: String) {
-    BROWSER_OAUTH("Browser login"),
-    DIRECT_API_LOGIN("Direct API login"),
+    BROWSER_OAUTH("Browser sign-in (OAuth 2.0)"),
+    DIRECT_API("Direct API sign-in"),
+    WEB_SESSION("Web session & OAuth"),
 }
 
-@Suppress("MagicNumber")
 enum class CloudProvider(
     val id: String,
     val displayName: String,
-    val shortBadge: String,
-    val brandColorHex: Long,
+    val tagline: String,
     val authMode: CloudAuthMode,
-    val redirectUri: String,
-    val clientIdLabel: String,
+    val brandColorHex: Long,
+    val iconSurfaceHex: Long,
+    val isLightIconSurface: Boolean,
+    @DrawableRes val logoRes: Int,
+    val loopbackHost: String,
     val supportsClientSecret: Boolean,
-    val developerDocsUrl: String,
-    val authSummary: String,
+    val requiresClientSecret: Boolean,
+    val consoleUrl: String,
+    val setupSteps: List<String>,
 ) {
     GOOGLE_DRIVE(
-        id = "gdrive",
+        id = "google_drive",
         displayName = "Google Drive",
-        shortBadge = "GD",
-        brandColorHex = 0xFF1A73E8,
+        tagline = "My Drive, Shared with me & Shared Drives",
         authMode = CloudAuthMode.BROWSER_OAUTH,
-        redirectUri = "hikaru://cloud-auth/gdrive",
-        clientIdLabel = "Google OAuth Client ID",
+        brandColorHex = 0xFF4285F4L,
+        iconSurfaceHex = 0xFFFFFFFFL,
+        isLightIconSurface = true,
+        logoRes = R.drawable.ic_cloud_google_drive,
+        loopbackHost = "127.0.0.1",
         supportsClientSecret = true,
-        developerDocsUrl = "https://console.cloud.google.com/apis/credentials",
-        authSummary = "Signs in via your default browser using Google OAuth 2.0 + PKCE and redirects back to Hikaru.",
+        requiresClientSecret = false,
+        consoleUrl = "https://console.cloud.google.com/apis/credentials",
+        setupSteps = listOf(
+            "Open Google Cloud Console and enable Google Drive API.",
+            "Create an OAuth Client ID of type Desktop app (loopback http://127.0.0.1 is allowed automatically).",
+            "Paste the Client ID (and Client Secret if shown) below, then tap Sign in with Browser.",
+        ),
     ),
     DROPBOX(
         id = "dropbox",
         displayName = "Dropbox",
-        shortBadge = "DB",
-        brandColorHex = 0xFF0061FF,
+        tagline = "Personal & team folders via Dropbox API v2",
         authMode = CloudAuthMode.BROWSER_OAUTH,
-        redirectUri = "hikaru://cloud-auth/dropbox",
-        clientIdLabel = "Dropbox App Key",
+        brandColorHex = 0xFF0061FFL,
+        iconSurfaceHex = 0xFF0061FFL,
+        isLightIconSurface = false,
+        logoRes = R.drawable.ic_cloud_dropbox,
+        loopbackHost = "localhost",
         supportsClientSecret = false,
-        developerDocsUrl = "https://www.dropbox.com/developers/apps",
-        authSummary = "Signs in via your default browser using Dropbox OAuth 2.0 + PKCE (no secret needed) and redirects back to Hikaru.",
+        requiresClientSecret = false,
+        consoleUrl = "https://www.dropbox.com/developers/apps",
+        setupSteps = listOf(
+            "Create a Scoped App in Dropbox App Console with Full Dropbox access.",
+            "Under Permissions, enable files.metadata.read, files.content.read, and account_info.read.",
+            "Add http://localhost:53682/ under OAuth 2 Redirect URIs, then paste your App Key below.",
+        ),
     ),
     MEGA(
         id = "mega",
         displayName = "MEGA",
-        shortBadge = "MG",
-        brandColorHex = 0xFFD9272E,
-        authMode = CloudAuthMode.DIRECT_API_LOGIN,
-        redirectUri = "",
-        clientIdLabel = "",
+        tagline = "End-to-end encrypted cloud drive with 2FA",
+        authMode = CloudAuthMode.DIRECT_API,
+        brandColorHex = 0xFFD9272EL,
+        iconSurfaceHex = 0xFFD9272EL,
+        isLightIconSurface = false,
+        logoRes = R.drawable.ic_cloud_mega,
+        loopbackHost = "",
         supportsClientSecret = false,
-        developerDocsUrl = "https://mega.io/developers",
-        authSummary = "Uses MEGA's official zero-knowledge API login directly in-app with optional 2FA.",
+        requiresClientSecret = false,
+        consoleUrl = "https://mega.nz",
+        setupSteps = listOf(
+            "Enter your MEGA account email and password.",
+            "If two-factor authentication is enabled on your account, enter the 6-digit code.",
+            "Files decrypt locally on your device during streaming and download.",
+        ),
     ),
     TERABOX(
         id = "terabox",
         displayName = "TeraBox",
-        shortBadge = "TB",
-        brandColorHex = 0xFF2B6BF3,
-        authMode = CloudAuthMode.BROWSER_OAUTH,
-        redirectUri = "hikaru://cloud-auth/terabox",
-        clientIdLabel = "TeraBox Open Platform App Key",
+        tagline = "Web session cookie or Open Platform OAuth",
+        authMode = CloudAuthMode.WEB_SESSION,
+        brandColorHex = 0xFF1B6EF3L,
+        iconSurfaceHex = 0xFF1B6EF3L,
+        isLightIconSurface = false,
+        logoRes = R.drawable.ic_cloud_terabox,
+        loopbackHost = "localhost",
         supportsClientSecret = true,
-        developerDocsUrl = "https://www.terabox.com/integrations/docs?lang=en",
-        authSummary = "Signs in via your default browser using TeraBox Open Platform OAuth and redirects back to Hikaru.",
+        requiresClientSecret = true,
+        consoleUrl = "https://www.terabox.com/main",
+        setupSteps = listOf(
+            "Tap Open TeraBox in Browser and sign in to your account.",
+            "Copy your ndus cookie value (or full Cookie header) and paste it below.",
+            "Hikaru automatically detects your TeraBox region host and refreshes jsToken.",
+        ),
     ),
     PCLOUD(
         id = "pcloud",
         displayName = "pCloud",
-        shortBadge = "pC",
-        brandColorHex = 0xFF17B8D4,
+        tagline = "US & Europe regions with direct streaming",
         authMode = CloudAuthMode.BROWSER_OAUTH,
-        redirectUri = "hikaru://cloud-auth/pcloud",
-        clientIdLabel = "pCloud Client ID",
+        brandColorHex = 0xFF17B8D4L,
+        iconSurfaceHex = 0xFF17B8D4L,
+        isLightIconSurface = false,
+        logoRes = R.drawable.ic_cloud_pcloud,
+        loopbackHost = "localhost",
         supportsClientSecret = true,
-        developerDocsUrl = "https://docs.pcloud.com/",
-        authSummary = "Signs in via your default browser using pCloud OAuth 2.0 (US & EU regions) and redirects back to Hikaru.",
+        requiresClientSecret = false,
+        consoleUrl = "https://docs.pcloud.com/my_apps/",
+        setupSteps = listOf(
+            "Create an app in pCloud Developer Console and add http://localhost:53682/ as Redirect URI.",
+            "Paste your Client ID below (Client Secret is optional — leave blank for PKCE/token flow).",
+            "US and EU data centers are detected automatically on sign-in.",
+        ),
     ),
     ;
 
+    val defaultRedirectUri: String
+        get() = if (loopbackHost.isNotBlank()) {
+            "http://$loopbackHost:${CloudOAuthCallbackServer.DEFAULT_PORT}/"
+        } else {
+            ""
+        }
+
     companion object {
-        fun fromId(id: String?): CloudProvider? =
-            entries.firstOrNull { it.id.equals(id, ignoreCase = true) }
+        fun fromId(id: String?): CloudProvider? = entries.firstOrNull { it.id == id }
     }
+}
+
+data class CloudQuota(
+    val usedBytes: Long = -1L,
+    val totalBytes: Long = -1L,
+) {
+    val hasValidQuota: Boolean
+        get() = totalBytes > 0L && usedBytes >= 0L
+
+    val fraction: Float
+        get() = if (!hasValidQuota) 0f else (usedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
 }
 
 data class CloudSession(
@@ -97,7 +153,12 @@ data class CloudSession(
     val apiHost: String = "",
     val extraSecret: String = "",
     val authVariant: String = "",
-)
+    val quotaUsedBytes: Long = -1L,
+    val quotaTotalBytes: Long = -1L,
+) {
+    val quota: CloudQuota
+        get() = CloudQuota(quotaUsedBytes, quotaTotalBytes)
+}
 
 data class CloudEntry(
     val id: String,
@@ -105,21 +166,34 @@ data class CloudEntry(
     val isFolder: Boolean,
     val sizeBytes: Long = 0L,
     val mimeType: String = "",
-    val modifiedMs: Long = 0L,
+    val modifiedAtMs: Long = 0L,
     val path: String = "",
-    val extraKey: String = "",
+    val downloadHint: String = "",
+    val cryptoKey: String = "",
+    val cryptoIv: String = "",
 ) {
     val isVideo: Boolean
         get() {
             if (isFolder) return false
             if (mimeType.startsWith("video/", ignoreCase = true)) return true
-            val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+            val ext = name.substringAfterLast('.', "").lowercase()
             return ext in VIDEO_EXTENSIONS
+        }
+
+    val isAudio: Boolean
+        get() {
+            if (isFolder) return false
+            if (mimeType.startsWith("audio/", ignoreCase = true)) return true
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return ext in AUDIO_EXTENSIONS
         }
 
     companion object {
         private val VIDEO_EXTENSIONS = setOf(
             "mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "flv", "wmv", "3gp", "mpg", "mpeg",
+        )
+        private val AUDIO_EXTENSIONS = setOf(
+            "mp3", "flac", "aac", "ogg", "opus", "wav", "m4a",
         )
     }
 }
