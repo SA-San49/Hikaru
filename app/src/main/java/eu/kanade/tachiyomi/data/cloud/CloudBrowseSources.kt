@@ -31,7 +31,7 @@ object CloudBrowseSources {
     private const val PREF_NAME = "cloud_browse_sources_prefs"
     private const val KEY_ENTRIES = "entries_json"
     private const val SOURCE_ID_PREFIX = 0x434C_0000_0000_0000L
-    private const val SOURCE_ID_MASK = 0xFFFF_0000_0000_0000L
+    private const val SOURCE_ID_MASK = -0x1000000000000L
     private const val SOURCE_ID_BODY_MASK = 0x0000_FFFF_FFFF_FFFFL
     private const val FNV_OFFSET = -3750763034362895579L
     private const val FNV_PRIME = 1099511628211L

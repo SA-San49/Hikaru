@@ -699,8 +699,12 @@ class CloudCatalogueSource(
                 pv.video.fileName.ifBlank { pv.video.title }
             } else {
                 TelegramAnimeParser.formatEpisodeLabel(
-                    parsed = pv.parsed.copy(episodeNumber = epNum),
-                    fallbackIndex = epNum.toInt().coerceAtLeast(1),
+                    epNum = epNum,
+                    epEnd = pv.parsed.episodeEnd,
+                    rawSeason = pv.parsed.rawSeason,
+                    kind = pv.parsed.kind,
+                    isFinalSeason = pv.parsed.isFinalSeason,
+                    variantLabel = null,
                 )
             }
 

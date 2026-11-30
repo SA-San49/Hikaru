@@ -736,7 +736,7 @@ private fun CloudSignInContent(
                         MegaApiClient.login(
                             email = megaEmail.trim(),
                             password = megaPassword,
-                            mfaCode = megaMfaCode.trim().takeIf { it.isNotBlank() },
+                            mfaCode = megaMfaCode.trim(),
                         ).onSuccess { session ->
                             CloudStorageStore.saveSession(context, session)
                             CloudStorageClient.invalidateCache(CloudProvider.MEGA)
@@ -786,13 +786,13 @@ private fun CloudSignInContent(
                         setupExpanded = true
                         return@OAuthBrowserSignInCard
                     }
-                    CloudStorageStore.saveOAuthAppConfig(context, provider, trimmedId, trimmedSecret)
-                    CloudOAuthManager.startBrowserOAuth(context, provider, trimmedId, trimmedSecret)
+                    CloudStorageStore.saveClientConfig(context, provider, trimmedId, trimmedSecret)
+                    CloudOAuthManager.startBrowserLogin(context, provider, trimmedId, trimmedSecret)
                         .onFailure { err ->
                             localError = err.message ?: "Could not launch browser sign-in"
                         }
                 },
-                onCancelWait = { CloudOAuthCallbackServer.cancel() },
+                onCancelWait = { CloudOAuthCallbackServer.cancel(context) },
             )
         }
     }
@@ -1025,7 +1025,7 @@ private fun OAuthBrowserSignInCard(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Text(
-                                    text = provider.redirectUri,
+                                    text = provider.defaultRedirectUri,
                                     style = MaterialTheme.typography.bodySmall.copy(
                                         fontFamily = FontFamily.Monospace,
                                     ),
@@ -1033,7 +1033,7 @@ private fun OAuthBrowserSignInCard(
                                 )
                             }
                             IconButton(
-                                onClick = { copyText(context, "Redirect URI", provider.redirectUri) },
+                                onClick = { copyText(context, "Redirect URI", provider.defaultRedirectUri) },
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.ContentCopy,
@@ -1047,7 +1047,7 @@ private fun OAuthBrowserSignInCard(
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("Open ${provider.consoleLabel}")
+                            Text("Open ${provider.displayName} Developer Console")
                             Spacer(modifier = Modifier.width(6.dp))
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
