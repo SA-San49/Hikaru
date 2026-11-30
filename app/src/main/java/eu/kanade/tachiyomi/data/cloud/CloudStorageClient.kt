@@ -1,12 +1,7 @@
 package eu.kanade.tachiyomi.data.cloud
 
-import android.content.ContentValues
 import android.content.Context
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import eu.kanade.tachiyomi.network.NetworkHelper
-import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -16,50 +11,36 @@ import org.json.JSONArray
 import org.json.JSONObject
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
-import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.io.OutputStream
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.TimeZone
 
 /**
- * Unified cloud browsing, streaming, and downloading client across Google Drive,
- * Dropbox, MEGA, TeraBox, and pCloud.
- *
- * Follows rclone protocol patterns: full pagination, Shared Drives + Shortcuts +
- * acknowledgeAbuse=true on Google Drive, list_folder/continue + download fallback on Dropbox,
- * strict pCloud hostname validation, go-mega tree & path-range decryption on MEGA,
- * and automatic jsToken / filemetas dlink resolution on TeraBox.
+ * Unified cloud browsing, recursive media scanning (for Browse Extensions), and high-speed
+ * 15 MB buffered streaming across Google Drive, Dropbox, MEGA, Microsoft OneDrive, and pCloud.
  */
 @Suppress("TooManyFunctions", "LargeClass", "MagicNumber")
 object CloudStorageClient {
     const val GOOGLE_DRIVE_ROOT = "root"
     const val GOOGLE_DRIVE_SHARED = "sharedWithMe"
+    const val ONEDRIVE_ROOT = "root"
+    const val ONEDRIVE_SHARED = "sharedWithMe"
 
     private const val MAX_PAGES = 10
+    private const val MAX_SCAN_FOLDERS = 40
     private const val GOOGLE_PAGE_SIZE = 200
     private const val DROPBOX_PAGE_SIZE = 500
-    private const val TERABOX_PAGE_SIZE = 200
-    private const val DOWNLOAD_BUFFER_BYTES = 65_536
+    private const val ONEDRIVE_PAGE_SIZE = 200
     private const val PCLOUD_DEFAULT_HOST = "api.pcloud.com"
-    private const val TERABOX_DEFAULT_HOST = "www.terabox.com"
-    private const val TERABOX_USER_AGENT =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     private const val GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
     private const val GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+    private const val GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 
     private val DRIVE_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,256}$")
-    private val TERABOX_HOST_ALLOWLIST = setOf(
-        "www.terabox.com",
-        "www.1024tera.com",
-        "www.teraboxapp.com",
-        "terabox.com",
-        "1024tera.com",
-    )
+    private val ONEDRIVE_ID_REGEX = Regex("^[A-Za-z0-9!._:-]{1,256}$")
 
     private val networkHelper: NetworkHelper by lazy { Injekt.get() }
     private val jsonMediaType = "application/json".toMediaType()
@@ -69,6 +50,11 @@ object CloudStorageClient {
 
     @Volatile
     private var cachedMegaTree: MegaApiClient.MegaTree? = null
+
+    data class ScannedMedia(
+        val videos: List<CloudEntry>,
+        val images: List<CloudEntry>,
+    )
 
     fun invalidateCache(provider: CloudProvider? = null) {
         if (provider == null || provider == CloudProvider.MEGA) {
@@ -81,7 +67,7 @@ object CloudStorageClient {
         CloudProvider.GOOGLE_DRIVE -> GOOGLE_DRIVE_ROOT
         CloudProvider.DROPBOX -> ""
         CloudProvider.MEGA -> ""
-        CloudProvider.TERABOX -> "/"
+        CloudProvider.ONEDRIVE -> ONEDRIVE_ROOT
         CloudProvider.PCLOUD -> "0"
     }
 
@@ -99,9 +85,61 @@ object CloudStorageClient {
                 CloudProvider.GOOGLE_DRIVE -> listGoogleDrive(session, folderId.ifBlank { GOOGLE_DRIVE_ROOT })
                 CloudProvider.DROPBOX -> listDropbox(session, folderId)
                 CloudProvider.MEGA -> listMega(session, folderId, forceRefresh)
-                CloudProvider.TERABOX -> listTeraBox(context, session, folderId.ifBlank { "/" })
+                CloudProvider.ONEDRIVE -> listOneDrive(session, folderId.ifBlank { ONEDRIVE_ROOT })
                 CloudProvider.PCLOUD -> listPcloud(session, folderId.ifBlank { "0" })
             }
+        }
+    }
+
+    /**
+     * Breadth-first scan of a cloud folder (up to [maxDepth] levels deep) collecting
+     * videos and local cover images for Cloud Browse Extensions.
+     */
+    suspend fun collectRecursiveMedia(
+        context: Context,
+        provider: CloudProvider,
+        rootFolderId: String,
+        maxDepth: Int = 3,
+        forceRefresh: Boolean = false,
+    ): Result<ScannedMedia> = withContext(Dispatchers.IO) {
+        runCatching {
+            val videos = ArrayList<CloudEntry>()
+            val images = ArrayList<CloudEntry>()
+            val visited = HashSet<String>()
+            val queue = ArrayDeque<Triple<String, Int, String>>()
+            queue.add(Triple(rootFolderId, 0, ""))
+            var scannedFolders = 0
+
+            while (queue.isNotEmpty() && scannedFolders < MAX_SCAN_FOLDERS) {
+                val (fid, depth, folderLabel) = queue.removeFirst()
+                if (!visited.add(fid)) continue
+                val items = listFolder(
+                    context = context,
+                    provider = provider,
+                    folderId = fid,
+                    forceRefresh = forceRefresh && scannedFolders == 0,
+                ).getOrElse { err ->
+                    if (scannedFolders == 0) throw err else emptyList()
+                }
+                scannedFolders++
+                for (entry in items) {
+                    val tagged = if (entry.path.isBlank() && folderLabel.isNotBlank()) {
+                        entry.copy(path = folderLabel)
+                    } else {
+                        entry
+                    }
+                    when {
+                        entry.isFolder -> {
+                            if (depth < maxDepth) {
+                                queue.add(Triple(entry.id, depth + 1, entry.name))
+                            }
+                        }
+                        entry.isVideo -> videos.add(tagged)
+                        entry.isImage -> images.add(tagged)
+                    }
+                }
+            }
+            ScannedMedia(videos = videos, images = images)
         }
     }
 
@@ -118,98 +156,14 @@ object CloudStorageClient {
                 CloudProvider.GOOGLE_DRIVE -> resolveGoogleDriveStream(session, entry)
                 CloudProvider.DROPBOX -> resolveDropboxStream(session, entry)
                 CloudProvider.MEGA -> MegaApiClient.resolveStream(session, entry).getOrThrow()
-                CloudProvider.TERABOX -> resolveTeraBoxStream(context, session, entry)
+                CloudProvider.ONEDRIVE -> resolveOneDriveStream(session, entry)
                 CloudProvider.PCLOUD -> resolvePcloudStream(session, entry)
             }
         }
     }
 
-    suspend fun downloadEntry(
-        context: Context,
-        provider: CloudProvider,
-        entry: CloudEntry,
-        onProgress: (Float) -> Unit,
-    ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val target = resolveStream(context, provider, entry).getOrThrow()
-            val safeName = sanitizeFilename(target.fileName.ifBlank { entry.name })
-            val reqBuilder = Request.Builder().url(target.url).get()
-            target.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-            networkHelper.downloadClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IOException("Download failed (HTTP ${resp.code})")
-                }
-                val body = resp.body ?: throw IOException("Empty download body")
-                val total = maxOf(body.contentLength(), target.sizeBytes, entry.sizeBytes)
-                writeToDownloads(context, provider.displayName, safeName) { out ->
-                    body.byteStream().use { input ->
-                        val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
-                        var copied = 0L
-                        var lastStep = 0L
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            out.write(buffer, 0, read)
-                            copied += read
-                            if (total > 0L && copied - lastStep >= 131_072L) {
-                                lastStep = copied
-                                onProgress((copied.toFloat() / total.toFloat()).coerceIn(0f, 1f))
-                            }
-                        }
-                        onProgress(1f)
-                    }
-                }
-            }
-            context.toast("Saved $safeName")
-            safeName
-        }
-    }
-
-    private fun sanitizeFilename(raw: String): String {
-        val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|\\r\\n]"), "_").trim().trim('.')
-        return cleaned.ifBlank { "download" }.take(180)
-    }
-
-    private fun writeToDownloads(
-        context: Context,
-        providerFolder: String,
-        fileName: String,
-        writer: (OutputStream) -> Unit,
-    ) {
-        val safeSubdir = sanitizeFilename(providerFolder)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Hikaru/$safeSubdir")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val resolver = context.applicationContext.contentResolver
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("Could not create destination file in Downloads")
-            try {
-                resolver.openOutputStream(uri)?.use(writer)
-                    ?: throw IOException("Could not open destination output stream")
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-            } catch (e: Exception) {
-                runCatching { resolver.delete(uri, null, null) }
-                throw e
-            }
-        } else {
-            val baseDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "Hikaru/$safeSubdir",
-            ).apply { mkdirs() }
-            val dest = File(baseDir, fileName).canonicalFile
-            val baseCanonical = baseDir.canonicalPath + File.separator
-            require(dest.path.startsWith(baseCanonical)) { "Invalid download filename" }
-            FileOutputStream(dest).use(writer)
-        }
-    }
-
     // -----------------------------------------------------------------------
-    // Google Drive (rclone-aligned: Shared Drives, Shortcuts, full pagination)
+    // Google Drive
     // -----------------------------------------------------------------------
 
     private fun listGoogleDrive(session: CloudSession, folderId: String): List<CloudEntry> {
@@ -233,9 +187,7 @@ object CloudStorageClient {
                 append("&orderBy=").append(enc("folder,name_natural"))
                 append("&pageSize=").append(GOOGLE_PAGE_SIZE)
                 append("&supportsAllDrives=true&includeItemsFromAllDrives=true")
-                if (pageToken.isNotBlank()) {
-                    append("&pageToken=").append(enc(pageToken))
-                }
+                if (pageToken.isNotBlank()) append("&pageToken=").append(enc(pageToken))
             }
             val req = Request.Builder()
                 .url(url)
@@ -243,26 +195,17 @@ object CloudStorageClient {
                 .build()
             networkHelper.client.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                if (resp.code == 401) {
-                    throw IOException("Google Drive session expired — please sign in again")
-                }
-                if (!resp.isSuccessful) {
-                    throw IOException(extractGoogleError(raw, resp.code))
-                }
+                if (resp.code == 401) throw IOException("Google Drive session expired — please sign in again")
+                if (!resp.isSuccessful) throw IOException(extractGoogleError(raw, resp.code))
                 val root = JSONObject(raw)
                 val files = root.optJSONArray("files") ?: JSONArray()
                 for (i in 0 until files.length()) {
                     val f = files.optJSONObject(i) ?: continue
                     val rawMime = f.optString("mimeType")
-                    val shortcut = if (rawMime == GOOGLE_SHORTCUT_MIME) {
-                        f.optJSONObject("shortcutDetails")
-                    } else {
-                        null
-                    }
+                    val shortcut = if (rawMime == GOOGLE_SHORTCUT_MIME) f.optJSONObject("shortcutDetails") else null
                     val effectiveId = shortcut?.optString("targetId").orEmpty().ifBlank { f.optString("id") }
                     val effectiveMime = shortcut?.optString("targetMimeType").orEmpty().ifBlank { rawMime }
                     val isFolder = effectiveMime == GOOGLE_FOLDER_MIME
-                    // Skip Google Docs/Sheets/Slides native workspace files (not downloadable as raw media).
                     if (!isFolder && effectiveMime.startsWith("application/vnd.google-apps.")) continue
                     entries.add(
                         CloudEntry(
@@ -294,11 +237,7 @@ object CloudStorageClient {
             totalSize = entry.sizeBytes,
             mimeType = entry.mimeType.ifBlank { guessMime(entry.name) },
         )
-        return CloudStreamTarget(
-            url = proxyUrl,
-            fileName = entry.name,
-            sizeBytes = entry.sizeBytes,
-        )
+        return CloudStreamTarget(url = proxyUrl, fileName = entry.name, sizeBytes = entry.sizeBytes)
     }
 
     private fun extractGoogleError(raw: String, code: Int): String = runCatching {
@@ -306,7 +245,7 @@ object CloudStorageClient {
     }.getOrDefault("").ifBlank { "Google Drive error (HTTP $code)" }
 
     // -----------------------------------------------------------------------
-    // Dropbox (rclone-aligned: list_folder/continue + temp-link w/ fallback)
+    // Dropbox
     // -----------------------------------------------------------------------
 
     private fun listDropbox(session: CloudSession, folderPath: String): List<CloudEntry> {
@@ -335,9 +274,7 @@ object CloudStorageClient {
                 .build()
             networkHelper.client.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                if (resp.code == 401) {
-                    throw IOException("Dropbox session expired — please sign in again")
-                }
+                if (resp.code == 401) throw IOException("Dropbox session expired — please sign in again")
                 if (!resp.isSuccessful) {
                     val summary = runCatching { JSONObject(raw).optString("error_summary") }.getOrDefault("")
                     throw IOException(summary.ifBlank { "Dropbox error (HTTP ${resp.code})" })
@@ -349,12 +286,14 @@ object CloudStorageClient {
                     val tag = item.optString(".tag")
                     if (tag != "folder" && tag != "file") continue
                     val pathLower = item.optString("path_lower").ifBlank { item.optString("path_display") }
+                    val name = item.optString("name")
                     entries.add(
                         CloudEntry(
                             id = pathLower,
-                            name = item.optString("name"),
+                            name = name,
                             isFolder = tag == "folder",
                             sizeBytes = item.optLong("size", 0L),
+                            mimeType = if (tag == "folder") "" else guessMime(name),
                             modifiedAtMs = parseIso8601(item.optString("server_modified")),
                             path = item.optString("path_display").ifBlank { pathLower },
                         ),
@@ -385,14 +324,14 @@ object CloudStorageClient {
         }.getOrDefault("")
 
         if (tempLink.startsWith("https://", ignoreCase = true)) {
-            return CloudStreamTarget(
-                url = tempLink,
-                fileName = entry.name,
-                sizeBytes = entry.sizeBytes,
+            val proxyUrl = CloudStreamProxy.registerHttpStream(
+                remoteUrl = tempLink,
+                totalSize = entry.sizeBytes,
+                mimeType = entry.mimeType.ifBlank { guessMime(entry.name) },
             )
+            return CloudStreamTarget(url = proxyUrl, fileName = entry.name, sizeBytes = entry.sizeBytes)
         }
 
-        // Fallback matching rclone/backend/dropbox: content.dropboxapi.com/2/files/download
         val apiArg = JSONObject().put("path", targetPath).toString()
         val proxyUrl = CloudStreamProxy.registerHttpStream(
             remoteUrl = "https://content.dropboxapi.com/2/files/download",
@@ -401,17 +340,122 @@ object CloudStorageClient {
                 "Dropbox-API-Arg" to apiArg,
             ),
             totalSize = entry.sizeBytes,
-            mimeType = guessMime(entry.name),
+            mimeType = entry.mimeType.ifBlank { guessMime(entry.name) },
         )
-        return CloudStreamTarget(
-            url = proxyUrl,
-            fileName = entry.name,
-            sizeBytes = entry.sizeBytes,
-        )
+        return CloudStreamTarget(url = proxyUrl, fileName = entry.name, sizeBytes = entry.sizeBytes)
     }
 
     // -----------------------------------------------------------------------
-    // MEGA (go-mega tree cache + AES-CTR path-range proxy)
+    // Microsoft OneDrive (rclone-aligned: Graph API v1.0, Shared with me, nextLink)
+    // -----------------------------------------------------------------------
+
+    private fun listOneDrive(session: CloudSession, folderId: String): List<CloudEntry> {
+        val entries = ArrayList<CloudEntry>()
+        var nextUrl: String = when {
+            folderId == ONEDRIVE_ROOT ->
+                "$GRAPH_BASE/me/drive/root/children?\$top=$ONEDRIVE_PAGE_SIZE"
+            folderId == ONEDRIVE_SHARED ->
+                "$GRAPH_BASE/me/drive/sharedWithMe?\$top=$ONEDRIVE_PAGE_SIZE"
+            folderId.contains(':') -> {
+                require(ONEDRIVE_ID_REGEX.matches(folderId)) { "Invalid OneDrive item ID" }
+                val (driveId, itemId) = folderId.split(':', limit = 2)
+                "$GRAPH_BASE/drives/${enc(driveId)}/items/${enc(itemId)}/children?\$top=$ONEDRIVE_PAGE_SIZE"
+            }
+            else -> {
+                require(ONEDRIVE_ID_REGEX.matches(folderId)) { "Invalid OneDrive folder ID" }
+                "$GRAPH_BASE/me/drive/items/${enc(folderId)}/children?\$top=$ONEDRIVE_PAGE_SIZE"
+            }
+        }
+
+        for (page in 0 until MAX_PAGES) {
+            if (nextUrl.isBlank()) break
+            require(nextUrl.startsWith("https://graph.microsoft.com/", ignoreCase = true)) {
+                "Unexpected OneDrive pagination host"
+            }
+            val req = Request.Builder()
+                .url(nextUrl)
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .build()
+            networkHelper.client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (resp.code == 401) throw IOException("OneDrive session expired — please sign in again")
+                if (!resp.isSuccessful) {
+                    val msg = runCatching {
+                        JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
+                    }.getOrDefault("")
+                    throw IOException(msg.ifBlank { "OneDrive error (HTTP ${resp.code})" })
+                }
+                val root = JSONObject(raw)
+                val values = root.optJSONArray("value") ?: JSONArray()
+                for (i in 0 until values.length()) {
+                    val item = values.optJSONObject(i) ?: continue
+                    val remote = item.optJSONObject("remoteItem")
+                    val effectiveObj = remote ?: item
+                    val isFolder = effectiveObj.has("folder") || item.has("folder")
+                    val rawId = effectiveObj.optString("id").ifBlank { item.optString("id") }
+                    val remoteDriveId = remote?.optJSONObject("parentReference")?.optString("driveId").orEmpty()
+                    val fullId = if (remoteDriveId.isNotBlank()) "$remoteDriveId:$rawId" else rawId
+                    val name = item.optString("name").ifBlank { effectiveObj.optString("name") }
+                    val mime = effectiveObj.optJSONObject("file")?.optString("mimeType").orEmpty()
+                        .ifBlank { if (isFolder) "" else guessMime(name) }
+                    entries.add(
+                        CloudEntry(
+                            id = fullId,
+                            name = name,
+                            isFolder = isFolder,
+                            sizeBytes = effectiveObj.optLong("size", item.optLong("size", 0L)),
+                            mimeType = mime,
+                            modifiedAtMs = parseIso8601(item.optString("lastModifiedDateTime")),
+                            downloadHint = item.optString("@microsoft.graph.downloadUrl"),
+                        ),
+                    )
+                }
+                nextUrl = root.optString("@odata.nextLink")
+            }
+        }
+        entries.sortWith(compareBy<CloudEntry> { !it.isFolder }.thenBy { it.name.lowercase() })
+        return entries
+    }
+
+    private fun resolveOneDriveStream(session: CloudSession, entry: CloudEntry): CloudStreamTarget {
+        require(ONEDRIVE_ID_REGEX.matches(entry.id)) { "Invalid OneDrive file ID" }
+        val itemEndpoint = if (entry.id.contains(':')) {
+            val (driveId, itemId) = entry.id.split(':', limit = 2)
+            "$GRAPH_BASE/drives/${enc(driveId)}/items/${enc(itemId)}"
+        } else {
+            "$GRAPH_BASE/me/drive/items/${enc(entry.id)}"
+        }
+        // Fetch a fresh pre-authenticated Graph downloadUrl (valid ~1 hour on Microsoft CDN).
+        val freshDownloadUrl = runCatching {
+            val req = Request.Builder()
+                .url(itemEndpoint)
+                .header("Authorization", "Bearer ${session.accessToken}")
+                .build()
+            networkHelper.client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching ""
+                JSONObject(resp.body?.string().orEmpty()).optString("@microsoft.graph.downloadUrl")
+            }
+        }.getOrDefault("").ifBlank { entry.downloadHint }
+
+        val proxyUrl = if (freshDownloadUrl.startsWith("https://", ignoreCase = true)) {
+            CloudStreamProxy.registerHttpStream(
+                remoteUrl = freshDownloadUrl,
+                totalSize = entry.sizeBytes,
+                mimeType = entry.mimeType.ifBlank { guessMime(entry.name) },
+            )
+        } else {
+            CloudStreamProxy.registerHttpStream(
+                remoteUrl = "$itemEndpoint/content",
+                headers = mapOf("Authorization" to "Bearer ${session.accessToken}"),
+                totalSize = entry.sizeBytes,
+                mimeType = entry.mimeType.ifBlank { guessMime(entry.name) },
+            )
+        }
+        return CloudStreamTarget(url = proxyUrl, fileName = entry.name, sizeBytes = entry.sizeBytes)
+    }
+
+    // -----------------------------------------------------------------------
+    // MEGA
     // -----------------------------------------------------------------------
 
     private suspend fun listMega(
@@ -432,7 +476,7 @@ object CloudStorageClient {
     }
 
     // -----------------------------------------------------------------------
-    // pCloud (rclone-aligned: strict hostname regex + EU/US + getfilelink)
+    // pCloud
     // -----------------------------------------------------------------------
 
     private fun safePcloudHost(session: CloudSession): String {
@@ -469,13 +513,14 @@ object CloudStorageClient {
                 } else {
                     item.optLong("fileid", 0L).toString()
                 }
+                val name = item.optString("name")
                 out.add(
                     CloudEntry(
                         id = id,
-                        name = item.optString("name"),
+                        name = name,
                         isFolder = isFolder,
                         sizeBytes = item.optLong("size", 0L),
-                        mimeType = item.optString("contenttype"),
+                        mimeType = item.optString("contenttype").ifBlank { if (isFolder) "" else guessMime(name) },
                         path = item.optString("path"),
                     ),
                 )
@@ -505,11 +550,12 @@ object CloudStorageClient {
             val path = root.optString("path")
             require(cdnHost.isNotBlank() && path.isNotBlank()) { "pCloud did not return a stream link" }
             require(CloudOAuthManager.isValidPcloudHost(cdnHost)) { "Unexpected pCloud media host" }
-            return CloudStreamTarget(
-                url = "https://$cdnHost$path",
-                fileName = entry.name,
-                sizeBytes = entry.sizeBytes,
+            val proxyUrl = CloudStreamProxy.registerHttpStream(
+                remoteUrl = "https://$cdnHost$path",
+                totalSize = entry.sizeBytes,
+                mimeType = entry.mimeType.ifBlank { guessMime(entry.name) },
             )
+            return CloudStreamTarget(url = proxyUrl, fileName = entry.name, sizeBytes = entry.sizeBytes)
         }
     }
 
@@ -520,190 +566,6 @@ object CloudStorageClient {
         else -> fallback.ifBlank { "pCloud error ($code)" }
     }
 
-    // -----------------------------------------------------------------------
-    // TeraBox (auto-host + jsToken refresh + proxied Range-enabled dlink)
-    // -----------------------------------------------------------------------
-
-    private fun safeTeraBoxHost(session: CloudSession): String {
-        val candidate = session.apiHost.trim().lowercase()
-        return if (candidate in TERABOX_HOST_ALLOWLIST) candidate else TERABOX_DEFAULT_HOST
-    }
-
-    private suspend fun listTeraBox(
-        context: Context,
-        session: CloudSession,
-        dirPath: String,
-    ): List<CloudEntry> {
-        val activeSession = if (session.authVariant == "cookie" && session.extraSecret.isBlank()) {
-            CloudOAuthManager.refreshTeraBoxJsToken(context, session)
-        } else {
-            session
-        }
-        return runCatching {
-            fetchTeraBoxDirectory(activeSession, dirPath)
-        }.recoverCatching { firstErr ->
-            if (activeSession.authVariant == "cookie") {
-                val refreshed = CloudOAuthManager.refreshTeraBoxJsToken(context, activeSession)
-                fetchTeraBoxDirectory(refreshed, dirPath)
-            } else {
-                throw firstErr
-            }
-        }.getOrThrow()
-    }
-
-    private fun fetchTeraBoxDirectory(session: CloudSession, dirPath: String): List<CloudEntry> {
-        val host = safeTeraBoxHost(session)
-        val entries = ArrayList<CloudEntry>()
-        val isCookieMode = session.authVariant == "cookie"
-
-        for (page in 1..MAX_PAGES) {
-            val url = if (isCookieMode) {
-                buildString {
-                    append("https://$host/api/list?app_id=250528&web=1&channel=dubox&clienttype=0")
-                    append("&order=name&desc=0&num=").append(TERABOX_PAGE_SIZE)
-                    append("&page=").append(page)
-                    append("&dir=").append(enc(dirPath))
-                    if (session.extraSecret.isNotBlank()) {
-                        append("&jsToken=").append(enc(session.extraSecret))
-                    }
-                }
-            } else {
-                buildString {
-                    append("https://$host/rest/2.0/xpan/file?method=list")
-                    append("&access_token=").append(enc(session.accessToken))
-                    append("&dir=").append(enc(dirPath))
-                    append("&limit=").append(TERABOX_PAGE_SIZE)
-                    append("&start=").append((page - 1) * TERABOX_PAGE_SIZE)
-                }
-            }
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", TERABOX_USER_AGENT)
-                .header("Referer", "https://$host/main")
-                .apply {
-                    if (isCookieMode) header("Cookie", "ndus=${session.accessToken}")
-                }
-                .build()
-            networkHelper.client.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) throw IOException("TeraBox HTTP ${resp.code}")
-                val root = JSONObject(raw)
-                val errno = root.optInt("errno", -1)
-                if (errno != 0) {
-                    val hint = when (errno) {
-                        -6 -> "TeraBox session expired — please paste a fresh ndus cookie"
-                        -9 -> "TeraBox folder not found"
-                        else -> "TeraBox error ($errno)"
-                    }
-                    throw IOException(hint)
-                }
-                val list = root.optJSONArray("list") ?: JSONArray()
-                for (i in 0 until list.length()) {
-                    val item = list.optJSONObject(i) ?: continue
-                    val isDir = item.optInt("isdir", 0) == 1
-                    val path = item.optString("path")
-                    entries.add(
-                        CloudEntry(
-                            id = item.optLong("fs_id", 0L).toString(),
-                            name = item.optString("server_filename"),
-                            isFolder = isDir,
-                            sizeBytes = item.optLong("size", 0L),
-                            modifiedAtMs = item.optLong("server_mtime", 0L) * 1000L,
-                            path = path,
-                            downloadHint = item.optString("dlink"),
-                        ),
-                    )
-                }
-                if (list.length() < TERABOX_PAGE_SIZE) break
-            }
-        }
-        entries.sortWith(compareBy<CloudEntry> { !it.isFolder }.thenBy { it.name.lowercase() })
-        return entries
-    }
-
-    private suspend fun resolveTeraBoxStream(
-        context: Context,
-        session: CloudSession,
-        entry: CloudEntry,
-    ): CloudStreamTarget {
-        val activeSession = if (session.authVariant == "cookie" && session.extraSecret.isBlank()) {
-            CloudOAuthManager.refreshTeraBoxJsToken(context, session)
-        } else {
-            session
-        }
-        val host = safeTeraBoxHost(activeSession)
-        val isCookieMode = activeSession.authVariant == "cookie"
-        val headers = LinkedHashMap<String, String>().apply {
-            put("User-Agent", TERABOX_USER_AGENT)
-            put("Referer", "https://$host/main")
-            if (isCookieMode) {
-                put("Cookie", "ndus=${activeSession.accessToken}")
-            }
-        }
-
-        var dlink = entry.downloadHint.trim()
-        if (dlink.isBlank()) {
-            dlink = fetchTeraBoxDlink(activeSession, host, entry.id, headers)
-        }
-        require(dlink.startsWith("http://", ignoreCase = true) || dlink.startsWith("https://", ignoreCase = true)) {
-            "TeraBox did not return a download link for ${entry.name}"
-        }
-        val finalUrl = if (!isCookieMode && !dlink.contains("access_token=")) {
-            val sep = if (dlink.contains('?')) '&' else '?'
-            "${dlink}${sep}access_token=${enc(activeSession.accessToken)}"
-        } else {
-            dlink
-        }
-        val proxyUrl = CloudStreamProxy.registerHttpStream(
-            remoteUrl = finalUrl,
-            headers = headers,
-            totalSize = entry.sizeBytes,
-            mimeType = guessMime(entry.name),
-        )
-        return CloudStreamTarget(
-            url = proxyUrl,
-            fileName = entry.name,
-            sizeBytes = entry.sizeBytes,
-        )
-    }
-
-    private fun fetchTeraBoxDlink(
-        session: CloudSession,
-        host: String,
-        fsId: String,
-        headers: Map<String, String>,
-    ): String {
-        require(fsId.isNotBlank() && fsId.all { it.isDigit() }) { "Invalid TeraBox file ID" }
-        val isCookieMode = session.authVariant == "cookie"
-        val url = if (isCookieMode) {
-            buildString {
-                append("https://$host/api/filemetas?app_id=250528&web=1&dlink=1")
-                append("&fsids=").append(enc("[$fsId]"))
-                if (session.extraSecret.isNotBlank()) {
-                    append("&jsToken=").append(enc(session.extraSecret))
-                }
-            }
-        } else {
-            buildString {
-                append("https://$host/rest/2.0/xpan/multimedia?method=filemetas&dlink=1")
-                append("&access_token=").append(enc(session.accessToken))
-                append("&fsids=").append(enc("[$fsId]"))
-            }
-        }
-        val reqBuilder = Request.Builder().url(url)
-        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        networkHelper.client.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("TeraBox link error (HTTP ${resp.code})")
-            val root = JSONObject(resp.body?.string().orEmpty())
-            val list = root.optJSONArray("list") ?: root.optJSONArray("info") ?: JSONArray()
-            return list.optJSONObject(0)?.optString("dlink").orEmpty()
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Helpers
-    // -----------------------------------------------------------------------
-
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
@@ -711,6 +573,10 @@ object CloudStorageClient {
         "webm" -> "video/webm"
         "mov" -> "video/quicktime"
         "avi" -> "video/x-msvideo"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
         "mp3" -> "audio/mpeg"
         "flac" -> "audio/flac"
         else -> "video/mp4"

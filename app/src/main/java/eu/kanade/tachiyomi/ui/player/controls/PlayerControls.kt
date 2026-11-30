@@ -766,7 +766,7 @@ fun PlayerControls(
             val src = anime?.source?.let {
                 uy.kohesive.injekt.Injekt.get<tachiyomi.domain.source.service.SourceManager>().get(it)
             }
-            if ((src as? eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource)
+            if ((src as? eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource)
                     ?.useOriginalFileNameForEpisodes() == true
             ) {
                 tachiyomi.domain.anime.model.Anime.EPISODE_DISPLAY_NAME

@@ -6,7 +6,6 @@ import eu.kanade.tachiyomi.R
 enum class CloudAuthMode(val label: String) {
     BROWSER_OAUTH("Browser sign-in (OAuth 2.0)"),
     DIRECT_API("Direct API sign-in"),
-    WEB_SESSION("Web session & OAuth"),
 }
 
 enum class CloudProvider(
@@ -40,7 +39,7 @@ enum class CloudProvider(
         setupSteps = listOf(
             "Open Google Cloud Console and enable Google Drive API.",
             "Create an OAuth Client ID of type Desktop app (loopback http://127.0.0.1 is allowed automatically).",
-            "Paste the Client ID (and Client Secret if shown) below, then tap Sign in with Browser.",
+            "Paste the Client ID (and Client Secret if shown) below, then tap Sign in with Google Drive.",
         ),
     ),
     DROPBOX(
@@ -49,8 +48,8 @@ enum class CloudProvider(
         tagline = "Personal & team folders via Dropbox API v2",
         authMode = CloudAuthMode.BROWSER_OAUTH,
         brandColorHex = 0xFF0061FFL,
-        iconSurfaceHex = 0xFF0061FFL,
-        isLightIconSurface = false,
+        iconSurfaceHex = 0xFFFFFFFFL,
+        isLightIconSurface = true,
         logoRes = R.drawable.ic_cloud_dropbox,
         loopbackHost = "localhost",
         supportsClientSecret = false,
@@ -68,8 +67,8 @@ enum class CloudProvider(
         tagline = "End-to-end encrypted cloud drive with 2FA",
         authMode = CloudAuthMode.DIRECT_API,
         brandColorHex = 0xFFD9272EL,
-        iconSurfaceHex = 0xFFD9272EL,
-        isLightIconSurface = false,
+        iconSurfaceHex = 0xFFFFFFFFL,
+        isLightIconSurface = true,
         logoRes = R.drawable.ic_cloud_mega,
         loopbackHost = "",
         supportsClientSecret = false,
@@ -77,27 +76,27 @@ enum class CloudProvider(
         consoleUrl = "https://mega.nz",
         setupSteps = listOf(
             "Enter your MEGA account email and password.",
-            "If two-factor authentication is enabled on your account, enter the 6-digit code.",
-            "Files decrypt locally on your device during streaming and download.",
+            "If two-factor authentication is enabled on your account, enter your 6-digit 2FA code.",
+            "Files decrypt locally on your device during fast streaming and download.",
         ),
     ),
-    TERABOX(
-        id = "terabox",
-        displayName = "TeraBox",
-        tagline = "Web session cookie or Open Platform OAuth",
-        authMode = CloudAuthMode.WEB_SESSION,
-        brandColorHex = 0xFF1B6EF3L,
-        iconSurfaceHex = 0xFF1B6EF3L,
-        isLightIconSurface = false,
-        logoRes = R.drawable.ic_cloud_terabox,
+    ONEDRIVE(
+        id = "onedrive",
+        displayName = "OneDrive",
+        tagline = "Microsoft OneDrive personal, business & shared files",
+        authMode = CloudAuthMode.BROWSER_OAUTH,
+        brandColorHex = 0xFF0078D4L,
+        iconSurfaceHex = 0xFFFFFFFFL,
+        isLightIconSurface = true,
+        logoRes = R.drawable.ic_cloud_onedrive,
         loopbackHost = "localhost",
         supportsClientSecret = true,
-        requiresClientSecret = true,
-        consoleUrl = "https://www.terabox.com/main",
+        requiresClientSecret = false,
+        consoleUrl = "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
         setupSteps = listOf(
-            "Tap Open TeraBox in Browser and sign in to your account.",
-            "Copy your ndus cookie value (or full Cookie header) and paste it below.",
-            "Hikaru automatically detects your TeraBox region host and refreshes jsToken.",
+            "In Azure App Registrations, create an app supporting personal Microsoft & organizational accounts.",
+            "Under Authentication -> Add platform -> Mobile and desktop applications, add http://localhost:53682/.",
+            "Paste the Application (client) ID below (Client Secret is optional for public desktop apps).",
         ),
     ),
     PCLOUD(
@@ -105,9 +104,9 @@ enum class CloudProvider(
         displayName = "pCloud",
         tagline = "US & Europe regions with direct streaming",
         authMode = CloudAuthMode.BROWSER_OAUTH,
-        brandColorHex = 0xFF17B8D4L,
-        iconSurfaceHex = 0xFF17B8D4L,
-        isLightIconSurface = false,
+        brandColorHex = 0xFF1EBCC5L,
+        iconSurfaceHex = 0xFFFFFFFFL,
+        isLightIconSurface = true,
         logoRes = R.drawable.ic_cloud_pcloud,
         loopbackHost = "localhost",
         supportsClientSecret = true,
@@ -115,7 +114,7 @@ enum class CloudProvider(
         consoleUrl = "https://docs.pcloud.com/my_apps/",
         setupSteps = listOf(
             "Create an app in pCloud Developer Console and add http://localhost:53682/ as Redirect URI.",
-            "Paste your Client ID below (Client Secret is optional — leave blank for PKCE/token flow).",
+            "Paste your Client ID below (Client Secret is optional — leave blank for token flow).",
             "US and EU data centers are detected automatically on sign-in.",
         ),
     ),
@@ -180,6 +179,14 @@ data class CloudEntry(
             return ext in VIDEO_EXTENSIONS
         }
 
+    val isImage: Boolean
+        get() {
+            if (isFolder) return false
+            if (mimeType.startsWith("image/", ignoreCase = true)) return true
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return ext in IMAGE_EXTENSIONS
+        }
+
     val isAudio: Boolean
         get() {
             if (isFolder) return false
@@ -191,6 +198,9 @@ data class CloudEntry(
     companion object {
         private val VIDEO_EXTENSIONS = setOf(
             "mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "flv", "wmv", "3gp", "mpg", "mpeg",
+        )
+        private val IMAGE_EXTENSIONS = setOf(
+            "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic",
         )
         private val AUDIO_EXTENSIONS = setOf(
             "mp3", "flac", "aac", "ogg", "opus", "wav", "m4a",

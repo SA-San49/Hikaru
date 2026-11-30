@@ -30,8 +30,11 @@ object TelegramSeriesMergeStore {
     private val _revision = MutableStateFlow(0L)
     val revision: StateFlow<Long> = _revision.asStateFlow()
 
+    fun isExternalSeriesUrl(url: String): Boolean =
+        url.startsWith("/tg/series") || url.startsWith("/cloud/series")
+
     fun extractSeriesKey(url: String): String {
-        if (url.startsWith("/tg/series")) {
+        if (isExternalSeriesUrl(url)) {
             val parsed = Uri.parse("https://t.me$url").getQueryParameter("key").orEmpty()
             if (parsed.isNotBlank()) return parsed
         }
@@ -39,12 +42,12 @@ object TelegramSeriesMergeStore {
     }
 
     fun isUnmergedEntryUrl(url: String): Boolean {
-        if (!url.startsWith("/tg/series")) return false
+        if (!isExternalSeriesUrl(url)) return false
         return Uri.parse("https://t.me$url").getQueryParameter("unmerged") == "1"
     }
 
     fun hasMergeForUrl(prefs: TelegramPreferences, sourceId: Long, url: String): Boolean {
-        if (!url.startsWith("/tg/series") || isUnmergedEntryUrl(url)) return false
+        if (!isExternalSeriesUrl(url) || isUnmergedEntryUrl(url)) return false
         val key = extractSeriesKey(url)
         return ruleForKey(prefs, sourceId, key) != null
     }

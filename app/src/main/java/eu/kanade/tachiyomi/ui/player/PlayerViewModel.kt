@@ -58,6 +58,7 @@ import eu.kanade.tachiyomi.data.database.models.toDomainEpisode
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.data.telegram.Td
+import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
 import eu.kanade.tachiyomi.data.saver.Image
 import eu.kanade.tachiyomi.data.saver.ImageSaver
@@ -470,7 +471,7 @@ class PlayerViewModel @JvmOverloads constructor(
     @Suppress("ReturnCount")
     fun updateTelegramVideoResolution(width: Int, height: Int, displayShortSide: Int): Video? {
         if (width <= 0 && height <= 0) return null
-        val isTelegram = directVideoMode ||
+        val isTelegram = (directVideoMode && directBaseUrl.contains("127.0.0.1:49731")) ||
             currentSource.value is TelegramCatalogueSource ||
             currentVideo.value?.videoUrl?.contains("127.0.0.1:49731") == true
         if (!isTelegram) return null
@@ -2087,7 +2088,7 @@ class PlayerViewModel @JvmOverloads constructor(
                                         }
                                     }
                                 } else if (hosterIndex == -1 && !hasFoundPreferredVideo.get()) {
-                                    if (source is TelegramCatalogueSource && hosterIdx == 0) {
+                                    if (source is ExternalCatalogueSource && hosterIdx == 0) {
                                         val prefIndex = hosterState.videoList.indexOfFirst { it.preferred }
                                         val chosenIdx = if (prefIndex != -1) prefIndex else 0
                                         hosterState.videoList.getOrNull(chosenIdx)?.let { video ->
@@ -2127,7 +2128,7 @@ class PlayerViewModel @JvmOverloads constructor(
                         }
 
                         // 2) User-saved default (strict then relaxed) — always before extension sort order
-                        if (!hasFoundPreferredVideo.get() && source !is TelegramCatalogueSource && defaultSelector.isNotBlank()) {
+                        if (!hasFoundPreferredVideo.get() && source !is ExternalCatalogueSource && defaultSelector.isNotBlank()) {
                             val strictRanked = DefaultStreamSelector.findRankedInHosters(defaultSelector, states)
                             tryLoadRankedVideos(source, states, strictRanked, hasFoundPreferredVideo)
                             if (!hasFoundPreferredVideo.get()) {
@@ -2138,7 +2139,7 @@ class PlayerViewModel @JvmOverloads constructor(
                         }
 
                         // 3) Extension preferred — always for Telegram extension or when user has no saved default
-                        if (!hasFoundPreferredVideo.get() && (source is TelegramCatalogueSource || defaultSelector.isBlank())) {
+                        if (!hasFoundPreferredVideo.get() && (source is ExternalCatalogueSource || defaultSelector.isBlank())) {
                             tryLoadExtensionPreferred(source, states, hasFoundPreferredVideo)
                         }
                     }
@@ -2250,7 +2251,7 @@ class PlayerViewModel @JvmOverloads constructor(
         // Pause until everything has loaded
         updatePausedState()
         pause()
-        if (source !is TelegramCatalogueSource && !directVideoMode) {
+        if (source !is ExternalCatalogueSource && !directVideoMode) {
             kotlinx.coroutines.delay(500)
         }
 
@@ -2370,7 +2371,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
     fun onVideoClicked(hosterIndex: Int, videoIndex: Int) {
         telegramQualityManuallySelected = true
-        if (currentSource.value !is TelegramCatalogueSource && !directVideoMode) {
+        if (currentSource.value !is ExternalCatalogueSource && !directVideoMode) {
             setDefaultStreamSelector(hosterIndex, videoIndex)
         }
         val hosterState = _hosterState.value[hosterIndex] as? HosterState.Ready

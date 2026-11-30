@@ -24,7 +24,7 @@ sealed interface OAuthWaitState {
 /**
  * Localhost loopback OAuth 2.0 callback receiver modeled after rclone's oauthutil
  * (binds strictly to 127.0.0.1:53682, matching http://127.0.0.1:53682/ and
- * http://localhost:53682/ required by Google Drive, Dropbox, pCloud, and TeraBox).
+ * http://localhost:53682/ required by Google Drive, Dropbox, pCloud, and OneDrive).
  *
  * Starts on demand when browser sign-in begins and shuts down immediately after
  * handling the callback, on user cancel, or after the 10-minute session timeout.

@@ -21,8 +21,7 @@ import java.security.SecureRandom
 
 /**
  * Handles browser-based OAuth 2.0 + PKCE (via rclone-style 127.0.0.1:53682 / localhost:53682
- * loopback callback server) for Google Drive, Dropbox, pCloud, and TeraBox Open Platform,
- * plus TeraBox Web Session (ndus) auto-host / jsToken verification.
+ * loopback callback server) for Google Drive, Dropbox, Microsoft OneDrive, and pCloud.
  */
 @Suppress("TooManyFunctions", "LargeClass")
 object CloudOAuthManager {
@@ -41,25 +40,16 @@ object CloudOAuthManager {
     private const val DROPBOX_ACCOUNT_URL = "https://api.dropboxapi.com/2/users/get_current_account"
     private const val DROPBOX_SPACE_URL = "https://api.dropboxapi.com/2/users/get_space_usage"
 
+    // Exact Microsoft Identity Platform & Graph API endpoints from rclone/backend/onedrive
+    private const val ONEDRIVE_AUTH_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+    private const val ONEDRIVE_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+    private const val ONEDRIVE_SCOPES = "Files.Read Files.Read.All offline_access User.Read"
+    private const val ONEDRIVE_DRIVE_URL = "https://graph.microsoft.com/v1.0/me/drive"
+    private const val ONEDRIVE_ME_URL = "https://graph.microsoft.com/v1.0/me"
+
     private const val PCLOUD_AUTH_URL = "https://my.pcloud.com/oauth2/authorize"
     private const val PCLOUD_DEFAULT_HOST = "api.pcloud.com"
     private val PCLOUD_HOST_REGEX = Regex("^([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)+pcloud\\.com$")
-
-    private const val TERABOX_AUTH_URL = "https://www.terabox.com/oauth/authorize"
-    private const val TERABOX_TOKEN_URL = "https://www.terabox.com/oauth/token"
-    private const val TERABOX_USER_AGENT =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    private val TERABOX_CANDIDATE_HOSTS = listOf(
-        "www.terabox.com",
-        "www.1024tera.com",
-        "www.teraboxapp.com",
-    )
-    private val JSTOKEN_PATTERNS = listOf(
-        Regex("""fn%28%22([A-Fa-f0-9]{32,128})%22%29"""),
-        Regex(""""jsToken"\s*:\s*"([A-Fa-f0-9]{32,128})""""),
-        Regex("""jsToken['"]?\s*[:=]\s*['"]([A-Fa-f0-9]{32,128})['"]"""),
-    )
 
     private val secureRandom = SecureRandom()
     private val networkHelper: NetworkHelper by lazy { Injekt.get() }
@@ -119,11 +109,6 @@ object CloudOAuthManager {
         redirectUri
     }
 
-    /**
-     * Handles custom-scheme deep links (`hikaru://cloud-auth/...`).
-     * When the loopback callback server already completed the exchange and redirected the browser
-     * to `hikaru://cloud-auth/return`, this simply returns null so the Activity returns to Hikaru.
-     */
     suspend fun handleDeepLink(context: Context, data: Uri?): Result<CloudSession?> {
         if (data == null) return Result.failure(IOException("Missing redirect URI"))
         val path = data.pathSegments.firstOrNull().orEmpty()
@@ -168,92 +153,13 @@ object CloudOAuthManager {
 
             val provider = attempt.provider
             val session = when (provider) {
-                CloudProvider.GOOGLE_DRIVE -> exchangeGoogleCode(
-                    code = requireCode(params),
-                    attempt = attempt,
-                )
-                CloudProvider.DROPBOX -> exchangeDropboxCode(
-                    code = requireCode(params),
-                    attempt = attempt,
-                )
-                CloudProvider.PCLOUD -> completePcloudCallback(
-                    params = params,
-                    attempt = attempt,
-                )
-                CloudProvider.TERABOX -> exchangeTeraBoxCode(
-                    code = requireCode(params),
-                    attempt = attempt,
-                )
+                CloudProvider.GOOGLE_DRIVE -> exchangeGoogleCode(requireCode(params), attempt)
+                CloudProvider.DROPBOX -> exchangeDropboxCode(requireCode(params), attempt)
+                CloudProvider.ONEDRIVE -> exchangeOneDriveCode(requireCode(params), attempt)
+                CloudProvider.PCLOUD -> completePcloudCallback(params, attempt)
                 CloudProvider.MEGA -> throw IOException("MEGA signs in directly without browser OAuth")
             }
             CloudStorageStore.saveSession(context, session)
-            session
-        }
-    }
-
-    /**
-     * Connects a TeraBox account using the user's browser `ndus` session cookie
-     * (accepts either the raw `ndus` value or a full pasted `Cookie:` header).
-     * Automatically discovers the working regional host and fetches `jsToken` + storage quota.
-     */
-    suspend fun signInTeraBoxWeb(
-        context: Context,
-        rawCookieInput: String,
-    ): Result<CloudSession> = withContext(Dispatchers.IO) {
-        runCatching {
-            val ndus = extractNdusValue(rawCookieInput)
-            require(ndus.isNotBlank()) {
-                "Paste your TeraBox ndus cookie value (or full Cookie header)"
-            }
-            val cookieHeader = "ndus=$ndus"
-            var resolvedHost = TERABOX_CANDIDATE_HOSTS.first()
-            var jsToken = ""
-            var quota = CloudQuota()
-            var verified = false
-
-            for (host in TERABOX_CANDIDATE_HOSTS) {
-                val probedToken = fetchTeraBoxJsToken(host, cookieHeader)
-                val listCheck = verifyTeraBoxSession(host, cookieHeader, probedToken)
-                if (listCheck) {
-                    resolvedHost = host
-                    jsToken = probedToken
-                    quota = fetchTeraBoxQuota(host, cookieHeader, probedToken)
-                    verified = true
-                    break
-                }
-            }
-            require(verified) {
-                "Could not verify TeraBox session. Make sure you are signed in to TeraBox in your browser " +
-                    "and copied the current ndus cookie."
-            }
-
-            val session = CloudSession(
-                provider = CloudProvider.TERABOX,
-                accessToken = ndus,
-                accountLabel = "TeraBox ($resolvedHost)",
-                apiHost = resolvedHost,
-                extraSecret = jsToken,
-                authVariant = "cookie",
-                quotaUsedBytes = quota.usedBytes,
-                quotaTotalBytes = quota.totalBytes,
-            )
-            CloudStorageStore.saveSession(context, session)
-            session
-        }
-    }
-
-    suspend fun refreshTeraBoxJsToken(
-        context: Context,
-        session: CloudSession,
-    ): CloudSession = withContext(Dispatchers.IO) {
-        if (session.authVariant != "cookie") return@withContext session
-        val host = session.apiHost.ifBlank { TERABOX_CANDIDATE_HOSTS.first() }
-        val token = fetchTeraBoxJsToken(host, "ndus=${session.accessToken}")
-        if (token.isNotBlank() && token != session.extraSecret) {
-            val updated = session.copy(extraSecret = token)
-            CloudStorageStore.saveSession(context, updated)
-            updated
-        } else {
             session
         }
     }
@@ -268,21 +174,12 @@ object CloudOAuthManager {
             val refreshed = when (session.provider) {
                 CloudProvider.GOOGLE_DRIVE -> refreshGoogleToken(session, clientId, clientSecret)
                 CloudProvider.DROPBOX -> refreshDropboxToken(session, clientId)
-                CloudProvider.TERABOX -> refreshTeraBoxToken(session, clientId, clientSecret)
+                CloudProvider.ONEDRIVE -> refreshOneDriveToken(session, clientId, clientSecret)
                 else -> null
             } ?: return@withContext session
             CloudStorageStore.saveSession(context, refreshed)
             refreshed
         }
-
-    fun extractNdusValue(rawInput: String): String {
-        val trimmed = rawInput.trim().removePrefix("Cookie:").removePrefix("cookie:").trim()
-        if (trimmed.isBlank()) return ""
-        val match = Regex("""(?:^|;\s*)ndus=([^;\s]+)""").find(trimmed)
-        if (match != null) return match.groupValues[1].trim()
-        // If the user pasted only the bare ndus token value without "ndus=" prefix.
-        return if (!trimmed.contains('=') && !trimmed.contains(';')) trimmed else ""
-    }
 
     private fun requireCode(params: Map<String, String>): String {
         val code = params["code"].orEmpty().trim()
@@ -324,19 +221,22 @@ object CloudOAuthManager {
                 append("&code_challenge_method=S256")
                 append("&state=").append(enc(state))
             }
+            CloudProvider.ONEDRIVE -> buildString {
+                append(ONEDRIVE_AUTH_URL)
+                append("?client_id=").append(enc(clientId))
+                append("&redirect_uri=").append(enc(redirectUri))
+                append("&response_type=code")
+                append("&scope=").append(enc(ONEDRIVE_SCOPES))
+                append("&response_mode=query")
+                append("&code_challenge=").append(enc(codeChallenge))
+                append("&code_challenge_method=S256")
+                append("&state=").append(enc(state))
+            }
             CloudProvider.PCLOUD -> buildString {
                 append(PCLOUD_AUTH_URL)
                 append("?client_id=").append(enc(clientId))
                 append("&redirect_uri=").append(enc(redirectUri))
                 append("&response_type=").append(if (hasClientSecret) "code" else "token")
-                append("&state=").append(enc(state))
-            }
-            CloudProvider.TERABOX -> buildString {
-                append(TERABOX_AUTH_URL)
-                append("?client_id=").append(enc(clientId))
-                append("&redirect_uri=").append(enc(redirectUri))
-                append("&response_type=code")
-                append("&scope=basic,netdisk")
                 append("&state=").append(enc(state))
             }
             CloudProvider.MEGA -> error("MEGA uses direct API sign-in")
@@ -487,6 +387,104 @@ object CloudOAuthManager {
         }
     }.getOrDefault(CloudQuota())
 
+    private fun exchangeOneDriveCode(code: String, attempt: PendingOAuthAttempt): CloudSession {
+        val form = FormBody.Builder()
+            .add("client_id", attempt.clientId)
+            .add("code", code)
+            .add("code_verifier", attempt.codeVerifier)
+            .add("redirect_uri", attempt.redirectUri)
+            .add("grant_type", "authorization_code")
+            .add("scope", ONEDRIVE_SCOPES)
+        if (attempt.clientSecret.isNotBlank()) {
+            form.add("client_secret", attempt.clientSecret)
+        }
+        val json = postFormJson(ONEDRIVE_TOKEN_URL, form.build())
+        val accessToken = json.optString("access_token")
+        require(accessToken.isNotBlank()) {
+            json.optString("error_description").ifBlank { "OneDrive did not return an access token" }
+        }
+        val refreshToken = json.optString("refresh_token")
+        val expiresIn = json.optLong("expires_in", 3600L)
+        val (driveId, label, quota) = fetchOneDriveAccount(accessToken)
+        return CloudSession(
+            provider = CloudProvider.ONEDRIVE,
+            accessToken = accessToken,
+            refreshToken = refreshToken,
+            expiresAtMs = System.currentTimeMillis() + expiresIn * MILLIS_PER_SECOND,
+            accountLabel = label,
+            apiHost = driveId,
+            quotaUsedBytes = quota.usedBytes,
+            quotaTotalBytes = quota.totalBytes,
+        )
+    }
+
+    private fun refreshOneDriveToken(
+        session: CloudSession,
+        clientId: String,
+        clientSecret: String,
+    ): CloudSession? = runCatching {
+        val form = FormBody.Builder()
+            .add("client_id", clientId)
+            .add("refresh_token", session.refreshToken)
+            .add("grant_type", "refresh_token")
+            .add("scope", ONEDRIVE_SCOPES)
+        if (clientSecret.isNotBlank()) {
+            form.add("client_secret", clientSecret)
+        }
+        val json = postFormJson(ONEDRIVE_TOKEN_URL, form.build())
+        val accessToken = json.optString("access_token")
+        if (accessToken.isBlank()) return@runCatching null
+        val expiresIn = json.optLong("expires_in", 3600L)
+        session.copy(
+            accessToken = accessToken,
+            refreshToken = json.optString("refresh_token").ifBlank { session.refreshToken },
+            expiresAtMs = System.currentTimeMillis() + expiresIn * MILLIS_PER_SECOND,
+        )
+    }.getOrNull()
+
+    private fun fetchOneDriveAccount(accessToken: String): Triple<String, String, CloudQuota> {
+        var driveId = ""
+        var label = ""
+        var quota = CloudQuota()
+        runCatching {
+            val req = Request.Builder()
+                .url(ONEDRIVE_DRIVE_URL)
+                .header("Authorization", "Bearer $accessToken")
+                .build()
+            networkHelper.client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                driveId = obj.optString("id")
+                val user = obj.optJSONObject("owner")?.optJSONObject("user")
+                label = user?.optString("email").orEmpty()
+                    .ifBlank { user?.optString("displayName").orEmpty() }
+                val qObj = obj.optJSONObject("quota")
+                if (qObj != null) {
+                    quota = CloudQuota(
+                        usedBytes = qObj.optLong("used", -1L),
+                        totalBytes = qObj.optLong("total", -1L),
+                    )
+                }
+            }
+        }
+        if (label.isBlank()) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(ONEDRIVE_ME_URL)
+                    .header("Authorization", "Bearer $accessToken")
+                    .build()
+                networkHelper.client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    label = obj.optString("mail")
+                        .ifBlank { obj.optString("userPrincipalName") }
+                        .ifBlank { obj.optString("displayName") }
+                }
+            }
+        }
+        return Triple(driveId, label, quota)
+    }
+
     private fun completePcloudCallback(
         params: Map<String, String>,
         attempt: PendingOAuthAttempt,
@@ -544,115 +542,6 @@ object CloudOAuthManager {
                 email to CloudQuota(used, total)
             }
         }.getOrDefault("" to CloudQuota())
-
-    private fun exchangeTeraBoxCode(code: String, attempt: PendingOAuthAttempt): CloudSession {
-        val form = FormBody.Builder()
-            .add("grant_type", "authorization_code")
-            .add("code", code)
-            .add("client_id", attempt.clientId)
-            .add("client_secret", attempt.clientSecret)
-            .add("redirect_uri", attempt.redirectUri)
-            .build()
-        val json = postFormJson(TERABOX_TOKEN_URL, form)
-        val accessToken = json.optString("access_token")
-        require(accessToken.isNotBlank()) {
-            json.optString("error_description").ifBlank { "TeraBox did not return an access token" }
-        }
-        val refreshToken = json.optString("refresh_token")
-        val expiresIn = json.optLong("expires_in", 2_592_000L)
-        return CloudSession(
-            provider = CloudProvider.TERABOX,
-            accessToken = accessToken,
-            refreshToken = refreshToken,
-            expiresAtMs = System.currentTimeMillis() + expiresIn * MILLIS_PER_SECOND,
-            accountLabel = "TeraBox OAuth",
-            apiHost = TERABOX_CANDIDATE_HOSTS.first(),
-            authVariant = "oauth",
-        )
-    }
-
-    private fun refreshTeraBoxToken(
-        session: CloudSession,
-        clientId: String,
-        clientSecret: String,
-    ): CloudSession? = runCatching {
-        if (session.authVariant != "oauth" || clientSecret.isBlank()) return@runCatching null
-        val form = FormBody.Builder()
-            .add("grant_type", "refresh_token")
-            .add("refresh_token", session.refreshToken)
-            .add("client_id", clientId)
-            .add("client_secret", clientSecret)
-            .build()
-        val json = postFormJson(TERABOX_TOKEN_URL, form)
-        val accessToken = json.optString("access_token")
-        if (accessToken.isBlank()) return@runCatching null
-        val expiresIn = json.optLong("expires_in", 2_592_000L)
-        session.copy(
-            accessToken = accessToken,
-            refreshToken = json.optString("refresh_token").ifBlank { session.refreshToken },
-            expiresAtMs = System.currentTimeMillis() + expiresIn * MILLIS_PER_SECOND,
-        )
-    }.getOrNull()
-
-    private fun fetchTeraBoxJsToken(host: String, cookieHeader: String): String = runCatching {
-        val req = Request.Builder()
-            .url("https://$host/main")
-            .header("Cookie", cookieHeader)
-            .header("User-Agent", TERABOX_USER_AGENT)
-            .build()
-        networkHelper.client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@runCatching ""
-            val html = resp.body?.string().orEmpty()
-            for (pattern in JSTOKEN_PATTERNS) {
-                val m = pattern.find(html)
-                if (m != null) return@runCatching m.groupValues[1]
-            }
-            ""
-        }
-    }.getOrDefault("")
-
-    private fun verifyTeraBoxSession(host: String, cookieHeader: String, jsToken: String): Boolean =
-        runCatching {
-            val url = buildString {
-                append("https://$host/api/list?app_id=250528&web=1&channel=dubox&clienttype=0")
-                append("&dir=%2F&num=1&page=1")
-                if (jsToken.isNotBlank()) append("&jsToken=$jsToken")
-            }
-            val req = Request.Builder()
-                .url(url)
-                .header("Cookie", cookieHeader)
-                .header("User-Agent", TERABOX_USER_AGENT)
-                .header("Referer", "https://$host/main")
-                .build()
-            networkHelper.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching false
-                val obj = JSONObject(resp.body?.string().orEmpty())
-                obj.optInt("errno", -1) == 0
-            }
-        }.getOrDefault(false)
-
-    private fun fetchTeraBoxQuota(host: String, cookieHeader: String, jsToken: String): CloudQuota =
-        runCatching {
-            val url = buildString {
-                append("https://$host/api/quota?checkfree=1&checkexpire=1")
-                if (jsToken.isNotBlank()) append("&jsToken=$jsToken")
-            }
-            val req = Request.Builder()
-                .url(url)
-                .header("Cookie", cookieHeader)
-                .header("User-Agent", TERABOX_USER_AGENT)
-                .header("Referer", "https://$host/main")
-                .build()
-            networkHelper.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching CloudQuota()
-                val obj = JSONObject(resp.body?.string().orEmpty())
-                if (obj.optInt("errno", -1) != 0) return@runCatching CloudQuota()
-                CloudQuota(
-                    usedBytes = obj.optLong("used", -1L),
-                    totalBytes = obj.optLong("total", -1L),
-                )
-            }
-        }.getOrDefault(CloudQuota())
 
     private fun postFormJson(url: String, body: FormBody): JSONObject {
         val req = Request.Builder().url(url).post(body).build()

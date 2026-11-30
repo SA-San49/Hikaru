@@ -8,7 +8,7 @@ import eu.kanade.domain.telegram.TelegramPreferences
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
-import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
+import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
@@ -41,7 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 @Suppress("MagicNumber", "TooManyFunctions")
 class TelegramCatalogueSource(
     val entry: TelegramBrowseSources.Entry,
-) : AnimeHttpSource(), ConfigurableAnimeSource {
+) : AnimeHttpSource(), ExternalCatalogueSource {
 
     override val id: Long = entry.sourceId
     override val name: String = entry.title
@@ -76,10 +76,10 @@ class TelegramCatalogueSource(
     private val pageLoadMutex = Mutex()
     private val sourcePrefs by lazy { getSourcePreferences() }
 
-    fun isAutoGroupingEnabled(): Boolean =
+    override fun isAutoGroupingEnabled(): Boolean =
         sourcePrefs.getBoolean(PREF_AUTO_GROUPING, true)
 
-    fun useOriginalFileNameForEpisodes(): Boolean =
+    override fun useOriginalFileNameForEpisodes(): Boolean =
         sourcePrefs.getBoolean(PREF_USE_ORIGINAL_FILENAME, false)
 
     private fun posterLookupKey(groupKey: String): String =
@@ -91,11 +91,11 @@ class TelegramCatalogueSource(
     @Volatile
     private var lastBatchCursor: Long = 0L
 
-    fun markKeepCacheOnRefresh() {
+    override fun markKeepCacheOnRefresh() {
         keepCacheOnNextRefresh.set(true)
     }
 
-    fun invalidateSeriesPosterCache(animeUrl: String) {
+    override fun invalidateSeriesPosterCache(animeUrl: String) {
         if (!animeUrl.startsWith("/tg/series")) return
         val groupKey = Uri.parse("https://t.me$animeUrl").getQueryParameter("key").orEmpty()
         if (groupKey.isBlank()) return
@@ -114,10 +114,10 @@ class TelegramCatalogueSource(
         }
     }
 
-    fun cachedAliasesFor(key: String): Set<String> =
+    override fun cachedAliasesFor(key: String): Set<String> =
         seriesCache[key]?.aliasKeys ?: emptySet()
 
-    fun cachedGroupKeyForMessage(messageId: Long): String? =
+    override fun cachedGroupKeyForMessage(messageId: Long): String? =
         collectedVideos[messageId]?.let { TelegramAnimeParser.parseVideo(it).groupKey }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -158,7 +158,7 @@ class TelegramCatalogueSource(
         }.also(screen::addPreference)
     }
 
-    fun preferredQuality(): String = DEFAULT_QUALITY
+    override fun preferredQuality(): String = DEFAULT_QUALITY
 
     private fun isValidEpisodeVideo(v: Td.ChatVideo): Boolean {
         if (Td.isImageFilePath(v.fileName)) return false
@@ -1509,6 +1509,7 @@ class TelegramCatalogueSource(
 
         fun notifyPreferenceChanged() {
             _preferenceRevision.update { it + 1L }
+            ExternalCatalogueSource.notifyPreferenceChanged()
         }
 
         private const val POSTER_SEARCH_CONCURRENCY = 12

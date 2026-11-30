@@ -5,7 +5,7 @@ import eu.kanade.domain.episode.model.copyFromSEpisode
 import eu.kanade.domain.episode.model.toSEpisode
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
-import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
+import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.SEpisode
 import eu.kanade.tachiyomi.source.online.HttpSource
@@ -64,7 +64,7 @@ class SyncEpisodesWithSource(
         val now = ZonedDateTime.now()
         val nowMillis = now.toInstant().toEpochMilli()
 
-        val keepRawTelegramName = (source as? TelegramCatalogueSource)?.useOriginalFileNameForEpisodes() == true
+        val keepRawTelegramName = (source as? ExternalCatalogueSource)?.useOriginalFileNameForEpisodes() == true
         val sourceEpisodes = rawSourceEpisodes
             .distinctBy { it.url }
             .mapIndexed { i, sEpisode ->

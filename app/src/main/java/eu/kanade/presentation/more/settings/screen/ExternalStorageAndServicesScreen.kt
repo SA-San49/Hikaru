@@ -63,6 +63,7 @@ import eu.kanade.presentation.more.settings.screen.telegram.TelegramScreen
 import eu.kanade.presentation.theme.LocalSettingsAccentColor
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.data.cloud.CloudBrowseSources
 import eu.kanade.tachiyomi.data.cloud.CloudProvider
 import eu.kanade.tachiyomi.data.cloud.CloudSession
 import eu.kanade.tachiyomi.data.cloud.CloudStorageStore
@@ -111,8 +112,10 @@ object ExternalStorageAndServicesScreen : Screen() {
         LaunchedEffect(Unit) {
             Td.init(context)
             CloudStorageStore.ensureLoaded(context)
+            CloudBrowseSources.ensureLoaded(context)
         }
         val cloudSessions by CloudStorageStore.sessions.collectAsState()
+        val cloudBrowseSources by CloudBrowseSources.sourcesFlow.collectAsState()
 
         fun setCacheMediaEnabled(enabled: Boolean) {
             telegramPrefs.cacheMedia().set(enabled)
@@ -240,9 +243,11 @@ object ExternalStorageAndServicesScreen : Screen() {
                                             ),
                                     )
                                 }
+                                val browseCount = cloudBrowseSources.count { it.providerId == provider.id }
                                 CloudStorageConnectorRow(
                                     provider = provider,
                                     session = cloudSessions[provider],
+                                    browseCount = browseCount,
                                     accentColor = accentColor,
                                     onClick = { navigator.push(CloudStorageScreen(provider)) },
                                 )
@@ -442,6 +447,7 @@ internal fun TelegramMediaCacheDialog(
 private fun CloudStorageConnectorRow(
     provider: CloudProvider,
     session: CloudSession?,
+    browseCount: Int,
     accentColor: Color,
     onClick: () -> Unit,
 ) {
@@ -453,6 +459,11 @@ private fun CloudStorageConnectorRow(
             if (quota.isNotBlank()) {
                 append(" • ")
                 append(quota)
+            }
+            if (browseCount > 0) {
+                append(" • ")
+                append(browseCount)
+                append(" in Browse")
             }
         }
         else -> provider.tagline

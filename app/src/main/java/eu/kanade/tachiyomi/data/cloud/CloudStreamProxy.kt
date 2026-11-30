@@ -7,54 +7,79 @@ import fi.iki.elonen.NanoHTTPD
 import okhttp3.Request
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
-import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.security.SecureRandom
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Localhost-only (127.0.0.1) streaming proxy for MPV and downloads:
- * - /mega/<token>: Fetches MEGA storage CDN chunks using MEGA's path-range syntax
- *   (<downloadUrl>/<start>-<end>, matching t3rm1n4l/go-mega) and decrypts AES-128-CTR on the fly.
- * - /http/<token>: Proxies HTTPS cloud streams that require Authorization / Cookie / custom
- *   headers (Google Drive, TeraBox, Dropbox fallback) with full HTTP Range seeking.
+ * Localhost-only (127.0.0.1) high-speed streaming proxy with adaptive 15 MB sliding read-ahead
+ * chunk buffering (concurrent background chunk prefetching) for fast video startup and smooth
+ * seeking across Google Drive, Dropbox, MEGA (AES-CTR path-range), OneDrive, and pCloud.
  */
+@Suppress("MagicNumber")
 object CloudStreamProxy {
     private const val LOOPBACK_HOST = "127.0.0.1"
     private const val AES_BLOCK_SIZE = 16
     private const val TOKEN_BYTES = 18
     private const val SOCKET_TIMEOUT_MS = 30_000
     private const val MAX_REGISTERED_STREAMS = 32
+    private const val CHUNK_SIZE_BYTES = 1024 * 1024 // 1 MB per chunk
+    private const val MAX_CACHED_CHUNKS = 15 // 15 MB sliding read-ahead window
+    private const val PREFETCH_AHEAD_CHUNKS = 4 // Keep 4 MB actively prefetched ahead in parallel
+    private const val CHUNK_FETCH_TIMEOUT_SECS = 45L
+    private const val MAX_FETCH_RETRIES = 2
     private const val BYTE_MASK = 0xFF
     private const val BITS_PER_BYTE = 8
-    private const val HTTP_OK = 200
-    private const val HTTP_PARTIAL = 206
-    private const val HTTP_SERVER_ERR = 500
-    private const val MAX_MEGA_RETRIES = 2
 
-    private data class MegaStreamEntry(
+    private val prefetchPool = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "CloudStreamPrefetch").apply { isDaemon = true }
+    }
+
+    private sealed class StreamEntry(
         val remoteUrl: String,
+        val totalSize: Long,
+        val mimeType: String,
+        val createdAtMs: Long = System.currentTimeMillis(),
+    ) {
+        val chunkCache = ConcurrentHashMap<Long, CompletableFuture<ByteArray>>()
+
+        fun pruneCache(currentChunk: Long) {
+            if (chunkCache.size <= MAX_CACHED_CHUNKS) return
+            val keepMin = (currentChunk - 2L).coerceAtLeast(0L)
+            val keepMax = currentChunk + MAX_CACHED_CHUNKS
+            val iterator = chunkCache.entries.iterator()
+            while (iterator.hasNext() && chunkCache.size > MAX_CACHED_CHUNKS) {
+                val e = iterator.next()
+                if (e.key < keepMin || e.key > keepMax) {
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
+    private class MegaStreamEntry(
+        remoteUrl: String,
         val aesKey: ByteArray,
         val baseNonce: ByteArray,
-        val totalSize: Long,
-        val mimeType: String,
-        val createdAtMs: Long = System.currentTimeMillis(),
-    )
+        totalSize: Long,
+        mimeType: String,
+    ) : StreamEntry(remoteUrl, totalSize, mimeType)
 
-    private data class HttpStreamEntry(
-        val remoteUrl: String,
+    private class HttpStreamEntry(
+        remoteUrl: String,
         val headers: Map<String, String>,
-        val totalSize: Long,
-        val mimeType: String,
-        val createdAtMs: Long = System.currentTimeMillis(),
-    )
+        totalSize: Long,
+        mimeType: String,
+    ) : StreamEntry(remoteUrl, totalSize, mimeType)
 
-    private val megaEntries = ConcurrentHashMap<String, MegaStreamEntry>()
-    private val httpEntries = ConcurrentHashMap<String, HttpStreamEntry>()
+    private val entries = ConcurrentHashMap<String, StreamEntry>()
     private val random = SecureRandom()
 
     @Volatile
@@ -74,6 +99,12 @@ object CloudStreamProxy {
     private fun nextToken(): String {
         val bytes = ByteArray(TOKEN_BYTES).also { random.nextBytes(it) }
         return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    private fun evictOldestIfFull() {
+        if (entries.size >= MAX_REGISTERED_STREAMS) {
+            entries.entries.minByOrNull { it.value.createdAtMs }?.key?.let { entries.remove(it) }
+        }
     }
 
     private fun requireHttpsUrl(rawUrl: String): String {
@@ -112,57 +143,57 @@ object CloudStreamProxy {
     ): String {
         val safeUrl = requireHttpsUrl(remoteUrl)
         val port = ensureStarted()
-        if (megaEntries.size >= MAX_REGISTERED_STREAMS) {
-            megaEntries.entries.minByOrNull { it.value.createdAtMs }?.key?.let { megaEntries.remove(it) }
-        }
+        evictOldestIfFull()
         val token = nextToken()
-        megaEntries[token] = MegaStreamEntry(
+        entries[token] = MegaStreamEntry(
             remoteUrl = safeUrl.trimEnd('/'),
             aesKey = aesKey.copyOf(),
             baseNonce = baseNonce.copyOf(),
             totalSize = totalSize,
             mimeType = mimeType,
         )
-        return "http://$LOOPBACK_HOST:$port/mega/$token"
+        return "http://$LOOPBACK_HOST:$port/stream/$token"
     }
 
     fun registerHttpStream(
         remoteUrl: String,
-        headers: Map<String, String>,
+        headers: Map<String, String> = emptyMap(),
         totalSize: Long = 0L,
         mimeType: String = "video/mp4",
     ): String {
         val safeUrl = requireHttpsUrl(remoteUrl)
         val port = ensureStarted()
-        if (httpEntries.size >= MAX_REGISTERED_STREAMS) {
-            httpEntries.entries.minByOrNull { it.value.createdAtMs }?.key?.let { httpEntries.remove(it) }
-        }
+        evictOldestIfFull()
         val token = nextToken()
-        httpEntries[token] = HttpStreamEntry(
+        entries[token] = HttpStreamEntry(
             remoteUrl = safeUrl,
             headers = headers.toMap(),
             totalSize = totalSize,
             mimeType = mimeType,
         )
-        return "http://$LOOPBACK_HOST:$port/http/$token"
+        return "http://$LOOPBACK_HOST:$port/stream/$token"
     }
 
     private class LocalProxyServer : NanoHTTPD(LOOPBACK_HOST, 0) {
         private val networkHelper: NetworkHelper by lazy { Injekt.get() }
 
+        @Suppress("ReturnCount")
         override fun serve(session: IHTTPSession): Response {
             val uri = session.uri.orEmpty()
-            return when {
-                uri.startsWith("/mega/") -> serveMega(session, uri.removePrefix("/mega/").substringBefore('/'))
-                uri.startsWith("/http/") -> serveHttp(session, uri.removePrefix("/http/").substringBefore('/'))
-                else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found")
+            val token = when {
+                uri.startsWith("/stream/") -> uri.removePrefix("/stream/").substringBefore('/')
+                uri.startsWith("/mega/") -> uri.removePrefix("/mega/").substringBefore('/')
+                uri.startsWith("/http/") -> uri.removePrefix("/http/").substringBefore('/')
+                else -> return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found")
             }
-        }
-
-        @Suppress("ReturnCount", "CyclomaticComplexMethod")
-        private fun serveMega(session: IHTTPSession, token: String): Response {
-            val entry = megaEntries[token]
+            val entry = entries[token]
                 ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Expired stream")
+
+            // If totalSize is unknown for an HTTP entry, stream directly with passthrough headers.
+            if (entry is HttpStreamEntry && entry.totalSize <= 0L) {
+                return servePassthroughHttp(session, entry)
+            }
+
             val total = entry.totalSize
             if (total <= 0L) {
                 return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "Unknown size")
@@ -178,26 +209,15 @@ object CloudStreamProxy {
                     addHeader("Content-Range", "bytes */$total")
                 }
 
-            // MEGA storage nodes use path-based byte ranges (<g>/<start>-<end>) and return HTTP 200.
-            // Align to 16-byte AES block boundary when seeking to an unaligned offset.
-            val skipInBlock = (start % AES_BLOCK_SIZE).toInt()
-            val alignedStart = start - skipInBlock
-            val megaChunkUrl = "${entry.remoteUrl}/$alignedStart-$end"
-            val upstream = executeMegaRequest(megaChunkUrl)
-                ?: return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "MEGA upstream error")
-
-            val bodyStream = upstream.body?.byteStream()
-            if (!upstream.isSuccessful || bodyStream == null) {
-                val code = upstream.code
-                upstream.close()
-                return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "MEGA HTTP $code")
-            }
-
-            val cipher = buildCtrCipher(entry.aesKey, entry.baseNonce, alignedStart)
-            val decryptStream = MegaCtrInputStream(bodyStream, upstream, cipher, skipInBlock)
             val contentLength = (end - start) + 1L
+            val stream = BufferedChunkInputStream(
+                entry = entry,
+                startOffset = start,
+                endOffset = end,
+                fetcher = ::getOrScheduleChunk,
+            )
             val status = if (isPartial) Response.Status.PARTIAL_CONTENT else Response.Status.OK
-            return newFixedLengthResponse(status, entry.mimeType, decryptStream, contentLength).apply {
+            return newFixedLengthResponse(status, entry.mimeType, stream, contentLength).apply {
                 addHeader("Accept-Ranges", "bytes")
                 if (isPartial) {
                     addHeader("Content-Range", "bytes $start-$end/$total")
@@ -205,68 +225,121 @@ object CloudStreamProxy {
             }
         }
 
-        private fun executeMegaRequest(url: String): okhttp3.Response? {
-            repeat(MAX_MEGA_RETRIES) { attempt ->
-                try {
-                    val req = Request.Builder().url(url).get().build()
-                    val resp = networkHelper.downloadClient.newCall(req).execute()
-                    if (resp.isSuccessful || resp.code < HTTP_SERVER_ERR || attempt == MAX_MEGA_RETRIES - 1) {
-                        return resp
-                    }
-                    resp.close()
-                } catch (_: IOException) {
-                    if (attempt == MAX_MEGA_RETRIES - 1) return null
-                }
+        private fun getOrScheduleChunk(entry: StreamEntry, chunkIdx: Long): CompletableFuture<ByteArray> {
+            val totalChunks = (entry.totalSize + CHUNK_SIZE_BYTES - 1L) / CHUNK_SIZE_BYTES
+            entry.pruneCache(chunkIdx)
+            val primary = scheduleSingleChunk(entry, chunkIdx)
+            // Kick off parallel read-ahead chunks up to 4 MB ahead so MPV never stalls.
+            val maxAhead = minOf(totalChunks - 1L, chunkIdx + PREFETCH_AHEAD_CHUNKS)
+            for (ahead in (chunkIdx + 1L)..maxAhead) {
+                scheduleSingleChunk(entry, ahead)
             }
-            return null
+            return primary
         }
 
-        @Suppress("ReturnCount", "CyclomaticComplexMethod")
-        private fun serveHttp(session: IHTTPSession, token: String): Response {
-            val entry = httpEntries[token]
-                ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Expired stream")
-            if (session.method == Method.HEAD && entry.totalSize > 0L) {
-                return newFixedLengthResponse(Response.Status.OK, entry.mimeType, "").apply {
-                    addHeader("Accept-Ranges", "bytes")
-                    addHeader("Content-Length", entry.totalSize.toString())
+        private fun scheduleSingleChunk(entry: StreamEntry, chunkIdx: Long): CompletableFuture<ByteArray> {
+            return entry.chunkCache.computeIfAbsent(chunkIdx) {
+                val future = CompletableFuture<ByteArray>()
+                prefetchPool.execute {
+                    try {
+                        val data = fetchChunkSync(entry, chunkIdx)
+                        future.complete(data)
+                    } catch (e: Exception) {
+                        entry.chunkCache.remove(chunkIdx, future)
+                        future.completeExceptionally(e)
+                    }
+                }
+                future
+            }
+        }
+
+        private fun fetchChunkSync(entry: StreamEntry, chunkIdx: Long): ByteArray {
+            val chunkStart = chunkIdx * CHUNK_SIZE_BYTES
+            val chunkEnd = minOf(entry.totalSize - 1L, chunkStart + CHUNK_SIZE_BYTES - 1L)
+            return when (entry) {
+                is MegaStreamEntry -> fetchMegaChunk(entry, chunkStart, chunkEnd)
+                is HttpStreamEntry -> fetchHttpChunk(entry, chunkStart, chunkEnd)
+            }
+        }
+
+        private fun fetchMegaChunk(entry: MegaStreamEntry, start: Long, end: Long): ByteArray {
+            // Chunk starts are always multiples of 1 MB -> always 16-byte AES aligned.
+            val url = "${entry.remoteUrl}/$start-$end"
+            var lastErr: IOException? = null
+            repeat(MAX_FETCH_RETRIES) {
+                try {
+                    val req = Request.Builder().url(url).get().build()
+                    networkHelper.downloadClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            lastErr = IOException("MEGA chunk HTTP ${resp.code}")
+                            return@use
+                        }
+                        val encrypted = resp.body?.bytes() ?: throw IOException("Empty MEGA chunk")
+                        val cipher = buildCtrCipher(entry.aesKey, entry.baseNonce, start)
+                        return cipher.doFinal(encrypted)
+                    }
+                } catch (e: IOException) {
+                    lastErr = e
                 }
             }
+            throw lastErr ?: IOException("MEGA chunk download failed")
+        }
 
+        private fun fetchHttpChunk(entry: HttpStreamEntry, start: Long, end: Long): ByteArray {
+            var lastErr: IOException? = null
+            repeat(MAX_FETCH_RETRIES) {
+                try {
+                    val reqBuilder = Request.Builder()
+                        .url(entry.remoteUrl)
+                        .header("Range", "bytes=$start-$end")
+                        .get()
+                    entry.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+                    networkHelper.downloadClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            lastErr = IOException("Cloud chunk HTTP ${resp.code}")
+                            return@use
+                        }
+                        return resp.body?.bytes() ?: throw IOException("Empty cloud chunk")
+                    }
+                } catch (e: IOException) {
+                    lastErr = e
+                }
+            }
+            throw lastErr ?: IOException("Cloud chunk download failed")
+        }
+
+        @Suppress("ReturnCount")
+        private fun servePassthroughHttp(session: IHTTPSession, entry: HttpStreamEntry): Response {
             val reqBuilder = Request.Builder().url(entry.remoteUrl).get()
             entry.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-            val incomingRange = session.headers["range"]
-            if (!incomingRange.isNullOrBlank()) {
-                reqBuilder.header("Range", incomingRange)
-            }
-
+            session.headers["range"]?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("Range", it) }
             val upstream = try {
                 networkHelper.downloadClient.newCall(reqBuilder.build()).execute()
             } catch (e: IOException) {
-                return newFixedLengthResponse(
-                    Response.Status.INTERNAL_ERROR,
-                    MIME_PLAINTEXT,
-                    e.message ?: "Upstream error",
-                )
+                return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, e.message ?: "Error")
             }
             val body = upstream.body
             if (!upstream.isSuccessful || body == null) {
                 val code = upstream.code
                 upstream.close()
-                return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Upstream HTTP $code")
+                return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "HTTP $code")
             }
-
             val contentType = upstream.header("Content-Type")?.takeIf { it.isNotBlank() } ?: entry.mimeType
-            val contentLength = body.contentLength()
-            val status = when (upstream.code) {
-                HTTP_PARTIAL -> Response.Status.PARTIAL_CONTENT
-                HTTP_OK -> Response.Status.OK
-                else -> Response.Status.OK
+            val len = body.contentLength()
+            val status = if (upstream.code == 206) Response.Status.PARTIAL_CONTENT else Response.Status.OK
+            val closing = object : InputStream() {
+                private val inner = body.byteStream()
+                override fun read(): Int = inner.read()
+                override fun read(b: ByteArray, off: Int, l: Int): Int = inner.read(b, off, l)
+                override fun close() {
+                    runCatching { inner.close() }
+                    runCatching { upstream.close() }
+                }
             }
-            val closingStream = ResponseClosingInputStream(body.byteStream(), upstream)
-            val response = if (contentLength >= 0L) {
-                newFixedLengthResponse(status, contentType, closingStream, contentLength)
+            val response = if (len >= 0L) {
+                newFixedLengthResponse(status, contentType, closing, len)
             } else {
-                newChunkedResponse(status, contentType, closingStream)
+                newChunkedResponse(status, contentType, closing)
             }
             response.addHeader("Accept-Ranges", "bytes")
             upstream.header("Content-Range")?.let { response.addHeader("Content-Range", it) }
@@ -301,7 +374,6 @@ object CloudStreamProxy {
             val blockIndex = alignedByteOffset / AES_BLOCK_SIZE
             val iv = ByteArray(AES_BLOCK_SIZE)
             System.arraycopy(baseNonce, 0, iv, 0, minOf(baseNonce.size, AES_BLOCK_SIZE))
-            // MEGA AES-CTR places the 64-bit big-endian block counter in bytes 8..15.
             var carry = blockIndex
             for (i in AES_BLOCK_SIZE - 1 downTo AES_BLOCK_SIZE / 2) {
                 val sum = (iv[i].toInt() and BYTE_MASK).toLong() + (carry and BYTE_MASK.toLong())
@@ -314,54 +386,37 @@ object CloudStreamProxy {
         }
     }
 
-    private class MegaCtrInputStream(
-        input: InputStream,
-        private val response: okhttp3.Response,
-        private val cipher: Cipher,
-        private var bytesToDiscard: Int,
-    ) : FilterInputStream(input) {
-        private val oneByte = ByteArray(1)
-
-        private fun discardLeadingBytesIfNeeded() {
-            if (bytesToDiscard <= 0) return
-            val tmp = ByteArray(bytesToDiscard)
-            var remaining = bytesToDiscard
-            while (remaining > 0) {
-                val n = super.read(tmp, 0, remaining)
-                if (n <= 0) break
-                cipher.update(tmp, 0, n)
-                remaining -= n
-            }
-            bytesToDiscard = 0
-        }
+    private class BufferedChunkInputStream(
+        private val entry: StreamEntry,
+        startOffset: Long,
+        private val endOffset: Long,
+        private val fetcher: (StreamEntry, Long) -> CompletableFuture<ByteArray>,
+    ) : InputStream() {
+        private var pos = startOffset
+        private val single = ByteArray(1)
 
         override fun read(): Int {
-            val n = read(oneByte, 0, 1)
-            return if (n < 0) -1 else oneByte[0].toInt() and BYTE_MASK
+            val n = read(single, 0, 1)
+            return if (n < 0) -1 else single[0].toInt() and BYTE_MASK
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
-            discardLeadingBytesIfNeeded()
-            val n = super.read(b, off, len)
-            if (n <= 0) return n
-            val dec = cipher.update(b, off, n) ?: return n
-            System.arraycopy(dec, 0, b, off, dec.size)
-            return dec.size
-        }
-
-        override fun close() {
-            runCatching { super.close() }
-            runCatching { response.close() }
-        }
-    }
-
-    private class ResponseClosingInputStream(
-        input: InputStream,
-        private val response: okhttp3.Response,
-    ) : FilterInputStream(input) {
-        override fun close() {
-            runCatching { super.close() }
-            runCatching { response.close() }
+            if (pos > endOffset || len <= 0) return -1
+            val chunkIdx = pos / CHUNK_SIZE_BYTES
+            val offsetInChunk = (pos % CHUNK_SIZE_BYTES).toInt()
+            val chunkBytes = try {
+                fetcher(entry, chunkIdx).get(CHUNK_FETCH_TIMEOUT_SECS, TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                throw IOException(e.message ?: "Chunk read timed out", e)
+            }
+            if (offsetInChunk >= chunkBytes.size) return -1
+            val remainingInRange = (endOffset - pos + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val availableInChunk = chunkBytes.size - offsetInChunk
+            val toCopy = minOf(len, remainingInRange, availableInChunk)
+            if (toCopy <= 0) return -1
+            System.arraycopy(chunkBytes, offsetInChunk, b, off, toCopy)
+            pos += toCopy
+            return toCopy
         }
     }
 }

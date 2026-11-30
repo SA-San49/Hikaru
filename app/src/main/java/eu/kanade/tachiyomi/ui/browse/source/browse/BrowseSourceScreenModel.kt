@@ -56,7 +56,7 @@ import tachiyomi.domain.anime.interactor.GetDuplicateLibraryAnime
 import tachiyomi.domain.anime.interactor.NetworkToLocalAnime
 import tachiyomi.domain.anime.model.Anime
 import eu.kanade.domain.telegram.TelegramPreferences
-import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
+import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.data.telegram.TelegramSeriesMergeStore
 import exh.source.MERGED_SOURCE_ID
 import tachiyomi.domain.anime.model.MergedAnimeReference
@@ -185,7 +185,7 @@ class BrowseSourceScreenModel(
             }
             .launchIn(screenModelScope)
 
-        if (source is TelegramCatalogueSource) {
+        if (source is ExternalCatalogueSource) {
             TelegramSeriesMergeStore.revision
                 .drop(1)
                 .onEach {
@@ -194,7 +194,7 @@ class BrowseSourceScreenModel(
                 }
                 .launchIn(screenModelScope)
 
-            TelegramCatalogueSource.preferenceRevision
+            ExternalCatalogueSource.preferenceRevision
                 .drop(1)
                 .onEach {
                     source.markKeepCacheOnRefresh()
@@ -225,7 +225,7 @@ class BrowseSourceScreenModel(
                 val filtered = pagingData.map {
                     val domainAnime = it.toDomainAnime(sourceId)
                     var localAnime = networkToLocalAnime.getLocal(domainAnime)
-                    if (source is TelegramCatalogueSource) {
+                    if (source is ExternalCatalogueSource) {
                         val freshThumb = domainAnime.thumbnailUrl
                         val thumbChanged = !freshThumb.isNullOrBlank() && freshThumb != localAnime.thumbnailUrl
                         if (thumbChanged && (!localAnime.favorite || localAnime.thumbnailUrl.isNullOrBlank())) {
@@ -643,7 +643,7 @@ class BrowseSourceScreenModel(
         if (selection.size < 2) return
         val primary = selection.first()
         screenModelScope.launchIO {
-            if (source is TelegramCatalogueSource) {
+            if (source is ExternalCatalogueSource) {
                 val aliases = selection.associate { anime ->
                     val key = TelegramSeriesMergeStore.extractSeriesKey(anime.url)
                     key to source.cachedAliasesFor(key)

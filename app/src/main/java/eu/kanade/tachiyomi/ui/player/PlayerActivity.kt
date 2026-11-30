@@ -77,6 +77,7 @@ import eu.kanade.tachiyomi.data.connections.discord.PlayerData
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.data.telegram.Td
+import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
 import eu.kanade.tachiyomi.data.torrentServer.service.TorrentServerService
 import eu.kanade.tachiyomi.databinding.PlayerLayoutBinding
@@ -1590,14 +1591,15 @@ class PlayerActivity : BaseActivity() {
 
     private fun isTelegramVideo(video: Video): Boolean =
         video.videoUrl.contains("127.0.0.1:49731") ||
+            video.videoUrl.startsWith("http://127.0.0.1:") ||
             viewModel.isDirectVideoMode() ||
-            viewModel.currentSource.value is TelegramCatalogueSource
+            viewModel.currentSource.value is ExternalCatalogueSource
 
     private fun applyTelegramStreamingOptions(video: Video) {
         val url = video.videoUrl
         if (!isTelegramVideo(video)) return
         val isExtensionStream = url.contains("src=ext") ||
-            viewModel.currentSource.value is TelegramCatalogueSource
+            viewModel.currentSource.value is ExternalCatalogueSource
         val maxBytes = if (isExtensionStream) TG_EXT_DEMUXER_MAX_BYTES else TG_DEMUXER_MAX_BYTES
         val backBytes = if (isExtensionStream) TG_EXT_DEMUXER_BACK_BYTES else TG_DEMUXER_BACK_BYTES
         val readaheadSecs = "60"

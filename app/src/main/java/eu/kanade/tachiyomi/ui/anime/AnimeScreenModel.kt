@@ -38,7 +38,7 @@ import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
 import android.net.Uri
 import eu.kanade.domain.telegram.TelegramPreferences
-import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
+import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.data.telegram.TelegramSeriesMergeStore
 import eu.kanade.tachiyomi.data.torrentServer.service.TorrentServerService
 import eu.kanade.tachiyomi.data.track.EnhancedTracker
@@ -330,7 +330,7 @@ class AnimeScreenModel(
         showEpisodeSummary: Boolean = anime.showSummaries(),
         showEpisodeThumbnail: Boolean = anime.showPreviews(),
         hideMissingEpisodes: Boolean = libraryPreferences.hideMissingEpisodes().get(),
-        isTelegramMerged: Boolean = (source as? TelegramCatalogueSource)?.let {
+        isTelegramMerged: Boolean = (source as? ExternalCatalogueSource)?.let {
             TelegramSeriesMergeStore.hasMergeForUrl(telegramPreferences, it.id, anime.url)
         } ?: false,
     ): State.Success {
@@ -769,10 +769,10 @@ class AnimeScreenModel(
 
             if (isActive) {
                 val isLocal = initialAnime.isLocal()
-                val isTelegram = animeSource is TelegramCatalogueSource
+                val isTelegram = animeSource is ExternalCatalogueSource
                 if (isTelegram) {
                     downloadCache.invalidateCache()
-                    TelegramCatalogueSource.preferenceRevision
+                    ExternalCatalogueSource.preferenceRevision
                         .drop(1)
                         .onEach {
                             fetchEpisodesFromSource(manualFetch = false)
@@ -814,7 +814,7 @@ class AnimeScreenModel(
                 val src = successState?.source
                 if (src is LocalAnimeSource) {
                     src.invalidateCache(current.url)
-                } else if (src is TelegramCatalogueSource) {
+                } else if (src is ExternalCatalogueSource) {
                     src.invalidateSeriesPosterCache(current.url)
                     downloadCache.invalidateCache()
                 }
@@ -2301,15 +2301,15 @@ class AnimeScreenModel(
         anime: Anime,
         episodeCount: Int,
     ): Boolean {
-        val tg = source as? TelegramCatalogueSource ?: return false
+        val tg = source as? ExternalCatalogueSource ?: return false
         if (TelegramSeriesMergeStore.isUnmergedEntryUrl(anime.url)) return false
         if (TelegramSeriesMergeStore.hasMergeForUrl(telegramPreferences, tg.id, anime.url)) return true
-        return anime.url.startsWith("/tg/series") && episodeCount > 1
+        return TelegramSeriesMergeStore.isExternalSeriesUrl(anime.url) && episodeCount > 1
     }
 
     fun unmergeTelegramEpisodes(selectedEpisodes: List<Episode>) {
         val state = successState ?: return
-        val src = state.source as? TelegramCatalogueSource ?: return
+        val src = state.source as? ExternalCatalogueSource ?: return
         if (selectedEpisodes.isEmpty()) return
         val selectedMsgIds = selectedEpisodes.mapNotNull { ep ->
             Uri.parse("https://t.me" + ep.url).getQueryParameter("msg")?.toLongOrNull()

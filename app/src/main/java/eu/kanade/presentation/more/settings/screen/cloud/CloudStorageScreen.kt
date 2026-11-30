@@ -7,8 +7,10 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,22 +36,30 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.AudioFile
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.InsertDriveFile
+import androidx.compose.material.icons.outlined.LibraryAdd
+import androidx.compose.material.icons.outlined.LibraryAddCheck
 import androidx.compose.material.icons.outlined.PlayCircle
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,7 +77,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -76,6 +86,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
@@ -85,12 +96,13 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
+import coil3.compose.AsyncImage
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.util.Screen
+import eu.kanade.tachiyomi.data.cloud.CloudBrowseSources
 import eu.kanade.tachiyomi.data.cloud.CloudEntry
 import eu.kanade.tachiyomi.data.cloud.CloudOAuthCallbackServer
 import eu.kanade.tachiyomi.data.cloud.CloudOAuthManager
@@ -98,6 +110,7 @@ import eu.kanade.tachiyomi.data.cloud.CloudProvider
 import eu.kanade.tachiyomi.data.cloud.CloudSession
 import eu.kanade.tachiyomi.data.cloud.CloudStorageClient
 import eu.kanade.tachiyomi.data.cloud.CloudStorageStore
+import eu.kanade.tachiyomi.data.cloud.CloudVideoDownloader
 import eu.kanade.tachiyomi.data.cloud.MegaApiClient
 import eu.kanade.tachiyomi.data.cloud.OAuthWaitState
 import eu.kanade.tachiyomi.ui.player.PlayerActivity
@@ -110,6 +123,7 @@ import java.util.Date
 import java.util.Locale
 
 private data class FolderCrumb(val id: String, val name: String)
+private data class ImagePreviewState(val entry: CloudEntry, val url: String)
 
 private const val BYTES_PER_KB = 1024L
 private const val BYTES_PER_MB = 1024L * 1024L
@@ -128,24 +142,33 @@ data class CloudStorageScreen(
         val scope = rememberCoroutineScope()
         val sessions by CloudStorageStore.sessions.collectAsState()
         val waitState by CloudOAuthCallbackServer.state.collectAsState()
+        val browseSources by CloudBrowseSources.sourcesFlow.collectAsState()
+        val downloadStates by CloudVideoDownloader.states.collectAsState()
         val session = sessions[provider]
 
         LaunchedEffect(provider) {
             CloudStorageStore.ensureLoaded(context)
+            CloudBrowseSources.ensureLoaded(context)
+            CloudVideoDownloader.syncWithDisk(context)
         }
 
-        var driveRootMode by rememberSaveable(provider.id) {
-            mutableStateOf(CloudStorageClient.GOOGLE_DRIVE_ROOT)
-        }
-        val rootCrumb = remember(provider, driveRootMode) {
-            if (provider == CloudProvider.GOOGLE_DRIVE && driveRootMode == CloudStorageClient.GOOGLE_DRIVE_SHARED) {
-                FolderCrumb(CloudStorageClient.GOOGLE_DRIVE_SHARED, "Shared with me")
-            } else {
-                val label = if (provider == CloudProvider.GOOGLE_DRIVE) "My Drive" else "Root"
-                FolderCrumb(CloudStorageClient.rootFolderId(provider), label)
+        val defaultRootId = remember(provider) { CloudStorageClient.rootFolderId(provider) }
+        var rootMode by rememberSaveable(provider.id) { mutableStateOf(defaultRootId) }
+        val rootCrumb = remember(provider, rootMode) {
+            when {
+                provider == CloudProvider.GOOGLE_DRIVE && rootMode == CloudStorageClient.GOOGLE_DRIVE_SHARED ->
+                    FolderCrumb(CloudStorageClient.GOOGLE_DRIVE_SHARED, "Shared with me")
+                provider == CloudProvider.ONEDRIVE && rootMode == CloudStorageClient.ONEDRIVE_SHARED ->
+                    FolderCrumb(CloudStorageClient.ONEDRIVE_SHARED, "Shared with me")
+                provider == CloudProvider.GOOGLE_DRIVE ->
+                    FolderCrumb(CloudStorageClient.GOOGLE_DRIVE_ROOT, "My Drive")
+                provider == CloudProvider.ONEDRIVE ->
+                    FolderCrumb(CloudStorageClient.ONEDRIVE_ROOT, "My files")
+                else ->
+                    FolderCrumb(CloudStorageClient.rootFolderId(provider), "Root")
             }
         }
-        var pathStack by remember(provider, driveRootMode) { mutableStateOf(listOf(rootCrumb)) }
+        var pathStack by remember(provider, rootMode) { mutableStateOf(listOf(rootCrumb)) }
         var entries by remember { mutableStateOf<List<CloudEntry>>(emptyList()) }
         var isLoading by remember { mutableStateOf(false) }
         var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -154,12 +177,26 @@ data class CloudStorageScreen(
         var searchQuery by rememberSaveable(provider.id) { mutableStateOf("") }
         var openingEntryId by remember { mutableStateOf<String?>(null) }
         var signOutConfirmOpen by remember { mutableStateOf(false) }
-        val activeDownloads = remember { mutableStateMapOf<String, Float>() }
+        var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+        var imagePreview by remember { mutableStateOf<ImagePreviewState?>(null) }
 
         val currentFolder = pathStack.lastOrNull() ?: rootCrumb
+        val inBrowse = remember(browseSources, provider, currentFolder.id) {
+            CloudBrowseSources.contains(browseSources, provider, currentFolder.id)
+        }
+
+        BackHandler(enabled = selectedIds.isNotEmpty() || pathStack.size > 1) {
+            if (selectedIds.isNotEmpty()) {
+                selectedIds = emptySet()
+            } else if (pathStack.size > 1) {
+                pathStack = pathStack.dropLast(1)
+                searchQuery = ""
+            }
+        }
 
         LaunchedEffect(session?.accessToken, currentFolder.id, refreshTrigger) {
-            if (session == null) {
+            selectedIds = emptySet()
+            if (session == null || session.accessToken.isBlank()) {
                 entries = emptyList()
                 errorMessage = null
                 return@LaunchedEffect
@@ -168,33 +205,38 @@ data class CloudStorageScreen(
             errorMessage = null
             val force = forceRefreshNext
             forceRefreshNext = false
-            val res = CloudStorageClient.listFolder(
+            CloudStorageClient.listFolder(
                 context = context,
                 provider = provider,
                 folderId = currentFolder.id,
                 forceRefresh = force,
-            )
-            res.onSuccess { list ->
+            ).onSuccess { list ->
                 entries = list
+                CloudVideoDownloader.syncWithDisk(context)
             }.onFailure { err ->
-                entries = emptyList()
-                errorMessage = err.message ?: "Failed to load folder"
+                errorMessage = err.message ?: "Failed to load ${provider.displayName}"
             }
             isLoading = false
         }
 
-        BackHandler(enabled = session != null && pathStack.size > 1) {
-            pathStack = pathStack.dropLast(1)
-            searchQuery = ""
+        LaunchedEffect(waitState) {
+            if (waitState is OAuthWaitState.Success &&
+                (waitState as OAuthWaitState.Success).provider == provider
+            ) {
+                CloudOAuthCallbackServer.clearOutcome()
+                context.toast("Connected to ${provider.displayName}")
+                refreshTrigger++
+            }
         }
 
         if (signOutConfirmOpen) {
             AlertDialog(
                 onDismissRequest = { signOutConfirmOpen = false },
-                title = { Text("Sign out of ${provider.displayName}?") },
+                title = { Text("Disconnect ${provider.displayName}?") },
                 text = {
                     Text(
-                        "Your saved credentials for ${provider.displayName} will be removed from this device.",
+                        "Saved tokens for ${provider.displayName} will be removed from this device. " +
+                            "Your cloud files are never modified or deleted.",
                     )
                 },
                 confirmButton = {
@@ -203,40 +245,130 @@ data class CloudStorageScreen(
                             signOutConfirmOpen = false
                             CloudStorageStore.clearSession(context, provider)
                             CloudStorageClient.invalidateCache(provider)
-                            CloudOAuthCallbackServer.clearOutcome()
                             pathStack = listOf(rootCrumb)
-                            context.toast("Signed out of ${provider.displayName}")
+                            entries = emptyList()
+                            selectedIds = emptySet()
+                            context.toast("Disconnected ${provider.displayName}")
                         },
                     ) {
-                        Text("Sign out", color = MaterialTheme.colorScheme.error)
+                        Text("Disconnect", color = MaterialTheme.colorScheme.error)
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = { signOutConfirmOpen = false }) {
-                        Text("Cancel")
+                    TextButton(onClick = { signOutConfirmOpen = false }) { Text("Cancel") }
+                },
+            )
+        }
+
+        imagePreview?.let { preview ->
+            val dlKey = CloudVideoDownloader.keyFor(provider, preview.entry.id)
+            val dlState = downloadStates[dlKey]
+            AlertDialog(
+                onDismissRequest = { imagePreview = null },
+                title = {
+                    Text(
+                        text = preview.entry.name,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                text = {
+                    AsyncImage(
+                        model = preview.url,
+                        contentDescription = preview.entry.name,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 180.dp, max = 420.dp)
+                            .clip(RoundedCornerShape(12.dp)),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { imagePreview = null }) { Text("Close") }
+                },
+                dismissButton = {
+                    if (dlState?.status == CloudVideoDownloader.Status.COMPLETED) {
+                        TextButton(
+                            onClick = {
+                                CloudVideoDownloader.deleteDownloaded(context, dlKey)
+                            },
+                        ) {
+                            Text("Delete", color = MaterialTheme.colorScheme.error)
+                        }
+                    } else {
+                        TextButton(
+                            onClick = {
+                                CloudVideoDownloader.enqueue(
+                                    context = context,
+                                    provider = provider,
+                                    folderTitle = currentFolder.name,
+                                    entries = listOf(preview.entry),
+                                )
+                            },
+                        ) {
+                            Text("Download")
+                        }
                     }
                 },
             )
+        }
+
+        val toggleBrowseCurrentFolder: () -> Unit = {
+            if (inBrowse) {
+                CloudBrowseSources.remove(context, provider, currentFolder.id)
+                context.toast("Removed from Browse extensions")
+            } else {
+                val isRoot = pathStack.size <= 1 && currentFolder.id == rootCrumb.id
+                val title = if (isRoot) {
+                    provider.displayName
+                } else {
+                    "${provider.displayName} • ${currentFolder.name}"
+                }
+                CloudBrowseSources.addOrUpdate(
+                    context = context,
+                    provider = provider,
+                    folderId = currentFolder.id,
+                    title = title,
+                    folderName = if (isRoot) "" else currentFolder.name,
+                )
+                context.toast("Added \"$title\" to Browse extensions")
+            }
         }
 
         val topBarState = rememberTopAppBarState()
         Scaffold(
             topBarScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(topBarState),
             topBar = { scrollBehavior ->
+                val isSignedIn = session != null && session.accessToken.isNotBlank()
                 AppBar(
-                    title = provider.displayName,
+                    title = if (selectedIds.isNotEmpty()) {
+                        "${selectedIds.size} selected"
+                    } else {
+                        provider.displayName
+                    },
                     navigateUp = {
-                        if (session != null && pathStack.size > 1) {
-                            pathStack = pathStack.dropLast(1)
-                            searchQuery = ""
-                        } else {
-                            navigator.pop()
+                        when {
+                            selectedIds.isNotEmpty() -> selectedIds = emptySet()
+                            pathStack.size > 1 -> {
+                                pathStack = pathStack.dropLast(1)
+                                searchQuery = ""
+                            }
+                            else -> navigator.pop()
                         }
                     },
                     actions = {
-                        if (session != null) {
+                        if (isSignedIn && selectedIds.isEmpty()) {
                             AppBarActions(
                                 persistentListOf(
+                                    AppBar.Action(
+                                        title = if (inBrowse) "Remove from Browse" else "Add to Browse",
+                                        icon = if (inBrowse) {
+                                            Icons.Outlined.LibraryAddCheck
+                                        } else {
+                                            Icons.Outlined.LibraryAdd
+                                        },
+                                        onClick = toggleBrowseCurrentFolder,
+                                    ),
                                     AppBar.Action(
                                         title = "Refresh",
                                         icon = Icons.Outlined.Refresh,
@@ -246,9 +378,27 @@ data class CloudStorageScreen(
                                         },
                                     ),
                                     AppBar.Action(
-                                        title = "Sign out",
+                                        title = "Disconnect",
                                         icon = Icons.AutoMirrored.Outlined.Logout,
                                         onClick = { signOutConfirmOpen = true },
+                                    ),
+                                ),
+                            )
+                        } else if (selectedIds.isNotEmpty()) {
+                            AppBarActions(
+                                persistentListOf(
+                                    AppBar.Action(
+                                        title = "Select all",
+                                        icon = Icons.Outlined.SelectAll,
+                                        onClick = {
+                                            val fileIds = entries.filterNot { it.isFolder }.map { it.id }.toSet()
+                                            selectedIds = if (selectedIds.size == fileIds.size) emptySet() else fileIds
+                                        },
+                                    ),
+                                    AppBar.Action(
+                                        title = "Clear",
+                                        icon = Icons.Outlined.Close,
+                                        onClick = { selectedIds = emptySet() },
                                     ),
                                 ),
                             )
@@ -257,9 +407,42 @@ data class CloudStorageScreen(
                     scrollBehavior = scrollBehavior,
                 )
             },
+            bottomBar = {
+                if (selectedIds.isNotEmpty()) {
+                    val selectedEntries = entries.filter { it.id in selectedIds && !it.isFolder }
+                    val downloadable = selectedEntries.filter { e ->
+                        val st = downloadStates[CloudVideoDownloader.keyFor(provider, e.id)]?.status
+                        st != CloudVideoDownloader.Status.COMPLETED &&
+                            st != CloudVideoDownloader.Status.QUEUED &&
+                            st != CloudVideoDownloader.Status.DOWNLOADING
+                    }
+                    val deletableKeys = selectedEntries.mapNotNull { e ->
+                        val k = CloudVideoDownloader.keyFor(provider, e.id)
+                        k.takeIf { downloadStates[k]?.status == CloudVideoDownloader.Status.COMPLETED }
+                    }
+                    CloudSelectionBottomBar(
+                        downloadableCount = downloadable.size,
+                        deletableCount = deletableKeys.size,
+                        onDownloadSelected = {
+                            CloudVideoDownloader.enqueue(
+                                context = context,
+                                provider = provider,
+                                folderTitle = currentFolder.name,
+                                entries = downloadable,
+                            )
+                            selectedIds = emptySet()
+                        },
+                        onDeleteSelected = {
+                            CloudVideoDownloader.deleteMultiple(context, deletableKeys)
+                            selectedIds = emptySet()
+                        },
+                        onCancel = { selectedIds = emptySet() },
+                    )
+                }
+            },
             containerColor = MaterialTheme.colorScheme.background,
         ) { contentPadding ->
-            if (session == null) {
+            if (session == null || session.accessToken.isBlank()) {
                 CloudSignInContent(
                     provider = provider,
                     waitState = waitState,
@@ -274,11 +457,13 @@ data class CloudStorageScreen(
                 CloudBrowserContent(
                     provider = provider,
                     session = session,
-                    driveRootMode = driveRootMode,
-                    onSelectDriveRootMode = { mode ->
-                        driveRootMode = mode
+                    rootMode = rootMode,
+                    onSelectRootMode = { mode ->
+                        rootMode = mode
                         searchQuery = ""
                     },
+                    inBrowse = inBrowse,
+                    onToggleBrowse = toggleBrowseCurrentFolder,
                     pathStack = pathStack,
                     entries = entries,
                     searchQuery = searchQuery,
@@ -286,7 +471,8 @@ data class CloudStorageScreen(
                     isLoading = isLoading,
                     errorMessage = errorMessage,
                     openingEntryId = openingEntryId,
-                    activeDownloads = activeDownloads,
+                    downloadStates = downloadStates,
+                    selectedIds = selectedIds,
                     contentPadding = contentPadding,
                     onSelectCrumb = { idx ->
                         pathStack = pathStack.take(idx + 1)
@@ -296,41 +482,60 @@ data class CloudStorageScreen(
                         pathStack = pathStack + FolderCrumb(entry.id, entry.name)
                         searchQuery = ""
                     },
+                    onToggleSelect = { entry ->
+                        if (!entry.isFolder) {
+                            selectedIds = if (entry.id in selectedIds) {
+                                selectedIds - entry.id
+                            } else {
+                                selectedIds + entry.id
+                            }
+                        }
+                    },
                     onPlayEntry = { entry ->
                         if (openingEntryId != null) return@CloudBrowserContent
                         openingEntryId = entry.id
                         scope.launch {
                             CloudStorageClient.resolveStream(context, provider, entry)
                                 .onSuccess { target ->
-                                    context.startActivity(
-                                        PlayerActivity.newDirectIntent(
-                                            context = context,
-                                            title = target.fileName,
-                                            videoUrl = target.url,
-                                            sourceLabel = provider.displayName,
-                                            headers = target.headers,
-                                        ),
-                                    )
+                                    if (entry.isImage) {
+                                        imagePreview = ImagePreviewState(entry, target.url)
+                                    } else {
+                                        context.startActivity(
+                                            PlayerActivity.newDirectIntent(
+                                                context = context,
+                                                title = target.fileName,
+                                                videoUrl = target.url,
+                                                sourceLabel = provider.displayName,
+                                                headers = target.headers,
+                                            ),
+                                        )
+                                    }
                                 }
                                 .onFailure { err ->
-                                    context.toast(err.message ?: "Could not start playback")
+                                    context.toast(err.message ?: "Could not open file")
                                 }
                             openingEntryId = null
                         }
                     },
-                    onDownloadEntry = { entry ->
-                        if (activeDownloads.containsKey(entry.id)) return@CloudBrowserContent
-                        activeDownloads[entry.id] = 0f
-                        scope.launch {
-                            val result = CloudStorageClient.downloadEntry(
-                                context = context,
-                                provider = provider,
-                                entry = entry,
-                                onProgress = { p -> activeDownloads[entry.id] = p },
-                            )
-                            activeDownloads.remove(entry.id)
-                            result.onFailure { err ->
-                                context.toast(err.message ?: "Download failed")
+                    onDownloadOrDeleteEntry = { entry ->
+                        val key = CloudVideoDownloader.keyFor(provider, entry.id)
+                        when (downloadStates[key]?.status) {
+                            CloudVideoDownloader.Status.COMPLETED -> {
+                                CloudVideoDownloader.deleteDownloaded(context, key)
+                            }
+                            CloudVideoDownloader.Status.QUEUED,
+                            CloudVideoDownloader.Status.DOWNLOADING,
+                            -> {
+                                CloudVideoDownloader.cancelQueued(key)
+                                context.toast("Cancelled ${entry.name}")
+                            }
+                            else -> {
+                                CloudVideoDownloader.enqueue(
+                                    context = context,
+                                    provider = provider,
+                                    folderTitle = currentFolder.name,
+                                    entries = listOf(entry),
+                                )
                             }
                         }
                     },
@@ -340,6 +545,65 @@ data class CloudStorageScreen(
                     },
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun CloudSelectionBottomBar(
+    downloadableCount: Int,
+    deletableCount: Int,
+    onDownloadSelected: () -> Unit,
+    onDeleteSelected: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Surface(
+        tonalElevation = 6.dp,
+        shadowElevation = 8.dp,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (downloadableCount > 0) {
+                Button(
+                    onClick = onDownloadSelected,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CloudDownload,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Download ($downloadableCount)", maxLines = 1)
+                }
+            }
+            if (deletableCount > 0) {
+                Button(
+                    onClick = onDeleteSelected,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Delete ($deletableCount)", maxLines = 1)
+                }
+            }
+            TextButton(onClick = onCancel) { Text("Cancel") }
         }
     }
 }
@@ -366,7 +630,7 @@ internal fun CloudProviderBadge(
             Image(
                 painter = painterResource(provider.logoRes),
                 contentDescription = provider.displayName,
-                modifier = Modifier.size(size * 0.62f),
+                modifier = Modifier.size(size * 0.68f),
             )
         }
     }
@@ -395,16 +659,11 @@ private fun CloudSignInContent(
         mutableStateOf(clientId.isBlank())
     }
 
-    // MEGA direct sign-in state
     var megaEmail by rememberSaveable { mutableStateOf("") }
     var megaPassword by rememberSaveable { mutableStateOf("") }
     var megaMfaCode by rememberSaveable { mutableStateOf("") }
     var showMegaPassword by remember { mutableStateOf(false) }
     var showMegaMfaField by rememberSaveable { mutableStateOf(false) }
-
-    // TeraBox mode toggle (Web cookie recommended vs Open Platform OAuth)
-    var teraBoxOAuthExpanded by rememberSaveable { mutableStateOf(false) }
-    var teraBoxCookieInput by rememberSaveable { mutableStateOf("") }
 
     var isBusy by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -428,7 +687,6 @@ private fun CloudSignInContent(
             ),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Provider hero card
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
@@ -440,473 +698,107 @@ private fun CloudSignInContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 CloudProviderBadge(provider = provider, size = 54.dp, cornerRadius = 15.dp)
-                Spacer(Modifier.width(16.dp))
+                Spacer(modifier = Modifier.width(16.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = provider.displayName,
                         style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Bold,
                     )
-                    Spacer(Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(3.dp))
                     Text(
                         text = provider.tagline,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = provider.authMode.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = brandColor,
-                        fontWeight = FontWeight.Medium,
-                    )
                 }
             }
         }
 
-        // Live loopback OAuth wait status banner
-        if (providerWaitState != null) {
-            OAuthWaitBanner(
-                waitState = providerWaitState,
+        if (provider == CloudProvider.MEGA) {
+            MegaSignInCard(
                 brandColor = brandColor,
-                onCancel = { CloudOAuthCallbackServer.cancel(context) },
-            )
-        }
-
-        when (provider) {
-            CloudProvider.MEGA -> {
-                MegaSignInCard(
-                    brandColor = brandColor,
-                    email = megaEmail,
-                    onEmailChange = { megaEmail = it },
-                    password = megaPassword,
-                    onPasswordChange = { megaPassword = it },
-                    showPassword = showMegaPassword,
-                    onTogglePassword = { showMegaPassword = !showMegaPassword },
-                    showMfaField = showMegaMfaField,
-                    onToggleMfaField = { showMegaMfaField = !showMegaMfaField },
-                    mfaCode = megaMfaCode,
-                    onMfaCodeChange = { megaMfaCode = it },
-                    isBusy = isBusy,
-                    onSubmit = {
-                        isBusy = true
-                        localError = null
-                        scope.launch {
-                            MegaApiClient.login(megaEmail, megaPassword, megaMfaCode)
-                                .onSuccess { newSession ->
-                                    CloudStorageStore.saveSession(context, newSession)
-                                    context.toast("Connected to MEGA")
-                                    onSignedIn()
-                                }
-                                .onFailure { err ->
-                                    val msg = err.message ?: "MEGA sign-in failed"
-                                    localError = msg
-                                    if (msg.contains("2FA", ignoreCase = true) ||
-                                        msg.contains("two-factor", ignoreCase = true)
-                                    ) {
-                                        showMegaMfaField = true
-                                    }
-                                }
+                email = megaEmail,
+                onEmailChange = { megaEmail = it },
+                password = megaPassword,
+                onPasswordChange = { megaPassword = it },
+                showPassword = showMegaPassword,
+                onToggleShowPassword = { showMegaPassword = !showMegaPassword },
+                mfaCode = megaMfaCode,
+                onMfaCodeChange = { megaMfaCode = it },
+                showMfaField = showMegaMfaField,
+                isBusy = isBusy,
+                errorText = localError,
+                onSignIn = {
+                    isBusy = true
+                    localError = null
+                    scope.launch {
+                        MegaApiClient.login(
+                            email = megaEmail.trim(),
+                            password = megaPassword,
+                            mfaCode = megaMfaCode.trim().takeIf { it.isNotBlank() },
+                        ).onSuccess { session ->
+                            CloudStorageStore.saveSession(context, session)
+                            CloudStorageClient.invalidateCache(CloudProvider.MEGA)
+                            megaPassword = ""
+                            megaMfaCode = ""
                             isBusy = false
-                        }
-                    },
-                )
-            }
-
-            CloudProvider.TERABOX -> {
-                TeraBoxSignInCards(
-                    brandColor = brandColor,
-                    cookieInput = teraBoxCookieInput,
-                    onCookieInputChange = { teraBoxCookieInput = it },
-                    isBusy = isBusy,
-                    onOpenBrowser = { openExternalUrl(context, provider.consoleUrl) },
-                    onConnectCookie = {
-                        isBusy = true
-                        localError = null
-                        scope.launch {
-                            CloudOAuthManager.signInTeraBoxWeb(context, teraBoxCookieInput)
-                                .onSuccess {
-                                    context.toast("Connected to TeraBox")
-                                    onSignedIn()
-                                }
-                                .onFailure { err ->
-                                    localError = err.message ?: "Could not verify TeraBox session"
-                                }
-                            isBusy = false
-                        }
-                    },
-                    oauthExpanded = teraBoxOAuthExpanded,
-                    onToggleOAuthExpanded = { teraBoxOAuthExpanded = !teraBoxOAuthExpanded },
-                    clientId = clientId,
-                    onClientIdChange = { clientId = it },
-                    clientSecret = clientSecret,
-                    onClientSecretChange = { clientSecret = it },
-                    showSecret = showSecret,
-                    onToggleSecret = { showSecret = !showSecret },
-                    onCopyRedirect = { copyToClipboard(context, provider.defaultRedirectUri) },
-                    onStartOAuth = {
-                        localError = null
-                        CloudOAuthManager.startBrowserLogin(context, provider, clientId, clientSecret)
-                            .onFailure { err -> localError = err.message ?: "Could not open browser" }
-                    },
-                )
-            }
-
-            else -> {
-                BrowserOAuthSignInCards(
-                    provider = provider,
-                    brandColor = brandColor,
-                    clientId = clientId,
-                    onClientIdChange = { clientId = it },
-                    clientSecret = clientSecret,
-                    onClientSecretChange = { clientSecret = it },
-                    showSecret = showSecret,
-                    onToggleSecret = { showSecret = !showSecret },
-                    setupExpanded = setupExpanded,
-                    onToggleSetupExpanded = { setupExpanded = !setupExpanded },
-                    isWaiting = providerWaitState is OAuthWaitState.Waiting ||
-                        providerWaitState is OAuthWaitState.Exchanging,
-                    onOpenConsole = { openExternalUrl(context, provider.consoleUrl) },
-                    onCopyRedirect = { copyToClipboard(context, provider.defaultRedirectUri) },
-                    onStartBrowserSignIn = {
-                        localError = null
-                        if (clientId.isBlank()) {
-                            setupExpanded = true
-                            localError = "Enter your ${provider.displayName} Client ID in Setup below first."
-                            return@BrowserOAuthSignInCards
-                        }
-                        CloudOAuthManager.startBrowserLogin(context, provider, clientId, clientSecret)
-                            .onFailure { err ->
-                                localError = err.message ?: "Could not launch browser sign-in"
+                            context.toast("Signed in to MEGA")
+                            onSignedIn()
+                        }.onFailure { err ->
+                            val msg = err.message ?: "MEGA sign-in failed"
+                            if (msg.contains("two-factor", ignoreCase = true) ||
+                                msg.contains("2FA", ignoreCase = true)
+                            ) {
+                                showMegaMfaField = true
                             }
-                    },
-                )
-            }
-        }
-
-        if (!localError.isNullOrBlank()) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.errorContainer,
-            ) {
-                Text(
-                    text = localError.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.padding(14.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun OAuthWaitBanner(
-    waitState: OAuthWaitState,
-    brandColor: Color,
-    onCancel: () -> Unit,
-) {
-    val isError = waitState is OAuthWaitState.Error
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = if (isError) {
-            MaterialTheme.colorScheme.errorContainer
+                            localError = msg
+                            isBusy = false
+                        }
+                    }
+                },
+            )
         } else {
-            brandColor.copy(alpha = 0.12f)
-        },
-        border = BorderStroke(
-            1.dp,
-            if (isError) MaterialTheme.colorScheme.error.copy(alpha = 0.4f) else brandColor.copy(alpha = 0.35f),
-        ),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (!isError) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
-                    strokeWidth = 2.dp,
-                    color = brandColor,
-                )
-                Spacer(Modifier.width(12.dp))
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = when (waitState) {
-                        is OAuthWaitState.Waiting -> "Waiting for browser sign-in…"
-                        is OAuthWaitState.Exchanging -> "Completing sign-in…"
-                        is OAuthWaitState.Error -> "Sign-in failed"
-                        else -> ""
-                    },
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (isError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
-                )
-                val detail = when (waitState) {
-                    is OAuthWaitState.Waiting -> "Listening locally on ${waitState.redirectUri}"
-                    is OAuthWaitState.Exchanging -> "Exchanging authorization token securely"
-                    is OAuthWaitState.Error -> waitState.message
-                    else -> ""
-                }
-                if (detail.isNotBlank()) {
-                    Text(
-                        text = detail,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (isError) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
-            }
-            TextButton(onClick = onCancel) {
-                Text(if (isError) "Dismiss" else "Cancel")
-            }
+            OAuthBrowserSignInCard(
+                provider = provider,
+                brandColor = brandColor,
+                clientId = clientId,
+                onClientIdChange = { clientId = it },
+                clientSecret = clientSecret,
+                onClientSecretChange = { clientSecret = it },
+                showSecret = showSecret,
+                onToggleShowSecret = { showSecret = !showSecret },
+                setupExpanded = setupExpanded,
+                onToggleSetup = { setupExpanded = !setupExpanded },
+                waitState = providerWaitState,
+                localError = localError,
+                onStartBrowserLogin = {
+                    localError = null
+                    val trimmedId = clientId.trim()
+                    val trimmedSecret = clientSecret.trim()
+                    if (trimmedId.isBlank()) {
+                        localError = "Enter your ${provider.displayName} Client ID first"
+                        setupExpanded = true
+                        return@OAuthBrowserSignInCard
+                    }
+                    if (provider.requiresClientSecret && trimmedSecret.isBlank()) {
+                        localError = "Enter your ${provider.displayName} Client Secret first"
+                        setupExpanded = true
+                        return@OAuthBrowserSignInCard
+                    }
+                    CloudStorageStore.saveOAuthAppConfig(context, provider, trimmedId, trimmedSecret)
+                    CloudOAuthManager.startBrowserOAuth(context, provider, trimmedId, trimmedSecret)
+                        .onFailure { err ->
+                            localError = err.message ?: "Could not launch browser sign-in"
+                        }
+                },
+                onCancelWait = { CloudOAuthCallbackServer.cancel() },
+            )
         }
     }
 }
 
 @Suppress("LongParameterList", "LongMethod")
-@Composable
-private fun BrowserOAuthSignInCards(
-    provider: CloudProvider,
-    brandColor: Color,
-    clientId: String,
-    onClientIdChange: (String) -> Unit,
-    clientSecret: String,
-    onClientSecretChange: (String) -> Unit,
-    showSecret: Boolean,
-    onToggleSecret: () -> Unit,
-    setupExpanded: Boolean,
-    onToggleSetupExpanded: () -> Unit,
-    isWaiting: Boolean,
-    onOpenConsole: () -> Unit,
-    onCopyRedirect: () -> Unit,
-    onStartBrowserSignIn: () -> Unit,
-) {
-    // Primary sign-in action card
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = "Sign in using your browser",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "Your browser opens the official ${provider.displayName} consent page and returns " +
-                    "automatically to Hikaru through a secure local callback.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Button(
-                onClick = onStartBrowserSignIn,
-                enabled = !isWaiting,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = brandColor,
-                    contentColor = Color.White,
-                ),
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (isWaiting) "Waiting for browser…" else "Sign in with ${provider.displayName}",
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-    }
-
-    // Collapsible OAuth App Credentials & Setup Guide
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onToggleSetupExpanded),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "OAuth App Credentials",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = if (clientId.isNotBlank()) {
-                            "Configured • Tap to edit"
-                        } else {
-                            "Required once • Follow the 3 steps below"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Icon(
-                    imageVector = if (setupExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            if (setupExpanded) {
-                Spacer(Modifier.height(14.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    provider.setupSteps.forEachIndexed { index, step ->
-                        Row(verticalAlignment = Alignment.Top) {
-                            Surface(
-                                modifier = Modifier
-                                    .padding(top = 1.dp)
-                                    .size(20.dp),
-                                shape = CircleShape,
-                                color = brandColor.copy(alpha = 0.16f),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = "${index + 1}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = brandColor,
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = step,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-
-                    // Redirect URI copy row
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Redirect URI",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Text(
-                                    text = provider.defaultRedirectUri,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            IconButton(onClick = onCopyRedirect) {
-                                Icon(
-                                    imageVector = Icons.Outlined.ContentCopy,
-                                    contentDescription = "Copy redirect URI",
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    OutlinedButton(
-                        onClick = onOpenConsole,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("Open ${provider.displayName} Developer Console")
-                    }
-
-                    OutlinedTextField(
-                        value = clientId,
-                        onValueChange = onClientIdChange,
-                        label = {
-                            Text(
-                                if (provider == CloudProvider.DROPBOX) "App Key (Client ID)" else "Client ID",
-                            )
-                        },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    if (provider.supportsClientSecret) {
-                        OutlinedTextField(
-                            value = clientSecret,
-                            onValueChange = onClientSecretChange,
-                            label = {
-                                Text(
-                                    if (provider.requiresClientSecret) {
-                                        "Client Secret"
-                                    } else {
-                                        "Client Secret (optional)"
-                                    },
-                                )
-                            },
-                            singleLine = true,
-                            visualTransformation = if (showSecret) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            trailingIcon = {
-                                IconButton(onClick = onToggleSecret) {
-                                    Icon(
-                                        imageVector = if (showSecret) {
-                                            Icons.Outlined.VisibilityOff
-                                        } else {
-                                            Icons.Outlined.Visibility
-                                        },
-                                        contentDescription = "Toggle secret visibility",
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Suppress("LongParameterList")
 @Composable
 private fun MegaSignInCard(
     brandColor: Color,
@@ -915,13 +807,13 @@ private fun MegaSignInCard(
     password: String,
     onPasswordChange: (String) -> Unit,
     showPassword: Boolean,
-    onTogglePassword: () -> Unit,
-    showMfaField: Boolean,
-    onToggleMfaField: () -> Unit,
+    onToggleShowPassword: () -> Unit,
     mfaCode: String,
     onMfaCodeChange: (String) -> Unit,
+    showMfaField: Boolean,
     isBusy: Boolean,
-    onSubmit: () -> Unit,
+    errorText: String?,
+    onSignIn: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -934,20 +826,22 @@ private fun MegaSignInCard(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "Sign in to your MEGA account",
+                text = "Sign in to MEGA",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Direct MEGA API login (v1 & v2). Your decryption key stays locally on this device.",
+                text = "MEGA uses end-to-end encryption. Your password derives the master key " +
+                    "locally on this device and is never stored.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedTextField(
                 value = email,
                 onValueChange = onEmailChange,
-                label = { Text("Email") },
+                label = { Text("Email address") },
                 singleLine = true,
+                enabled = !isBusy,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
@@ -955,54 +849,54 @@ private fun MegaSignInCard(
                 onValueChange = onPasswordChange,
                 label = { Text("Password") },
                 singleLine = true,
+                enabled = !isBusy,
                 visualTransformation = if (showPassword) {
                     VisualTransformation.None
                 } else {
                     PasswordVisualTransformation()
                 },
                 trailingIcon = {
-                    IconButton(onClick = onTogglePassword) {
+                    IconButton(onClick = onToggleShowPassword) {
                         Icon(
                             imageVector = if (showPassword) {
                                 Icons.Outlined.VisibilityOff
                             } else {
                                 Icons.Outlined.Visibility
                             },
-                            contentDescription = "Toggle password",
+                            contentDescription = null,
                         )
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
-
             if (showMfaField) {
                 OutlinedTextField(
                     value = mfaCode,
                     onValueChange = onMfaCodeChange,
-                    label = { Text("6-digit 2FA authenticator code") },
+                    label = { Text("2FA authenticator code (6 digits)") },
                     singleLine = true,
+                    enabled = !isBusy,
                     modifier = Modifier.fillMaxWidth(),
                 )
-            } else {
-                TextButton(
-                    onClick = onToggleMfaField,
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                ) {
-                    Text("Account has two-factor authentication (2FA)?")
-                }
             }
-
+            if (!errorText.isNullOrBlank()) {
+                Text(
+                    text = errorText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             Button(
-                onClick = onSubmit,
-                enabled = !isBusy && email.isNotBlank() && password.isNotEmpty(),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = RoundedCornerShape(14.dp),
+                onClick = onSignIn,
+                enabled = !isBusy && email.isNotBlank() && password.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = brandColor,
                     contentColor = Color.White,
                 ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
             ) {
                 if (isBusy) {
                     CircularProgressIndicator(
@@ -1010,38 +904,38 @@ private fun MegaSignInCard(
                         strokeWidth = 2.dp,
                         color = Color.White,
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("Deriving keys & signing in…")
+                } else {
+                    Text("Sign in with MEGA", fontWeight = FontWeight.SemiBold)
                 }
-                Text(
-                    text = if (isBusy) "Signing in…" else "Sign in to MEGA",
-                    fontWeight = FontWeight.SemiBold,
-                )
             }
         }
     }
 }
 
-@Suppress("LongParameterList", "LongMethod")
+@Suppress("LongParameterList", "LongMethod", "CyclomaticComplexMethod")
 @Composable
-private fun TeraBoxSignInCards(
+private fun OAuthBrowserSignInCard(
+    provider: CloudProvider,
     brandColor: Color,
-    cookieInput: String,
-    onCookieInputChange: (String) -> Unit,
-    isBusy: Boolean,
-    onOpenBrowser: () -> Unit,
-    onConnectCookie: () -> Unit,
-    oauthExpanded: Boolean,
-    onToggleOAuthExpanded: () -> Unit,
     clientId: String,
     onClientIdChange: (String) -> Unit,
     clientSecret: String,
     onClientSecretChange: (String) -> Unit,
     showSecret: Boolean,
-    onToggleSecret: () -> Unit,
-    onCopyRedirect: () -> Unit,
-    onStartOAuth: () -> Unit,
+    onToggleShowSecret: () -> Unit,
+    setupExpanded: Boolean,
+    onToggleSetup: () -> Unit,
+    waitState: OAuthWaitState?,
+    localError: String?,
+    onStartBrowserLogin: () -> Unit,
+    onCancelWait: () -> Unit,
 ) {
-    // Primary Web Session card (works immediately for every TeraBox user)
+    val context = LocalContext.current
+    val isWaiting = waitState is OAuthWaitState.Waiting || waitState is OAuthWaitState.Exchanging
+    val activeError = localError ?: (waitState as? OAuthWaitState.Error)?.message
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -1053,118 +947,94 @@ private fun TeraBoxSignInCards(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "Web Session Sign-In (Recommended)",
+                text = "Sign in via browser",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Sign in to TeraBox in your browser, copy your ndus cookie (or full Cookie header), " +
-                    "and paste it below. Region host and jsToken are resolved automatically.",
+                text = "Opens ${provider.displayName}'s official sign-in page in your default browser " +
+                    "and returns automatically once you approve access.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            OutlinedButton(
-                onClick = onOpenBrowser,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text("Open TeraBox in Browser")
-            }
-            OutlinedTextField(
-                value = cookieInput,
-                onValueChange = onCookieInputChange,
-                label = { Text("ndus cookie or full Cookie header") },
-                placeholder = { Text("ndus=Y...") },
-                minLines = 2,
-                maxLines = 4,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Button(
-                onClick = onConnectCookie,
-                enabled = !isBusy && cookieInput.isNotBlank(),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = brandColor,
-                    contentColor = Color.White,
-                ),
-            ) {
-                if (isBusy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = Color.White,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                }
-                Text(
-                    text = if (isBusy) "Verifying session…" else "Connect TeraBox",
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-    }
 
-    // Optional Open Platform OAuth card
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
+            Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onToggleOAuthExpanded),
-                verticalAlignment = Alignment.CenterVertically,
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onToggleSetup),
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "TeraBox Open Platform OAuth",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Optional • For approved TeraBox developer apps",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "App credentials & redirect URI",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (clientId.isBlank()) {
+                                "Required once • Copy redirect URI below"
+                            } else {
+                                "Client ID configured"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Icon(
+                        imageVector = if (setupExpanded) {
+                            Icons.Outlined.ExpandLess
+                        } else {
+                            Icons.Outlined.ExpandMore
+                        },
+                        contentDescription = null,
                     )
                 }
-                Icon(
-                    imageVector = if (oauthExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
-            if (oauthExpanded) {
-                Spacer(Modifier.height(12.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f),
+
+            if (setupExpanded) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        provider.setupSteps.forEachIndexed { idx, step ->
+                            Text(
+                                text = "${idx + 1}. $step",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = CloudProvider.TERABOX.defaultRedirectUri,
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                modifier = Modifier.weight(1f),
-                            )
-                            IconButton(onClick = onCopyRedirect) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Redirect URI (rclone standard)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = provider.redirectUri,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            IconButton(
+                                onClick = { copyText(context, "Redirect URI", provider.redirectUri) },
+                            ) {
                                 Icon(
                                     imageVector = Icons.Outlined.ContentCopy,
                                     contentDescription = "Copy redirect URI",
@@ -1172,58 +1042,148 @@ private fun TeraBoxSignInCards(
                                 )
                             }
                         }
-                    }
-                    OutlinedTextField(
-                        value = clientId,
-                        onValueChange = onClientIdChange,
-                        label = { Text("App Key (Client ID)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = clientSecret,
-                        onValueChange = onClientSecretChange,
-                        label = { Text("Secret Key") },
-                        singleLine = true,
-                        visualTransformation = if (showSecret) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            IconButton(onClick = onToggleSecret) {
-                                Icon(
-                                    imageVector = if (showSecret) {
-                                        Icons.Outlined.VisibilityOff
-                                    } else {
-                                        Icons.Outlined.Visibility
-                                    },
-                                    contentDescription = "Toggle secret",
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedButton(
-                        onClick = onStartOAuth,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Text("Sign in via TeraBox OAuth")
+                        OutlinedButton(
+                            onClick = { openExternalUrl(context, provider.consoleUrl) },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Open ${provider.consoleLabel}")
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
                 }
+
+                OutlinedTextField(
+                    value = clientId,
+                    onValueChange = onClientIdChange,
+                    label = { Text("${provider.displayName} Client ID") },
+                    singleLine = true,
+                    enabled = !isWaiting,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = clientSecret,
+                    onValueChange = onClientSecretChange,
+                    label = {
+                        Text(
+                            if (provider.requiresClientSecret) {
+                                "${provider.displayName} Client Secret (required)"
+                            } else {
+                                "${provider.displayName} Client Secret (optional)"
+                            },
+                        )
+                    },
+                    singleLine = true,
+                    enabled = !isWaiting,
+                    visualTransformation = if (showSecret) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = onToggleShowSecret) {
+                            Icon(
+                                imageVector = if (showSecret) {
+                                    Icons.Outlined.VisibilityOff
+                                } else {
+                                    Icons.Outlined.Visibility
+                                },
+                                contentDescription = null,
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (isWaiting) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = brandColor.copy(alpha = 0.1f),
+                    border = BorderStroke(0.5.dp, brandColor.copy(alpha = 0.35f)),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = brandColor,
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (waitState is OAuthWaitState.Exchanging) {
+                                    "Completing authorization…"
+                                } else {
+                                    "Waiting for browser sign-in…"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Complete login in your browser to return automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = onCancelWait) { Text("Cancel") }
+                    }
+                }
+            }
+
+            if (!activeError.isNullOrBlank()) {
+                Text(
+                    text = activeError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            Button(
+                onClick = onStartBrowserLogin,
+                enabled = !isWaiting,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = brandColor,
+                    contentColor = Color.White,
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Continue with ${provider.displayName}",
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
     }
 }
 
-@Suppress("LongParameterList", "LongMethod")
+@Suppress("LongParameterList", "LongMethod", "CyclomaticComplexMethod")
 @Composable
 private fun CloudBrowserContent(
     provider: CloudProvider,
     session: CloudSession,
-    driveRootMode: String,
-    onSelectDriveRootMode: (String) -> Unit,
+    rootMode: String,
+    onSelectRootMode: (String) -> Unit,
+    inBrowse: Boolean,
+    onToggleBrowse: () -> Unit,
     pathStack: List<FolderCrumb>,
     entries: List<CloudEntry>,
     searchQuery: String,
@@ -1231,38 +1191,46 @@ private fun CloudBrowserContent(
     isLoading: Boolean,
     errorMessage: String?,
     openingEntryId: String?,
-    activeDownloads: Map<String, Float>,
+    downloadStates: Map<String, CloudVideoDownloader.DownloadItemState>,
+    selectedIds: Set<String>,
     contentPadding: PaddingValues,
     onSelectCrumb: (Int) -> Unit,
     onOpenFolder: (CloudEntry) -> Unit,
+    onToggleSelect: (CloudEntry) -> Unit,
     onPlayEntry: (CloudEntry) -> Unit,
-    onDownloadEntry: (CloudEntry) -> Unit,
+    onDownloadOrDeleteEntry: (CloudEntry) -> Unit,
     onRetry: () -> Unit,
 ) {
     val brandColor = Color(provider.brandColorHex)
-    val filteredEntries = remember(entries, searchQuery) {
+    val filtered = remember(entries, searchQuery) {
         val q = searchQuery.trim()
-        if (q.isEmpty()) entries else entries.filter { it.name.contains(q, ignoreCase = true) }
+        if (q.isBlank()) entries else entries.filter { it.name.contains(q, ignoreCase = true) }
     }
+    val quotaText = remember(session) { formatQuotaSummary(session) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(top = contentPadding.calculateTopPadding()),
+            .padding(
+                top = contentPadding.calculateTopPadding(),
+                bottom = contentPadding.calculateBottomPadding(),
+            ),
     ) {
-        // Account & storage quota banner
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)),
+            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)),
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CloudProviderBadge(provider = provider, size = 36.dp, cornerRadius = 10.dp)
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = session.accountLabel.ifBlank { provider.displayName },
@@ -1271,123 +1239,133 @@ private fun CloudBrowserContent(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val quotaText = formatQuotaSummary(session)
                         if (quotaText.isNotBlank()) {
                             Text(
                                 text = quotaText,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
                             )
                         }
                     }
-                    Text(
-                        text = "${entries.size} items",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    FilledTonalButton(
+                        onClick = onToggleBrowse,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (inBrowse) {
+                                Icons.Outlined.LibraryAddCheck
+                            } else {
+                                Icons.Outlined.LibraryAdd
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (inBrowse) "In Browse" else "Add to Browse",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
                 }
-                if (session.quota.hasValidQuota) {
-                    Spacer(Modifier.height(10.dp))
+                if (session.quotaTotalBytes > 0L) {
+                    val ratio = (session.quotaUsedBytes.toFloat() / session.quotaTotalBytes.toFloat())
+                        .coerceIn(0f, 1f)
                     LinearProgressIndicator(
-                        progress = { session.quota.fraction },
+                        progress = { ratio },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(5.dp)
+                            .height(4.dp)
                             .clip(CircleShape),
                         color = brandColor,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        trackColor = brandColor.copy(alpha = 0.16f),
                     )
                 }
             }
         }
 
-        // Google Drive root switcher (My Drive vs Shared with me)
-        if (provider == CloudProvider.GOOGLE_DRIVE) {
+        if (provider == CloudProvider.GOOGLE_DRIVE || provider == CloudProvider.ONEDRIVE) {
+            val primaryId = if (provider == CloudProvider.GOOGLE_DRIVE) {
+                CloudStorageClient.GOOGLE_DRIVE_ROOT
+            } else {
+                CloudStorageClient.ONEDRIVE_ROOT
+            }
+            val sharedId = if (provider == CloudProvider.GOOGLE_DRIVE) {
+                CloudStorageClient.GOOGLE_DRIVE_SHARED
+            } else {
+                CloudStorageClient.ONEDRIVE_SHARED
+            }
+            val primaryLabel = if (provider == CloudProvider.GOOGLE_DRIVE) "My Drive" else "My files"
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                    .padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 FilterChip(
-                    selected = driveRootMode == CloudStorageClient.GOOGLE_DRIVE_ROOT,
-                    onClick = { onSelectDriveRootMode(CloudStorageClient.GOOGLE_DRIVE_ROOT) },
-                    label = { Text("My Drive") },
+                    selected = rootMode == primaryId,
+                    onClick = { onSelectRootMode(primaryId) },
+                    label = { Text(primaryLabel) },
                 )
                 FilterChip(
-                    selected = driveRootMode == CloudStorageClient.GOOGLE_DRIVE_SHARED,
-                    onClick = { onSelectDriveRootMode(CloudStorageClient.GOOGLE_DRIVE_SHARED) },
+                    selected = rootMode == sharedId,
+                    onClick = { onSelectRootMode(sharedId) },
                     label = { Text("Shared with me") },
                 )
             }
         }
 
-        // Folder breadcrumbs
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             pathStack.forEachIndexed { idx, crumb ->
-                if (idx > 0) {
+                val isLast = idx == pathStack.lastIndex
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isLast) brandColor.copy(alpha = 0.16f) else Color.Transparent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !isLast) { onSelectCrumb(idx) },
+                ) {
+                    Text(
+                        text = crumb.name,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (isLast) brandColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                if (!isLast) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                val isCurrent = idx == pathStack.lastIndex
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isCurrent) {
-                        brandColor.copy(alpha = 0.14f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    },
-                    modifier = Modifier.clickable { onSelectCrumb(idx) },
-                ) {
-                    Text(
-                        text = crumb.name,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isCurrent) brandColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
                     )
                 }
             }
         }
 
-        // Folder search bar (shown when folder has items)
-        if (entries.isNotEmpty() || searchQuery.isNotBlank()) {
+        if (entries.size > 6 || searchQuery.isNotBlank()) {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchQueryChange,
-                placeholder = { Text("Filter in ${pathStack.lastOrNull()?.name ?: "folder"}") },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Outlined.Search,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                },
-                trailingIcon = if (searchQuery.isNotEmpty()) {
-                    {
+                placeholder = { Text("Filter in this folder…") },
+                singleLine = true,
+                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotBlank()) {
                         IconButton(onClick = { onSearchQueryChange("") }) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = "Clear filter",
-                                modifier = Modifier.size(18.dp),
-                            )
+                            Icon(Icons.Outlined.Close, contentDescription = "Clear")
                         }
                     }
-                } else {
-                    null
                 },
-                singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1398,42 +1376,39 @@ private fun CloudBrowserContent(
         when {
             isLoading -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(color = brandColor)
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            text = "Loading ${pathStack.lastOrNull()?.name ?: "files"}…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    CircularProgressIndicator(color = brandColor)
                 }
             }
-            !errorMessage.isNullOrBlank() -> {
+            errorMessage != null -> {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(24.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         Text(
                             text = errorMessage,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.error,
                         )
-                        Spacer(Modifier.height(12.dp))
-                        Button(onClick = onRetry, shape = RoundedCornerShape(12.dp)) {
-                            Text("Retry")
-                        }
+                        Button(onClick = onRetry) { Text("Retry") }
                     }
                 }
             }
-            filteredEntries.isEmpty() -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            filtered.isEmpty() -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
                     Text(
                         text = if (searchQuery.isNotBlank()) {
-                            "No matches for \"$searchQuery\""
+                            "No matching files in this folder"
                         } else {
                             "This folder is empty"
                         },
@@ -1445,28 +1420,31 @@ private fun CloudBrowserContent(
             else -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 6.dp,
-                        bottom = contentPadding.calculateBottomPadding() + 24.dp,
-                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(filteredEntries, key = { "${it.isFolder}_${it.id}_${it.name}" }) { entry ->
+                    items(filtered, key = { it.id }) { entry ->
+                        val dlKey = CloudVideoDownloader.keyFor(provider, entry.id)
+                        val dlState = downloadStates[dlKey]
                         CloudEntryRow(
                             entry = entry,
                             brandColor = brandColor,
                             isOpening = openingEntryId == entry.id,
-                            downloadProgress = activeDownloads[entry.id],
+                            downloadState = dlState,
+                            selectionMode = selectedIds.isNotEmpty(),
+                            isSelected = entry.id in selectedIds,
                             onClick = {
                                 when {
+                                    selectedIds.isNotEmpty() && !entry.isFolder -> onToggleSelect(entry)
                                     entry.isFolder -> onOpenFolder(entry)
-                                    entry.isVideo || entry.isAudio -> onPlayEntry(entry)
-                                    else -> onDownloadEntry(entry)
+                                    entry.isVideo || entry.isAudio || entry.isImage -> onPlayEntry(entry)
+                                    else -> onDownloadOrDeleteEntry(entry)
                                 }
                             },
-                            onDownload = { onDownloadEntry(entry) },
+                            onLongClick = {
+                                if (!entry.isFolder) onToggleSelect(entry)
+                            },
+                            onDownloadOrDelete = { onDownloadOrDeleteEntry(entry) },
                         )
                     }
                 }
@@ -1475,124 +1453,204 @@ private fun CloudBrowserContent(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Suppress("LongParameterList", "CyclomaticComplexMethod")
 @Composable
 private fun CloudEntryRow(
     entry: CloudEntry,
     brandColor: Color,
     isOpening: Boolean,
-    downloadProgress: Float?,
+    downloadState: CloudVideoDownloader.DownloadItemState?,
+    selectionMode: Boolean,
+    isSelected: Boolean,
     onClick: () -> Unit,
-    onDownload: () -> Unit,
+    onLongClick: () -> Unit,
+    onDownloadOrDelete: () -> Unit,
 ) {
-    val iconBg = when {
-        entry.isFolder -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-        entry.isVideo -> brandColor.copy(alpha = 0.14f)
-        entry.isAudio -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
-        else -> MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
-    }
-    val iconTint = when {
-        entry.isFolder -> MaterialTheme.colorScheme.onSecondaryContainer
-        entry.isVideo -> brandColor
-        entry.isAudio -> MaterialTheme.colorScheme.onTertiaryContainer
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val iconVector = when {
+    val icon = when {
         entry.isFolder -> Icons.Outlined.Folder
         entry.isVideo -> Icons.Outlined.PlayCircle
+        entry.isImage -> Icons.Outlined.Image
         entry.isAudio -> Icons.Outlined.AudioFile
         else -> Icons.Outlined.InsertDriveFile
+    }
+    val iconTint = when {
+        entry.isFolder -> brandColor
+        entry.isVideo -> MaterialTheme.colorScheme.primary
+        entry.isImage -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val subtitle = buildString {
+        if (entry.isFolder) {
+            append("Folder")
+        } else {
+            if (entry.sizeBytes > 0L) append(formatBytes(entry.sizeBytes))
+            if (entry.modifiedAtMs > 0L) {
+                if (isNotEmpty()) append(" • ")
+                append(formatDate(entry.modifiedAtMs))
+            }
+            when (downloadState?.status) {
+                CloudVideoDownloader.Status.COMPLETED -> {
+                    if (isNotEmpty()) append(" • ")
+                    append("Downloaded")
+                }
+                CloudVideoDownloader.Status.QUEUED -> {
+                    if (isNotEmpty()) append(" • ")
+                    append("Queued")
+                }
+                CloudVideoDownloader.Status.DOWNLOADING -> {
+                    val pct = (downloadState.progress * 100f).toInt().coerceIn(0, 100)
+                    if (isNotEmpty()) append(" • ")
+                    append("Downloading $pct%")
+                }
+                else -> Unit
+            }
+        }
+    }
+    val containerColor = if (isSelected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
     }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
+            .clip(RoundedCornerShape(14.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
+        shape = RoundedCornerShape(14.dp),
+        color = containerColor,
+        border = BorderStroke(
+            width = if (isSelected) 1.dp else 0.5.dp,
+            color = if (isSelected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+            },
+        ),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    modifier = Modifier.size(40.dp),
-                    shape = RoundedCornerShape(11.dp),
-                    color = iconBg,
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        if (isOpening) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp,
-                                color = iconTint,
-                            )
-                        } else {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (selectionMode && !entry.isFolder) {
+                Icon(
+                    imageVector = if (isSelected) {
+                        Icons.Outlined.CheckCircle
+                    } else {
+                        Icons.Outlined.RadioButtonUnchecked
+                    },
+                    contentDescription = null,
+                    tint = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+            }
+            Surface(
+                modifier = Modifier.size(40.dp),
+                shape = RoundedCornerShape(11.dp),
+                color = iconTint.copy(alpha = 0.14f),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (isOpening) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = iconTint,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = entry.name,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (!entry.isFolder && !selectionMode) {
+                when (downloadState?.status) {
+                    CloudVideoDownloader.Status.QUEUED,
+                    CloudVideoDownloader.Status.DOWNLOADING,
+                    -> {
+                        IconButton(onClick = onDownloadOrDelete) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
+                                if (downloadState.status == CloudVideoDownloader.Status.DOWNLOADING &&
+                                    downloadState.progress > 0f
+                                ) {
+                                    CircularProgressIndicator(
+                                        progress = { downloadState.progress },
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.2.dp,
+                                    )
+                                } else {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.2.dp,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Cancel download",
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
+                        }
+                    }
+                    CloudVideoDownloader.Status.COMPLETED -> {
+                        IconButton(onClick = onDownloadOrDelete) {
                             Icon(
-                                imageVector = iconVector,
-                                contentDescription = null,
-                                tint = iconTint,
-                                modifier = Modifier.size(22.dp),
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = "Delete downloaded file",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = entry.name,
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontWeight = if (entry.isFolder) FontWeight.SemiBold else FontWeight.Medium,
-                            fontSize = 15.sp,
-                        ),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val meta = buildEntryMeta(entry)
-                    if (meta.isNotBlank()) {
-                        Text(
-                            text = meta,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                if (entry.isFolder) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                    )
-                } else {
-                    if (downloadProgress != null) {
-                        val pct = (downloadProgress * 100f).toInt().coerceIn(0, 100)
-                        Text(
-                            text = "$pct%",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = brandColor,
-                            modifier = Modifier.padding(horizontal = 8.dp),
-                        )
-                    } else {
-                        IconButton(onClick = onDownload) {
+                    else -> {
+                        IconButton(onClick = onDownloadOrDelete) {
                             Icon(
                                 imageVector = Icons.Outlined.CloudDownload,
                                 contentDescription = "Download",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
                 }
-            }
-            if (downloadProgress != null) {
-                Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { downloadProgress.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(CircleShape),
-                    color = brandColor,
+            } else if (entry.isFolder) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
                 )
             }
         }
@@ -1600,11 +1658,16 @@ private fun CloudEntryRow(
 }
 
 internal fun formatQuotaSummary(session: CloudSession): String {
-    if (!session.quota.hasValidQuota) return ""
-    return "${formatCloudBytes(session.quota.usedBytes)} / ${formatCloudBytes(session.quota.totalBytes)}"
+    val used = session.quotaUsedBytes
+    val total = session.quotaTotalBytes
+    return when {
+        total > 0L -> "${formatBytes(used)} / ${formatBytes(total)}"
+        used > 0L -> "${formatBytes(used)} used"
+        else -> ""
+    }
 }
 
-internal fun formatCloudBytes(bytes: Long): String {
+private fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
     return when {
         bytes >= BYTES_PER_TB -> String.format(Locale.US, "%.2f TB", bytes.toDouble() / BYTES_PER_TB)
@@ -1615,43 +1678,22 @@ internal fun formatCloudBytes(bytes: Long): String {
     }
 }
 
-private fun buildEntryMeta(entry: CloudEntry): String = buildString {
-    if (entry.isFolder) {
-        append("Folder")
-    } else {
-        if (entry.sizeBytes > 0L) {
-            append(formatCloudBytes(entry.sizeBytes))
-        }
-        val ext = entry.name.substringAfterLast('.', "").uppercase()
-        if (ext.isNotBlank() && ext.length <= 5 && ext != entry.name.uppercase()) {
-            if (isNotEmpty()) append(" • ")
-            append(ext)
-        }
-    }
-    if (entry.modifiedAtMs > 0L) {
-        val date = runCatching {
-            SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date(entry.modifiedAtMs))
-        }.getOrNull()
-        if (!date.isNullOrBlank()) {
-            if (isNotEmpty()) append(" • ")
-            append(date)
-        }
-    }
-}
+private fun formatDate(ms: Long): String = runCatching {
+    SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date(ms))
+}.getOrDefault("")
 
-private fun copyToClipboard(context: Context, value: String) {
+private fun copyText(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-    cm?.setPrimaryClip(ClipData.newPlainText("Redirect URI", value))
-    context.toast("Copied $value")
+    cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+    context.toast("$label copied")
 }
 
 private fun openExternalUrl(context: Context, url: String) {
-    runCatching {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
-    }.onFailure {
-        context.toast("Could not open browser")
+    val parsed = Uri.parse(url)
+    if (!parsed.scheme.equals("https", ignoreCase = true)) return
+    val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
+    runCatching { context.startActivity(intent) }
+        .onFailure { context.toast("No browser found to open link") }
 }

@@ -31,6 +31,7 @@ import coil3.compose.AsyncImage
 import eu.kanade.domain.source.model.icon
 import eu.kanade.presentation.util.rememberResourceBitmapPainter
 import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.data.cloud.CloudBrowseSources
 import eu.kanade.tachiyomi.data.telegram.TelegramBrowseSources
 import eu.kanade.tachiyomi.extension.model.Extension
 import eu.kanade.tachiyomi.extension.util.ExtensionLoader
@@ -50,15 +51,16 @@ fun SourceIcon(
     source: Source,
     modifier: Modifier = Modifier,
 ) {
-    val isTelegram = TelegramBrowseSources.isTelegramSourceId(source.id)
+    val isExternal = TelegramBrowseSources.isTelegramSourceId(source.id) ||
+        CloudBrowseSources.isCloudSourceId(source.id)
     val cachedIcon = remember(source.id) {
-        if (isTelegram) null else sourceIconCache.get(source.id)
+        if (isExternal) null else sourceIconCache.get(source.id)
     }
     val icon by produceState<ImageBitmap?>(initialValue = cachedIcon, source.id) {
         if (value == null && !source.isLocal()) {
             value = withIOContext {
                 source.icon?.also {
-                    if (!isTelegram) sourceIconCache.put(source.id, it)
+                    if (!isExternal) sourceIconCache.put(source.id, it)
                 }
             }
         }
@@ -147,10 +149,12 @@ private fun Extension.getIcon(density: Int = DisplayMetrics.DENSITY_DEFAULT): St
         extensionIconCache.get(cacheKey)?.let { Result.Success(it) } ?: Result.Loading
     }
     return produceState<Result<ImageBitmap>>(initialValue = initialResult, cacheKey) {
-        if (value is Result.Success && !TelegramBrowseSources.isTelegramPkg(pkgName)) return@produceState
+        val isVirtualExt = TelegramBrowseSources.isTelegramPkg(pkgName) ||
+            CloudBrowseSources.isCloudPkg(pkgName)
+        if (value is Result.Success && !isVirtualExt) return@produceState
         withIOContext {
             value = try {
-                if (TelegramBrowseSources.isTelegramPkg(pkgName)) {
+                if (isVirtualExt) {
                     val drawable = (this@getIcon as? Extension.Installed)?.icon
                     val bitmap = drawable!!.toBitmap().asImageBitmap()
                     Result.Success(bitmap)

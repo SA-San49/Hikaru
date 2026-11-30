@@ -1,19 +1,19 @@
 package eu.kanade.tachiyomi.data.cloud
 
 import android.util.Base64
-import eu.kanade.tachiyomi.network.NetworkHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 import java.io.IOException
 import java.math.BigInteger
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -23,8 +23,9 @@ import javax.crypto.spec.SecretKeySpec
 
 /**
  * Direct MEGA JSON API client implementing MEGA v1 & v2 login (with 2FA/MFA support),
- * RSA-encrypted session ID decryption, personal & shared node key decryption,
- * storage quota lookup, and HTTPS streaming via CloudStreamProxy.
+ * exact go-mega RSA session ID decryption (no leading-zero shift), X-Hashcash proof-of-work
+ * solver for HTTP 402 challenges, personal & shared node tree decryption, storage quota lookup,
+ * and fast buffered HTTPS streaming via CloudStreamProxy.
  *
  * Protocol verified against github.com/t3rm1n4l/go-mega and github.com/rclone/rclone/backend/mega.
  */
@@ -42,6 +43,7 @@ object MegaApiClient {
     private const val NODE_TYPE_ROOT = 2
     private const val NODE_TYPE_INBOX = 3
     private const val NODE_TYPE_TRASH = 4
+    private const val ERR_EAGAIN = -3
     private const val ERR_MFA_REQUIRED = -26
     private const val ERR_INVALID_ARGS = -2
     private const val ERR_EACCESS = -11
@@ -49,10 +51,24 @@ object MegaApiClient {
     private const val ERR_ESID = -15
     private const val ERR_EOVERQUOTA = -17
     private const val ERR_EBLOCKED = -16
+    private const val MAX_API_RETRIES = 4
+    private const val HASHCASH_REPLICATIONS = 262_144
+    private const val HASHCASH_SLOT_SIZE = 48
+    private const val HASHCASH_MAX_MILLIS = 15_000L
 
     private val seqNo = AtomicInteger(SecureRandom().nextInt(1_000_000) + 1)
-    private val networkHelper: NetworkHelper by lazy { Injekt.get() }
     private val jsonMediaType = JSON_MIME.toMediaType()
+
+    // Clean dedicated OkHttp client with no stray browser cookies or Cloudflare interceptors
+    // that can trigger HTTP 403 rejections from g.api.mega.co.nz.
+    private val megaHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     data class MegaTree(
         val rootId: String,
@@ -70,7 +86,11 @@ object MegaApiClient {
                 "Enter your MEGA email and password"
             }
             val preResp = callApi(JSONArray().put(JSONObject().put("a", "us0").put("user", normalizedEmail)))
-            val preObj = preResp.getJSONObject(0)
+            val preFirst = preResp.get(0)
+            if (preFirst is Number) {
+                throw IOException(megaErrorMessage(preFirst.toInt()))
+            }
+            val preObj = preFirst as JSONObject
             val version = preObj.optInt("v", 1)
             val authPayload = JSONObject()
                 .put("a", "us")
@@ -146,6 +166,7 @@ object MegaApiClient {
         )
     }
 
+    @Suppress("CyclomaticComplexMethod", "LongMethod")
     suspend fun loadTree(session: CloudSession): Result<MegaTree> = withContext(Dispatchers.IO) {
         runCatching {
             val masterKey = b64UrlDecode(session.extraSecret)
@@ -177,16 +198,22 @@ object MegaApiClient {
             }
 
             var rootId = ""
+            var inboxId = ""
+            var trashId = ""
+            val allHandles = HashSet<String>(nodes.length())
             val byParent = HashMap<String, MutableList<CloudEntry>>()
 
-            // First pass: collect root handle & shared folder keys (matching go-mega skmap).
+            // First pass: collect special container handles & shared folder keys.
             for (i in 0 until nodes.length()) {
                 val n = nodes.optJSONObject(i) ?: continue
-                if (n.optInt("t", -1) == NODE_TYPE_ROOT) {
-                    rootId = n.optString("h")
+                val handle = n.optString("h")
+                if (handle.isNotBlank()) allHandles += handle
+                when (n.optInt("t", -1)) {
+                    NODE_TYPE_ROOT -> rootId = handle
+                    NODE_TYPE_INBOX -> inboxId = handle
+                    NODE_TYPE_TRASH -> trashId = handle
                 }
                 val sKey = n.optString("sk")
-                val handle = n.optString("h")
                 if (sKey.isNotBlank() && handle.isNotBlank()) {
                     runCatching {
                         val dec = aesEcbDecrypt(b64UrlDecode(sKey), masterKey)
@@ -195,16 +222,14 @@ object MegaApiClient {
                 }
             }
 
-            // Second pass: decrypt folder/file nodes (personal + shared).
+            // Second pass: decrypt personal & shared files/folders (excluding Trash).
             for (i in 0 until nodes.length()) {
                 val n = nodes.optJSONObject(i) ?: continue
                 val type = n.optInt("t", -1)
-                if (type == NODE_TYPE_ROOT || type == NODE_TYPE_INBOX || type == NODE_TYPE_TRASH) {
-                    continue
-                }
                 if (type != NODE_TYPE_FILE && type != NODE_TYPE_FOLDER) continue
                 val handle = n.optString("h")
-                val parent = n.optString("p")
+                val rawParent = n.optString("p")
+                if (trashId.isNotBlank() && rawParent == trashId) continue
                 val keyField = n.optString("k")
                 val nodeOwner = n.optString("u")
                 val decryptedNodeKey = decryptNodeKey(
@@ -231,16 +256,22 @@ object MegaApiClient {
                 }
 
                 val name = decryptNodeName(n.optString("a"), fileKey).ifBlank { handle }
+                val effectiveParent = when {
+                    rawParent.isNotBlank() && rawParent in allHandles && rawParent != inboxId -> rawParent
+                    rootId.isNotBlank() -> rootId
+                    else -> rawParent
+                }
                 val entry = CloudEntry(
                     id = handle,
                     name = name,
                     isFolder = type == NODE_TYPE_FOLDER,
                     sizeBytes = n.optLong("s", 0L),
                     modifiedAtMs = n.optLong("ts", 0L) * 1000L,
+                    mimeType = guessMimeType(name),
                     cryptoKey = b64UrlEncode(fileKey),
                     cryptoIv = b64UrlEncode(nonce),
                 )
-                byParent.getOrPut(parent) { mutableListOf() }.add(entry)
+                byParent.getOrPut(effectiveParent) { mutableListOf() }.add(entry)
             }
 
             byParent.values.forEach { list ->
@@ -299,10 +330,6 @@ object MegaApiClient {
         }
     }
 
-    /**
-     * Handles both single-owner ("owner:key") and multi-key ("owner:key/shareHandle:key")
-     * node key strings matching go-mega's addFSNode behavior.
-     */
     @Suppress("ReturnCount")
     private fun decryptNodeKey(
         keyField: String,
@@ -314,7 +341,6 @@ object MegaApiClient {
     ): ByteArray? {
         if (keyField.isBlank()) return null
         val segments = keyField.split('/')
-        // Priority 1: key encrypted with our master key (owned by us or matching nodeOwner).
         for (segment in segments) {
             val colon = segment.indexOf(':')
             if (colon <= 0) continue
@@ -325,7 +351,6 @@ object MegaApiClient {
                 if (decrypted != null && decrypted.size >= expectedSize) return decrypted
             }
         }
-        // Priority 2: key encrypted with a known share key in skmap.
         for (segment in segments) {
             val colon = segment.indexOf(':')
             if (colon <= 0) continue
@@ -335,36 +360,139 @@ object MegaApiClient {
             val decrypted = runCatching { aesEcbDecrypt(b64UrlDecode(keyB64), shareKey) }.getOrNull()
             if (decrypted != null && decrypted.size >= expectedSize) return decrypted
         }
-        // Fallback: try master key on first valid segment.
         val firstKey = segments.firstOrNull()?.substringAfter(':', "").orEmpty()
         if (firstKey.isBlank()) return null
         val decrypted = runCatching { aesEcbDecrypt(b64UrlDecode(firstKey), masterKey) }.getOrNull()
         return decrypted?.takeIf { it.size >= expectedSize }
     }
 
+    @Suppress("CyclomaticComplexMethod", "ReturnCount")
     private fun callApi(payload: JSONArray, sid: String? = null): JSONArray {
-        val url = buildString {
-            append(API_ENDPOINT)
-            append("?id=")
-            append(seqNo.getAndIncrement())
-            if (!sid.isNullOrBlank()) {
-                append("&sid=")
-                append(sid)
+        val bodyStr = payload.toString()
+        var lastError: IOException? = null
+        var backoffMs = 250L
+
+        for (attempt in 0 until MAX_API_RETRIES) {
+            if (attempt > 0) {
+                runCatching { Thread.sleep(backoffMs) }
+                backoffMs = (backoffMs * 2L).coerceAtMost(2_500L)
+            }
+            val url = buildString {
+                append(API_ENDPOINT)
+                append("?id=")
+                append(seqNo.getAndIncrement())
+                if (!sid.isNullOrBlank()) {
+                    append("&sid=")
+                    append(sid)
+                }
+            }
+            var hashcashHeader: String? = null
+            repeat(2) { challengeStep ->
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("Content-Type", JSON_MIME)
+                    .header("Accept", JSON_MIME)
+                    .post(bodyStr.toRequestBody(jsonMediaType))
+                if (!hashcashHeader.isNullOrBlank()) {
+                    reqBuilder.header("X-Hashcash", hashcashHeader)
+                }
+                try {
+                    megaHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (resp.code == 402 && challengeStep == 0) {
+                            val challenge = resp.header("X-Hashcash").orEmpty()
+                            val solved = solveHashcashHeader(challenge)
+                            if (!solved.isNullOrBlank()) {
+                                hashcashHeader = solved
+                                return@repeat
+                            }
+                            lastError = IOException("MEGA requested a verification challenge (HTTP 402)")
+                            return@use
+                        }
+                        val raw = resp.body?.string().orEmpty().trim()
+                        if (resp.code == 403 || resp.code == 429 || resp.code >= 500) {
+                            lastError = IOException("MEGA temporarily rejected request (HTTP ${resp.code})")
+                            return@use
+                        }
+                        if (!resp.isSuccessful) {
+                            throw IOException("MEGA HTTP ${resp.code}")
+                        }
+                        if (raw.startsWith("-")) {
+                            val code = raw.toIntOrNull() ?: -1
+                            if (code == ERR_EAGAIN) {
+                                lastError = IOException("MEGA busy (-3), retrying")
+                                return@use
+                            }
+                            throw IOException(megaErrorMessage(code))
+                        }
+                        if (!raw.startsWith("[")) {
+                            lastError = IOException("Unexpected MEGA response")
+                            return@use
+                        }
+                        val arr = JSONArray(raw)
+                        if (arr.length() == 1 && arr.opt(0) is Number && arr.optInt(0) == ERR_EAGAIN) {
+                            lastError = IOException("MEGA busy (-3), retrying")
+                            return@use
+                        }
+                        return arr
+                    }
+                } catch (e: IOException) {
+                    lastError = e
+                }
             }
         }
-        val req = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .build()
-        networkHelper.client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty().trim()
-            if (!resp.isSuccessful) {
-                throw IOException("MEGA HTTP ${resp.code}")
+        throw lastError ?: IOException("MEGA request failed")
+    }
+
+    /**
+     * Implements MEGA's X-Hashcash proof-of-work challenge matching t3rm1n4l/go-mega/hashcash.go.
+     */
+    @Suppress("ReturnCount")
+    private fun solveHashcashHeader(header: String): String? {
+        val parts = header.split(':')
+        if (parts.size != 4) return null
+        if (parts[0].toIntOrNull() != 1) return null
+        val easiness = parts[1].toIntOrNull() ?: return null
+        if (easiness !in 0..255) return null
+        val token = parts[3]
+        if (token.isBlank()) return null
+
+        val rawToken = runCatching { b64UrlDecode(token) }.getOrNull() ?: return null
+        val padRem = rawToken.size % AES_KEY_SIZE
+        val paddedToken = if (padRem == 0) rawToken else rawToken.copyOf(rawToken.size + (AES_KEY_SIZE - padRem))
+        val threshold = ((((easiness and 63) shl 1) + 1).toLong() shl (((easiness ushr 6) * 7) + 3)) and 0xFFFF_FFFFL
+
+        val buffer = ByteArray(4 + HASHCASH_REPLICATIONS * HASHCASH_SLOT_SIZE)
+        val copyLen = minOf(paddedToken.size, HASHCASH_SLOT_SIZE)
+        for (i in 0 until HASHCASH_REPLICATIONS) {
+            System.arraycopy(paddedToken, 0, buffer, 4 + i * HASHCASH_SLOT_SIZE, copyLen)
+        }
+
+        val sha256 = MessageDigest.getInstance("SHA-256")
+        val deadline = System.currentTimeMillis() + HASHCASH_MAX_MILLIS
+        var iterations = 0
+        while (true) {
+            iterations++
+            if (iterations % 64 == 0 && System.currentTimeMillis() > deadline) return null
+            var overflow = true
+            for (j in 0 until 4) {
+                val next = (buffer[j].toInt() and 0xFF) + 1
+                buffer[j] = (next and 0xFF).toByte()
+                if ((next and 0xFF) != 0) {
+                    overflow = false
+                    break
+                }
             }
-            if (raw.startsWith("-")) {
-                throw IOException(megaErrorMessage(raw.toIntOrNull() ?: -1))
+            if (overflow) return null
+            sha256.reset()
+            val digest = sha256.digest(buffer)
+            val hashVal = ((digest[0].toLong() and 0xFF) shl 24) or
+                ((digest[1].toLong() and 0xFF) shl 16) or
+                ((digest[2].toLong() and 0xFF) shl 8) or
+                (digest[3].toLong() and 0xFF)
+            if (hashVal <= threshold) {
+                val cash = b64UrlEncode(buffer.copyOfRange(0, 4))
+                return "1:$token:$cash"
             }
-            return JSONArray(raw)
         }
     }
 
@@ -385,6 +513,11 @@ object MegaApiClient {
         }.getOrDefault("")
     }
 
+    /**
+     * Exact match for t3rm1n4l/go-mega decryptSessionId:
+     * Go's big.Int.Bytes() returns the minimal big-endian unsigned byte slice without
+     * prepending leading zeros, and MEGA takes the first 43 bytes directly (`r[:43]`).
+     */
     private fun decryptSid(encPrivk: ByteArray, encCsid: ByteArray, masterKey: ByteArray): ByteArray {
         val privk = aesEcbDecrypt(encPrivk, masterKey)
         var offset = 0
@@ -397,16 +530,12 @@ object MegaApiClient {
         val (c, _) = readMpi(encCsid, 0)
         val decInt = c.modPow(d, n)
         val raw = decInt.toByteArray()
-        val unsigned = if (raw.isNotEmpty() && raw[0] == 0.toByte()) {
+        val unsigned = if (raw.size > 1 && raw[0] == 0.toByte()) {
             raw.copyOfRange(1, raw.size)
         } else {
             raw
         }
-        val expectedLen = (n.bitLength() + 7) / 8
-        val padded = ByteArray(expectedLen)
-        val copyLen = minOf(unsigned.size, expectedLen)
-        System.arraycopy(unsigned, unsigned.size - copyLen, padded, expectedLen - copyLen, copyLen)
-        return padded.copyOfRange(0, minOf(SID_BYTES, padded.size))
+        return unsigned.copyOfRange(0, minOf(SID_BYTES, unsigned.size))
     }
 
     private fun readMpi(buf: ByteArray, start: Int): Pair<BigInteger, Int> {
@@ -488,6 +617,10 @@ object MegaApiClient {
         "webm" -> "video/webm"
         "mov" -> "video/quicktime"
         "avi" -> "video/x-msvideo"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
         else -> "video/mp4"
     }
 

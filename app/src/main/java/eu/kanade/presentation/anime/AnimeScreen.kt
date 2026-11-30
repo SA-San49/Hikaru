@@ -108,7 +108,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.animesource.model.FetchType
-import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
+import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import tachiyomi.domain.anime.model.SeasonDisplayMode
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.Source
@@ -1424,7 +1424,7 @@ private fun EpisodeItemWrapper(
                     item.fileSize = fileSizeAsync
                 }
             }
-            val forceOriginalName = (source as? TelegramCatalogueSource)?.useOriginalFileNameForEpisodes() == true
+            val forceOriginalName = (source as? ExternalCatalogueSource)?.useOriginalFileNameForEpisodes() == true
             AnimeEpisodeListItem(
                 title = if (!forceOriginalName && anime.displayMode == Anime.EPISODE_DISPLAY_NUMBER) {
                     stringResource(

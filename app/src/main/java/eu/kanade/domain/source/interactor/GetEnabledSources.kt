@@ -27,7 +27,8 @@ class GetEnabledSources(
                 .filter {
                     it.lang in enabledLanguages ||
                         it.id == LocalAnimeSource.ID ||
-                        eu.kanade.tachiyomi.data.telegram.TelegramBrowseSources.isTelegramSourceId(it.id)
+                        eu.kanade.tachiyomi.data.telegram.TelegramBrowseSources.isTelegramSourceId(it.id) ||
+                        eu.kanade.tachiyomi.data.cloud.CloudBrowseSources.isCloudSourceId(it.id)
                 }
                 .filterNot { it.id.toString() in disabledSources }
                 .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })

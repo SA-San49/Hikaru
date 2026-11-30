@@ -328,6 +328,8 @@ class Downloader(
         activeDownloads.clear()
         val tgDirectKeys = _queueState.value
             .mapNotNull { dl -> dl.anime.url.takeIf { it.startsWith(TELEGRAM_DIRECT_PREFIX) }?.removePrefix(TELEGRAM_DIRECT_PREFIX) }
+        val cloudDirectKeys = _queueState.value
+            .mapNotNull { dl -> dl.anime.url.takeIf { it.startsWith(CLOUD_DIRECT_PREFIX) }?.removePrefix(CLOUD_DIRECT_PREFIX) }
         _queueState.update {
             it.forEach { download ->
                 download.status = Download.State.NOT_DOWNLOADED
@@ -339,6 +341,9 @@ class Downloader(
         }
         tgDirectKeys.forEach { key ->
             eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.onDownloadCancelled(key)
+        }
+        cloudDirectKeys.forEach { key ->
+            eu.kanade.tachiyomi.data.cloud.CloudVideoDownloader.onDownloadCancelled(key)
         }
         notifier.dismissProgress()
         notifier.dismissAll()
@@ -415,6 +420,9 @@ class Downloader(
         val removedTgKeys = queueState.value
             .filter { it.episode.id in episodeIds && it.anime.url.startsWith(TELEGRAM_DIRECT_PREFIX) }
             .map { it.anime.url.removePrefix(TELEGRAM_DIRECT_PREFIX) }
+        val removedCloudKeys = queueState.value
+            .filter { it.episode.id in episodeIds && it.anime.url.startsWith(CLOUD_DIRECT_PREFIX) }
+            .map { it.anime.url.removePrefix(CLOUD_DIRECT_PREFIX) }
         queueState.value.filter { it.episode.id in episodeIds }.forEach {
             if (it.episode.id in activeDownloads.keys) {
                 activeDownloads[it.episode.id]?.cancel()
@@ -429,6 +437,9 @@ class Downloader(
         }
         removedTgKeys.forEach { key ->
             eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.onDownloadCancelled(key)
+        }
+        removedCloudKeys.forEach { key ->
+            eu.kanade.tachiyomi.data.cloud.CloudVideoDownloader.onDownloadCancelled(key)
         }
         if (_queueState.value.isEmpty()) stop()
     }
@@ -530,6 +541,10 @@ class Downloader(
     private suspend fun downloadEpisode(download: Download) {
         if (download.anime.url.startsWith(TELEGRAM_DIRECT_PREFIX)) {
             downloadTelegramDirect(download)
+            return
+        }
+        if (download.anime.url.startsWith(CLOUD_DIRECT_PREFIX)) {
+            downloadCloudDirect(download)
             return
         }
         val previousState = download.interruptedState ?: download.status
@@ -1847,8 +1862,36 @@ class Downloader(
         }
     }
 
+    private suspend fun downloadCloudDirect(download: Download) {
+        val key = download.anime.url.removePrefix(CLOUD_DIRECT_PREFIX)
+        try {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            download.status = Download.State.DOWNLOADING
+            notifyProgress(download)
+            eu.kanade.tachiyomi.data.cloud.CloudVideoDownloader.runQueuedDownload(
+                context = context,
+                download = download,
+                onProgressUpdate = { notifyProgress(download) },
+            )
+            download.status = Download.State.DOWNLOADED
+            notifyProgress(download)
+            _queueState.update { it - download }
+            store.remove(download)
+            notifier.dismissProgress(download)
+        } catch (e: CancellationException) {
+            eu.kanade.tachiyomi.data.cloud.CloudVideoDownloader.onDownloadCancelled(key)
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Cloud direct download failed: ${download.episode.name}" }
+            download.status = Download.State.ERROR
+            notifyProgress(download)
+            notifier.onError(e.message)
+        }
+    }
+
     companion object {
         private const val TELEGRAM_DIRECT_PREFIX = "/tg/direct/"
+        private const val CLOUD_DIRECT_PREFIX = "/cloud/direct/"
         const val TMP_DIR_SUFFIX = "_tmp"
         const val WARNING_NOTIF_TIMEOUT_MS = 30_000L
     }
