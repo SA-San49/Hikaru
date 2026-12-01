@@ -8,8 +8,16 @@
     <meta name="robots" content="index,follow">
     <meta name="google-site-verification" content="wAw1uH7t87Ngbv-kP8YYYgNMEU4yPzFOtG2ECzPRpjk" />
     <link rel="canonical" href="{{CANONICAL_HOME}}">
-    <link rel="icon" type="image/png" href="{{ASSET_BASE}}assets/hikaru-icon.png">
+    <link rel="icon" href="{{ASSET_BASE}}favicon.ico" sizes="any">
+    <link rel="icon" type="image/png" sizes="48x48" href="{{ASSET_BASE}}assets/favicon-48x48.png">
+    <link rel="icon" type="image/png" sizes="96x96" href="{{ASSET_BASE}}assets/favicon-96x96.png">
+    <link rel="icon" type="image/png" sizes="192x192" href="{{ASSET_BASE}}assets/favicon-192x192.png">
+    <link rel="shortcut icon" href="{{ASSET_BASE}}favicon.ico">
+    <link rel="apple-touch-icon" sizes="180x180" href="{{ASSET_BASE}}assets/apple-touch-icon.png">
+    <link rel="manifest" href="{{ASSET_BASE}}site.webmanifest">
     <link rel="preconnect" href="https://github.com">
+    <meta name="application-name" content="Hikaru">
+    <meta name="apple-mobile-web-app-title" content="Hikaru">
     <meta property="og:type" content="website">
     <meta property="og:site_name" content="Hikaru">
     <meta property="og:title" content="Hikaru — A Brighter Way to Experience Anime">
@@ -24,7 +32,35 @@
     <title>Hikaru — A Brighter Way to Experience Anime</title>
     <link rel="stylesheet" href="{{ASSET_BASE}}assets/site.css">
     <script type="application/ld+json">
-      {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Hikaru","applicationCategory":"MultimediaApplication","operatingSystem":"Android","url":"{{CANONICAL_HOME}}","description":"A personal anime and movie client for Android."}
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "name": "Hikaru",
+            "alternateName": ["Hikaru App", "Hikaru Android"],
+            "url": "{{CANONICAL_HOME}}",
+            "publisher": {
+              "@type": "Organization",
+              "name": "Hikaru",
+              "url": "{{CANONICAL_HOME}}",
+              "logo": {
+                "@type": "ImageObject",
+                "url": "{{SOCIAL_IMAGE}}"
+              }
+            }
+          },
+          {
+            "@type": "SoftwareApplication",
+            "name": "Hikaru",
+            "applicationCategory": "MultimediaApplication",
+            "operatingSystem": "Android",
+            "url": "{{CANONICAL_HOME}}",
+            "image": "{{SOCIAL_IMAGE}}",
+            "description": "Hikaru is an open-source, user-controlled personal anime and movie client for Android."
+          }
+        ]
+      }
     </script>
     <script src="{{ASSET_BASE}}assets/site.js" defer></script>
   </head>
@@ -182,6 +218,8 @@
             <h2 id="about-title">Independent in spirit.<br><span>Open by design.</span></h2>
             <p>Hikaru is an independent Android anime and movie client built around discovery, playback, and a library that feels personal. It is open-source software, shared under the Apache 2.0 license.</p>
             <div class="about-links">
+              <a href="privacy-policy/">Privacy Policy <span aria-hidden="true">→</span></a>
+              <a href="terms/">Terms of Service <span aria-hidden="true">→</span></a>
               <a href="https://github.com/SA-San49/Hikaru/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Read the Apache 2.0 license <span aria-hidden="true">↗</span></a>
               <a href="https://github.com/SA-San49/Hikaru/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">How to contribute <span aria-hidden="true">↗</span></a>
             </div>
@@ -245,7 +283,8 @@
           <a href="https://github.com/SA-San49/Hikaru" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/SA-San49/Hikaru/releases/latest" target="_blank" rel="noopener noreferrer">Download</a>
           <a href="https://github.com/SA-San49/Hikaru/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-          <a href="privacy/">Privacy Policy</a>
+          <a href="privacy-policy/">Privacy Policy</a>
+          <a href="terms/">Terms of Service</a>
           <a href="#credits">Credits &amp; Licenses</a>
           <a href="https://discord.gg/XbYhAzsrPR" target="_blank" rel="noopener noreferrer">Discord</a>
         </nav>

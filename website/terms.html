@@ -4,19 +4,48 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#09080c">
-    <meta name="description" content="Read the Hikaru Privacy Policy.">
+    <meta name="description" content="Read the Hikaru Terms of Service explaining full user control, optional third-party integrations, and Apache 2.0 licensing.">
     <meta name="robots" content="index,follow">
-    <link rel="canonical" href="{{CANONICAL_PRIVACY}}">
-    <link rel="icon" type="image/png" href="{{ASSET_BASE}}assets/hikaru-icon.png">
+    <meta name="application-name" content="Hikaru">
+    <meta name="apple-mobile-web-app-title" content="Hikaru">
+    <link rel="canonical" href="{{CANONICAL_TERMS}}">
+    <link rel="icon" href="{{ASSET_BASE}}favicon.ico" sizes="any">
+    <link rel="icon" type="image/png" sizes="48x48" href="{{ASSET_BASE}}assets/favicon-48x48.png">
+    <link rel="icon" type="image/png" sizes="96x96" href="{{ASSET_BASE}}assets/favicon-96x96.png">
+    <link rel="icon" type="image/png" sizes="192x192" href="{{ASSET_BASE}}assets/favicon-192x192.png">
+    <link rel="shortcut icon" href="{{ASSET_BASE}}favicon.ico">
+    <link rel="apple-touch-icon" sizes="180x180" href="{{ASSET_BASE}}assets/apple-touch-icon.png">
+    <link rel="manifest" href="{{ASSET_BASE}}site.webmanifest">
     <meta property="og:type" content="article">
     <meta property="og:site_name" content="Hikaru">
-    <meta property="og:title" content="Privacy Policy · Hikaru">
-    <meta property="og:description" content="The Hikaru Privacy Policy, generated directly from the repository's policy.md source.">
-    <meta property="og:url" content="{{CANONICAL_PRIVACY}}">
+    <meta property="og:title" content="Terms of Service — Hikaru">
+    <meta property="og:description" content="Hikaru Terms of Service: user-controlled media client, optional read-only cloud access, and Apache 2.0 open-source license.">
+    <meta property="og:url" content="{{CANONICAL_TERMS}}">
     <meta property="og:image" content="{{SOCIAL_IMAGE}}">
     <meta name="twitter:card" content="summary">
-    <title>Privacy Policy · Hikaru</title>
+    <meta name="twitter:title" content="Terms of Service — Hikaru">
+    <meta name="twitter:description" content="Hikaru Terms of Service: user-controlled media client, optional read-only cloud access, and Apache 2.0 open-source license.">
+    <meta name="twitter:image" content="{{SOCIAL_IMAGE}}">
+    <title>Terms of Service — Hikaru</title>
     <link rel="stylesheet" href="{{ASSET_BASE}}assets/site.css">
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "name": "Hikaru",
+            "url": "{{CANONICAL_HOME}}"
+          },
+          {
+            "@type": "WebPage",
+            "name": "Terms of Service — Hikaru",
+            "url": "{{CANONICAL_TERMS}}",
+            "description": "Read the Hikaru Terms of Service explaining full user control, optional third-party integrations, and Apache 2.0 licensing."
+          }
+        ]
+      }
+    </script>
     <script src="{{ASSET_BASE}}assets/site.js" defer></script>
   </head>
   <body>
@@ -43,11 +72,11 @@
       <section class="policy-heading section-shell">
         <a class="back-link" href="../">← Back to Hikaru</a>
         <p class="eyebrow">HIKARU · LEGAL</p>
-        <h1>Privacy <span>Policy</span></h1>
-        <p class="policy-source">This page is generated from the repository-root <code>policy.md</code>.</p>
+        <h1>Terms of <span>Service</span></h1>
+        <p class="policy-source">Generated directly from the repository-root <code>terms.md</code>. Open source under Apache 2.0.</p>
       </section>
-      <article class="policy-content section-shell" aria-label="Privacy policy contents">
-        <!-- POLICY_CONTENT -->
+      <article class="policy-content section-shell" aria-label="Terms of service contents">
+        <!-- TERMS_CONTENT -->
       </article>
     </main>
     <footer class="site-footer">
@@ -64,7 +93,8 @@
           <a href="https://github.com/SA-San49/Hikaru" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/SA-San49/Hikaru/releases/latest" target="_blank" rel="noopener noreferrer">Download</a>
           <a href="https://github.com/SA-San49/Hikaru/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-          <a href="./" aria-current="page">Privacy Policy</a>
+          <a href="../privacy-policy/">Privacy Policy</a>
+          <a href="./" aria-current="page">Terms of Service</a>
           <a href="../#credits">Credits &amp; Licenses</a>
           <a href="https://discord.gg/XbYhAzsrPR" target="_blank" rel="noopener noreferrer">Discord</a>
         </nav>
