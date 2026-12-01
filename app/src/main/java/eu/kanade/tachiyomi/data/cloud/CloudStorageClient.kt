@@ -352,7 +352,7 @@ object CloudStorageClient {
             megaTreeCache[cacheKey]
         } else {
             null
-        } ?: MegaApiClient.fetchTree(session).getOrThrow().also {
+        } ?: MegaApiClient.loadTree(session).getOrThrow().also {
             megaTreeCache[cacheKey] = it
         }
         val targetParent = folderId.ifBlank { tree.rootId }
