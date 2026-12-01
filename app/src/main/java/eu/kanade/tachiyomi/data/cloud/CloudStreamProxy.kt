@@ -21,7 +21,7 @@ import javax.crypto.spec.SecretKeySpec
 /**
  * Localhost-only (127.0.0.1) high-speed streaming proxy with adaptive 15 MB sliding read-ahead
  * chunk buffering (concurrent background chunk prefetching) for fast video startup and smooth
- * seeking across Google Drive, Dropbox, MEGA (AES-CTR path-range), OneDrive, and pCloud.
+ * seeking across Google Drive, Dropbox, and MEGA (AES-CTR path-range).
  */
 @Suppress("MagicNumber")
 object CloudStreamProxy {

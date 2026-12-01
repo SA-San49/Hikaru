@@ -20,13 +20,14 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 /**
- * Handles browser-based OAuth 2.0 + PKCE (via rclone-style 127.0.0.1:53682 / localhost:53682
- * loopback callback server) for Google Drive, Dropbox, Microsoft OneDrive, and pCloud.
+ * Browser-based OAuth 2.0 + PKCE (S256) flow for Google Drive and Dropbox.
+ * Uses build-injected credentials and a local loopback callback server so the
+ * user's default browser returns straight into Hikaru after approval.
  */
-@Suppress("TooManyFunctions", "LargeClass")
+@Suppress("MagicNumber", "TooManyFunctions")
 object CloudOAuthManager {
-    private const val PKCE_VERIFIER_BYTES = 48
     private const val STATE_BYTES = 24
+    private const val PKCE_VERIFIER_BYTES = 48
     private const val REFRESH_BUFFER_MS = 120_000L
     private const val MILLIS_PER_SECOND = 1000L
 
@@ -40,41 +41,19 @@ object CloudOAuthManager {
     private const val DROPBOX_ACCOUNT_URL = "https://api.dropboxapi.com/2/users/get_current_account"
     private const val DROPBOX_SPACE_URL = "https://api.dropboxapi.com/2/users/get_space_usage"
 
-    // Exact Microsoft Identity Platform & Graph API endpoints from rclone/backend/onedrive
-    private const val ONEDRIVE_AUTH_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
-    private const val ONEDRIVE_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
-    private const val ONEDRIVE_SCOPES = "Files.Read Files.Read.All offline_access User.Read"
-    private const val ONEDRIVE_DRIVE_URL = "https://graph.microsoft.com/v1.0/me/drive"
-    private const val ONEDRIVE_ME_URL = "https://graph.microsoft.com/v1.0/me"
-
-    private const val PCLOUD_AUTH_URL = "https://my.pcloud.com/oauth2/authorize"
-    private const val PCLOUD_DEFAULT_HOST = "api.pcloud.com"
-    private val PCLOUD_HOST_REGEX = Regex("^([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)+pcloud\\.com$")
-
     private val secureRandom = SecureRandom()
     private val networkHelper: NetworkHelper by lazy { Injekt.get() }
     private val jsonMediaType = "application/json".toMediaType()
 
-    fun isValidPcloudHost(host: String): Boolean =
-        PCLOUD_HOST_REGEX.matches(host.trim().lowercase())
-
     fun startBrowserLogin(
         context: Context,
         provider: CloudProvider,
-        clientId: String,
-        clientSecret: String = "",
     ): Result<String> = runCatching {
-        val trimmedId = clientId.trim()
-        val trimmedSecret = clientSecret.trim()
-        require(trimmedId.isNotBlank()) {
-            "Enter your ${provider.displayName} Client ID first"
+        val clientId = CloudStorageStore.getClientId(provider)
+        val clientSecret = CloudStorageStore.getClientSecret(provider)
+        require(clientId.isNotBlank()) {
+            "${provider.displayName} is not configured in this build"
         }
-        if (provider.requiresClientSecret) {
-            require(trimmedSecret.isNotBlank()) {
-                "Enter your ${provider.displayName} Client Secret first"
-            }
-        }
-        CloudStorageStore.saveClientConfig(context, provider, trimmedId, trimmedSecret)
 
         val redirectUri = CloudOAuthCallbackServer.startForProvider(context, provider)
         val state = randomUrlSafe(STATE_BYTES)
@@ -88,16 +67,15 @@ object CloudOAuthManager {
                 state = state,
                 codeVerifier = verifier,
                 redirectUri = redirectUri,
-                clientId = trimmedId,
-                clientSecret = trimmedSecret,
+                clientId = clientId,
+                clientSecret = clientSecret,
                 issuedAtMs = System.currentTimeMillis(),
             ),
         )
 
         val authUrl = buildAuthorizeUrl(
             provider = provider,
-            clientId = trimmedId,
-            hasClientSecret = trimmedSecret.isNotBlank(),
+            clientId = clientId,
             redirectUri = redirectUri,
             state = state,
             codeChallenge = challenge,
@@ -155,8 +133,6 @@ object CloudOAuthManager {
             val session = when (provider) {
                 CloudProvider.GOOGLE_DRIVE -> exchangeGoogleCode(requireCode(params), attempt)
                 CloudProvider.DROPBOX -> exchangeDropboxCode(requireCode(params), attempt)
-                CloudProvider.ONEDRIVE -> exchangeOneDriveCode(requireCode(params), attempt)
-                CloudProvider.PCLOUD -> completePcloudCallback(params, attempt)
                 CloudProvider.MEGA -> throw IOException("MEGA signs in directly without browser OAuth")
             }
             CloudStorageStore.saveSession(context, session)
@@ -168,14 +144,13 @@ object CloudOAuthManager {
         withContext(Dispatchers.IO) {
             if (session.refreshToken.isBlank() || session.expiresAtMs <= 0L) return@withContext session
             if (System.currentTimeMillis() + REFRESH_BUFFER_MS < session.expiresAtMs) return@withContext session
-            val clientId = CloudStorageStore.getClientId(context, session.provider)
-            val clientSecret = CloudStorageStore.getClientSecret(context, session.provider)
+            val clientId = CloudStorageStore.getClientId(session.provider)
+            val clientSecret = CloudStorageStore.getClientSecret(session.provider)
             if (clientId.isBlank()) return@withContext session
             val refreshed = when (session.provider) {
                 CloudProvider.GOOGLE_DRIVE -> refreshGoogleToken(session, clientId, clientSecret)
                 CloudProvider.DROPBOX -> refreshDropboxToken(session, clientId)
-                CloudProvider.ONEDRIVE -> refreshOneDriveToken(session, clientId, clientSecret)
-                else -> null
+                CloudProvider.MEGA -> null
             } ?: return@withContext session
             CloudStorageStore.saveSession(context, refreshed)
             refreshed
@@ -183,14 +158,13 @@ object CloudOAuthManager {
 
     private fun requireCode(params: Map<String, String>): String {
         val code = params["code"].orEmpty().trim()
-        require(code.isNotBlank()) { "Authorization code missing from browser redirect" }
+        require(code.isNotBlank()) { "Authorization code missing in callback" }
         return code
     }
 
     private fun buildAuthorizeUrl(
         provider: CloudProvider,
         clientId: String,
-        hasClientSecret: Boolean,
         redirectUri: String,
         state: String,
         codeChallenge: String,
@@ -203,7 +177,10 @@ object CloudOAuthManager {
                 append("&redirect_uri=").append(enc(redirectUri))
                 append("&response_type=code")
                 append("&scope=").append(
-                    enc("https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/userinfo.email"),
+                    enc(
+                        "https://www.googleapis.com/auth/drive.readonly " +
+                            "https://www.googleapis.com/auth/userinfo.email",
+                    ),
                 )
                 append("&access_type=offline")
                 append("&prompt=consent")
@@ -219,24 +196,6 @@ object CloudOAuthManager {
                 append("&token_access_type=offline")
                 append("&code_challenge=").append(enc(codeChallenge))
                 append("&code_challenge_method=S256")
-                append("&state=").append(enc(state))
-            }
-            CloudProvider.ONEDRIVE -> buildString {
-                append(ONEDRIVE_AUTH_URL)
-                append("?client_id=").append(enc(clientId))
-                append("&redirect_uri=").append(enc(redirectUri))
-                append("&response_type=code")
-                append("&scope=").append(enc(ONEDRIVE_SCOPES))
-                append("&response_mode=query")
-                append("&code_challenge=").append(enc(codeChallenge))
-                append("&code_challenge_method=S256")
-                append("&state=").append(enc(state))
-            }
-            CloudProvider.PCLOUD -> buildString {
-                append(PCLOUD_AUTH_URL)
-                append("?client_id=").append(enc(clientId))
-                append("&redirect_uri=").append(enc(redirectUri))
-                append("&response_type=").append(if (hasClientSecret) "code" else "token")
                 append("&state=").append(enc(state))
             }
             CloudProvider.MEGA -> error("MEGA uses direct API sign-in")
@@ -386,162 +345,6 @@ object CloudOAuthManager {
             CloudQuota(used, total)
         }
     }.getOrDefault(CloudQuota())
-
-    private fun exchangeOneDriveCode(code: String, attempt: PendingOAuthAttempt): CloudSession {
-        val form = FormBody.Builder()
-            .add("client_id", attempt.clientId)
-            .add("code", code)
-            .add("code_verifier", attempt.codeVerifier)
-            .add("redirect_uri", attempt.redirectUri)
-            .add("grant_type", "authorization_code")
-            .add("scope", ONEDRIVE_SCOPES)
-        if (attempt.clientSecret.isNotBlank()) {
-            form.add("client_secret", attempt.clientSecret)
-        }
-        val json = postFormJson(ONEDRIVE_TOKEN_URL, form.build())
-        val accessToken = json.optString("access_token")
-        require(accessToken.isNotBlank()) {
-            json.optString("error_description").ifBlank { "OneDrive did not return an access token" }
-        }
-        val refreshToken = json.optString("refresh_token")
-        val expiresIn = json.optLong("expires_in", 3600L)
-        val (driveId, label, quota) = fetchOneDriveAccount(accessToken)
-        return CloudSession(
-            provider = CloudProvider.ONEDRIVE,
-            accessToken = accessToken,
-            refreshToken = refreshToken,
-            expiresAtMs = System.currentTimeMillis() + expiresIn * MILLIS_PER_SECOND,
-            accountLabel = label,
-            apiHost = driveId,
-            quotaUsedBytes = quota.usedBytes,
-            quotaTotalBytes = quota.totalBytes,
-        )
-    }
-
-    private fun refreshOneDriveToken(
-        session: CloudSession,
-        clientId: String,
-        clientSecret: String,
-    ): CloudSession? = runCatching {
-        val form = FormBody.Builder()
-            .add("client_id", clientId)
-            .add("refresh_token", session.refreshToken)
-            .add("grant_type", "refresh_token")
-            .add("scope", ONEDRIVE_SCOPES)
-        if (clientSecret.isNotBlank()) {
-            form.add("client_secret", clientSecret)
-        }
-        val json = postFormJson(ONEDRIVE_TOKEN_URL, form.build())
-        val accessToken = json.optString("access_token")
-        if (accessToken.isBlank()) return@runCatching null
-        val expiresIn = json.optLong("expires_in", 3600L)
-        session.copy(
-            accessToken = accessToken,
-            refreshToken = json.optString("refresh_token").ifBlank { session.refreshToken },
-            expiresAtMs = System.currentTimeMillis() + expiresIn * MILLIS_PER_SECOND,
-        )
-    }.getOrNull()
-
-    private fun fetchOneDriveAccount(accessToken: String): Triple<String, String, CloudQuota> {
-        var driveId = ""
-        var label = ""
-        var quota = CloudQuota()
-        runCatching {
-            val req = Request.Builder()
-                .url(ONEDRIVE_DRIVE_URL)
-                .header("Authorization", "Bearer $accessToken")
-                .build()
-            networkHelper.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use
-                val obj = JSONObject(resp.body?.string().orEmpty())
-                driveId = obj.optString("id")
-                val user = obj.optJSONObject("owner")?.optJSONObject("user")
-                label = user?.optString("email").orEmpty()
-                    .ifBlank { user?.optString("displayName").orEmpty() }
-                val qObj = obj.optJSONObject("quota")
-                if (qObj != null) {
-                    quota = CloudQuota(
-                        usedBytes = qObj.optLong("used", -1L),
-                        totalBytes = qObj.optLong("total", -1L),
-                    )
-                }
-            }
-        }
-        if (label.isBlank()) {
-            runCatching {
-                val req = Request.Builder()
-                    .url(ONEDRIVE_ME_URL)
-                    .header("Authorization", "Bearer $accessToken")
-                    .build()
-                networkHelper.client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use
-                    val obj = JSONObject(resp.body?.string().orEmpty())
-                    label = obj.optString("mail")
-                        .ifBlank { obj.optString("userPrincipalName") }
-                        .ifBlank { obj.optString("displayName") }
-                }
-            }
-        }
-        return Triple(driveId, label, quota)
-    }
-
-    private fun completePcloudCallback(
-        params: Map<String, String>,
-        attempt: PendingOAuthAttempt,
-    ): CloudSession {
-        val rawHost = params["hostname"].orEmpty().trim().lowercase()
-        val apiHost = if (rawHost.isNotBlank() && isValidPcloudHost(rawHost)) {
-            rawHost
-        } else {
-            PCLOUD_DEFAULT_HOST
-        }
-        val directToken = params["access_token"].orEmpty().trim()
-        val accessToken = if (directToken.isNotBlank()) {
-            directToken
-        } else {
-            val code = requireCode(params)
-            require(attempt.clientSecret.isNotBlank()) {
-                "pCloud returned an authorization code; enter your Client Secret or leave it blank for token flow"
-            }
-            val form = FormBody.Builder()
-                .add("client_id", attempt.clientId)
-                .add("client_secret", attempt.clientSecret)
-                .add("code", code)
-                .build()
-            val json = postFormJson("https://$apiHost/oauth2_token", form)
-            val token = json.optString("access_token")
-            require(token.isNotBlank()) {
-                json.optString("error").ifBlank { "pCloud did not return an access token" }
-            }
-            token
-        }
-        val (email, quota) = fetchPcloudUserInfo(apiHost, accessToken)
-        return CloudSession(
-            provider = CloudProvider.PCLOUD,
-            accessToken = accessToken,
-            accountLabel = email,
-            apiHost = apiHost,
-            quotaUsedBytes = quota.usedBytes,
-            quotaTotalBytes = quota.totalBytes,
-        )
-    }
-
-    private fun fetchPcloudUserInfo(apiHost: String, accessToken: String): Pair<String, CloudQuota> =
-        runCatching {
-            val req = Request.Builder()
-                .url("https://$apiHost/userinfo")
-                .header("Authorization", "Bearer $accessToken")
-                .build()
-            networkHelper.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching "" to CloudQuota()
-                val obj = JSONObject(resp.body?.string().orEmpty())
-                if (obj.optInt("result", -1) != 0) return@runCatching "" to CloudQuota()
-                val email = obj.optString("email")
-                val used = obj.optLong("usedquota", -1L)
-                val total = obj.optLong("quota", -1L)
-                email to CloudQuota(used, total)
-            }
-        }.getOrDefault("" to CloudQuota())
 
     private fun postFormJson(url: String, body: FormBody): JSONObject {
         val req = Request.Builder().url(url).post(body).build()

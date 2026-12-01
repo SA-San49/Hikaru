@@ -129,7 +129,7 @@ object CloudOAuthCallbackServer {
                 params.containsKey("access_token") ||
                 params.containsKey("error")
 
-            // For pCloud implicit flow (#access_token=...&state=...), the fragment only exists
+            // For implicit/fragment callbacks (#access_token=...&state=...), the fragment only exists
             // client-side in the browser; bounce it once to /fragment on this loopback server.
             if (!hasAuthParam && path == "/") {
                 return htmlResponse(buildFragmentBridgeHtml(provider.displayName))

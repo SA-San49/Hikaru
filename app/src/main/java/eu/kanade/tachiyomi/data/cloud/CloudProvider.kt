@@ -18,10 +18,6 @@ enum class CloudProvider(
     val isLightIconSurface: Boolean,
     @DrawableRes val logoRes: Int,
     val loopbackHost: String,
-    val supportsClientSecret: Boolean,
-    val requiresClientSecret: Boolean,
-    val consoleUrl: String,
-    val setupSteps: List<String>,
 ) {
     GOOGLE_DRIVE(
         id = "google_drive",
@@ -33,14 +29,6 @@ enum class CloudProvider(
         isLightIconSurface = true,
         logoRes = R.drawable.ic_cloud_google_drive,
         loopbackHost = "127.0.0.1",
-        supportsClientSecret = true,
-        requiresClientSecret = false,
-        consoleUrl = "https://console.cloud.google.com/apis/credentials",
-        setupSteps = listOf(
-            "Open Google Cloud Console and enable Google Drive API.",
-            "Create an OAuth Client ID of type Desktop app (loopback http://127.0.0.1 is allowed automatically).",
-            "Paste the Client ID (and Client Secret if shown) below, then tap Sign in with Google Drive.",
-        ),
     ),
     DROPBOX(
         id = "dropbox",
@@ -52,14 +40,6 @@ enum class CloudProvider(
         isLightIconSurface = true,
         logoRes = R.drawable.ic_cloud_dropbox,
         loopbackHost = "localhost",
-        supportsClientSecret = false,
-        requiresClientSecret = false,
-        consoleUrl = "https://www.dropbox.com/developers/apps",
-        setupSteps = listOf(
-            "Create a Scoped App in Dropbox App Console with Full Dropbox access.",
-            "Under Permissions, enable files.metadata.read, files.content.read, and account_info.read.",
-            "Add http://localhost:53682/ under OAuth 2 Redirect URIs, then paste your App Key below.",
-        ),
     ),
     MEGA(
         id = "mega",
@@ -71,52 +51,6 @@ enum class CloudProvider(
         isLightIconSurface = true,
         logoRes = R.drawable.ic_cloud_mega,
         loopbackHost = "",
-        supportsClientSecret = false,
-        requiresClientSecret = false,
-        consoleUrl = "https://mega.nz",
-        setupSteps = listOf(
-            "Enter your MEGA account email and password.",
-            "If two-factor authentication is enabled on your account, enter your 6-digit 2FA code.",
-            "Files decrypt locally on your device during fast streaming and download.",
-        ),
-    ),
-    ONEDRIVE(
-        id = "onedrive",
-        displayName = "OneDrive",
-        tagline = "Microsoft OneDrive personal, business & shared files",
-        authMode = CloudAuthMode.BROWSER_OAUTH,
-        brandColorHex = 0xFF0078D4L,
-        iconSurfaceHex = 0xFFFFFFFFL,
-        isLightIconSurface = true,
-        logoRes = R.drawable.ic_cloud_onedrive,
-        loopbackHost = "localhost",
-        supportsClientSecret = true,
-        requiresClientSecret = false,
-        consoleUrl = "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
-        setupSteps = listOf(
-            "In Azure App Registrations, create an app supporting personal Microsoft & organizational accounts.",
-            "Under Authentication -> Add platform -> Mobile and desktop applications, add http://localhost:53682/.",
-            "Paste the Application (client) ID below (Client Secret is optional for public desktop apps).",
-        ),
-    ),
-    PCLOUD(
-        id = "pcloud",
-        displayName = "pCloud",
-        tagline = "US & Europe regions with direct streaming",
-        authMode = CloudAuthMode.BROWSER_OAUTH,
-        brandColorHex = 0xFF1EBCC5L,
-        iconSurfaceHex = 0xFFFFFFFFL,
-        isLightIconSurface = true,
-        logoRes = R.drawable.ic_cloud_pcloud,
-        loopbackHost = "localhost",
-        supportsClientSecret = true,
-        requiresClientSecret = false,
-        consoleUrl = "https://docs.pcloud.com/my_apps/",
-        setupSteps = listOf(
-            "Create an app in pCloud Developer Console and add http://localhost:53682/ as Redirect URI.",
-            "Paste your Client ID below (Client Secret is optional — leave blank for token flow).",
-            "US and EU data centers are detected automatically on sign-in.",
-        ),
     ),
     ;
 
@@ -187,13 +121,8 @@ data class CloudEntry(
             return ext in IMAGE_EXTENSIONS
         }
 
-    val isAudio: Boolean
-        get() {
-            if (isFolder) return false
-            if (mimeType.startsWith("audio/", ignoreCase = true)) return true
-            val ext = name.substringAfterLast('.', "").lowercase()
-            return ext in AUDIO_EXTENSIONS
-        }
+    val isAllowedMedia: Boolean
+        get() = isFolder || isVideo || isImage
 
     companion object {
         private val VIDEO_EXTENSIONS = setOf(
@@ -201,9 +130,6 @@ data class CloudEntry(
         )
         private val IMAGE_EXTENSIONS = setOf(
             "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic",
-        )
-        private val AUDIO_EXTENSIONS = setOf(
-            "mp3", "flac", "aac", "ogg", "opus", "wav", "m4a",
         )
     }
 }

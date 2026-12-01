@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.data.cloud
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import eu.kanade.tachiyomi.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,8 +24,6 @@ data class PendingOAuthAttempt(
 object CloudStorageStore {
     private const val PREF_FILE = "cloud_storage_prefs"
     private const val KEY_SESSION_PREFIX = "session_"
-    private const val KEY_CLIENT_ID_PREFIX = "client_id_"
-    private const val KEY_CLIENT_SECRET_PREFIX = "client_secret_"
     private const val KEY_PENDING_OAUTH = "pending_oauth_attempt"
     private const val OAUTH_STATE_TTL_MS = 10L * 60L * 1000L
 
@@ -86,36 +85,15 @@ object CloudStorageStore {
         _sessions.value = _sessions.value - provider
     }
 
-    fun getClientId(context: Context, provider: CloudProvider): String {
-        val saved = prefs(context).getString(KEY_CLIENT_ID_PREFIX + provider.id, "").orEmpty().trim()
-        if (saved.isNotBlank()) return saved
-        if (provider == CloudProvider.GOOGLE_DRIVE) {
-            return readBundledGoogleClientConfig(context)?.first.orEmpty()
-        }
-        return ""
+    fun getClientId(provider: CloudProvider): String = when (provider) {
+        CloudProvider.GOOGLE_DRIVE -> BuildConfig.GOOGLE_DRIVE_CLIENT_ID.trim()
+        CloudProvider.DROPBOX -> BuildConfig.DROPBOX_CLIENT_ID.trim()
+        CloudProvider.MEGA -> ""
     }
 
-    fun getClientSecret(context: Context, provider: CloudProvider): String {
-        val saved = prefs(context).getString(KEY_CLIENT_SECRET_PREFIX + provider.id, "").orEmpty().trim()
-        if (saved.isNotBlank()) return saved
-        if (provider == CloudProvider.GOOGLE_DRIVE) {
-            return readBundledGoogleClientConfig(context)?.second.orEmpty()
-        }
-        return ""
-    }
-
-    fun saveClientConfig(
-        context: Context,
-        provider: CloudProvider,
-        clientId: String,
-        clientSecret: String = "",
-    ) {
-        prefs(context).edit {
-            putString(KEY_CLIENT_ID_PREFIX + provider.id, clientId.trim())
-            if (provider.supportsClientSecret) {
-                putString(KEY_CLIENT_SECRET_PREFIX + provider.id, clientSecret.trim())
-            }
-        }
+    fun getClientSecret(provider: CloudProvider): String = when (provider) {
+        CloudProvider.GOOGLE_DRIVE -> BuildConfig.GOOGLE_DRIVE_CLIENT_SECRET.trim()
+        CloudProvider.DROPBOX, CloudProvider.MEGA -> ""
     }
 
     fun savePendingOAuthAttempt(context: Context, attempt: PendingOAuthAttempt) {
@@ -193,19 +171,5 @@ object CloudStorageStore {
             quotaUsedBytes = obj.optLong("quotaUsedBytes", -1L),
             quotaTotalBytes = obj.optLong("quotaTotalBytes", -1L),
         )
-    }
-
-    private fun readBundledGoogleClientConfig(context: Context): Pair<String, String>? {
-        return runCatching {
-            val raw = context.applicationContext.assets
-                .open("client_secrets.json")
-                .bufferedReader()
-                .use { it.readText() }
-            val root = JSONObject(raw)
-            val section = root.optJSONObject("installed") ?: root.optJSONObject("web") ?: return null
-            val cid = section.optString("client_id").trim()
-            val secret = section.optString("client_secret").trim()
-            if (cid.isBlank()) null else cid to secret
-        }.getOrNull()
     }
 }

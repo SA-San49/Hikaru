@@ -20,27 +20,30 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
 /**
- * Persists user-added Cloud Storage Browse Extensions (root or specific folder of
- * Google Drive, Dropbox, MEGA, Microsoft OneDrive, or pCloud) and exposes them as
- * native Hikaru extensions with their official brand vector icons.
+ * Persists user-added Cloud Storage Browse extensions so each connected cloud storage
+ * (Google Drive, Dropbox, MEGA) can appear as a single full-storage Browse extension
+ * with auto-grouping, preferred quality, and original filename preferences.
  */
-@Suppress("TooManyFunctions", "MagicNumber")
+@Suppress("TooManyFunctions")
 object CloudBrowseSources {
-
-    const val PKG_PREFIX = "cloud.source."
-    private const val PREF_NAME = "cloud_browse_sources_prefs"
+    private const val PREF_NAME = "hikaru_cloud_browse_sources"
     private const val KEY_ENTRIES = "entries_json"
+    private const val PKG_PREFIX = "hikaru.cloud."
+
+    // Distinct 64-bit source ID prefix so cloud sources never collide with Telegram (0x5447_...)
+    // or regular third-party extensions.
     private const val SOURCE_ID_PREFIX = 0x434C_0000_0000_0000L
-    private const val SOURCE_ID_MASK = -0x1000000000000L
+    private const val SOURCE_ID_MASK = 0x7FFF_0000_0000_0000L
     private const val SOURCE_ID_BODY_MASK = 0x0000_FFFF_FFFF_FFFFL
     private const val FNV_OFFSET = -3750763034362895579L
     private const val FNV_PRIME = 1099511628211L
+
     private const val ICON_PX = 192
-    private const val CORNER_RADIUS_PX = 40f
-    private const val ICON_PADDING_RATIO = 0.16f
+    private const val CORNER_RADIUS_PX = 42f
     private const val BORDER_STROKE_PX = 3f
+    private const val ICON_PADDING_RATIO = 0.16f
     private const val WHITE_BG = 0xFFFFFFFF.toInt()
-    private const val SUBTLE_BORDER = 0x1F000000
+    private const val SUBTLE_BORDER = 0x26000000
 
     data class Entry(
         val key: String,
@@ -52,15 +55,15 @@ object CloudBrowseSources {
         val provider: CloudProvider
             get() = CloudProvider.fromId(providerId) ?: CloudProvider.GOOGLE_DRIVE
 
-        val sourceId: Long
-            get() = computeSourceId(key)
-
         val pkgName: String
             get() = "$PKG_PREFIX$key"
+
+        val sourceId: Long
+            get() = computeSourceId(key)
     }
 
     @Volatile
-    private var loaded: Boolean = false
+    private var loaded = false
 
     private val _sourcesFlow = MutableStateFlow<List<Entry>>(emptyList())
     val sourcesFlow: StateFlow<List<Entry>> = _sourcesFlow.asStateFlow()
@@ -70,7 +73,12 @@ object CloudBrowseSources {
             synchronized(this) {
                 if (!loaded) {
                     val prefs = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                    val parsed = parse(prefs.getString(KEY_ENTRIES, "").orEmpty())
+                    val raw = prefs.getString(KEY_ENTRIES, "").orEmpty()
+                    val parsed = parseAndNormalize(raw)
+                    val normalizedJson = encode(parsed)
+                    if (raw.isNotBlank() && normalizedJson != raw) {
+                        prefs.edit { putString(KEY_ENTRIES, normalizedJson) }
+                    }
                     _sourcesFlow.value = parsed
                     loaded = true
                 }
@@ -85,54 +93,40 @@ object CloudBrowseSources {
     fun isCloudPkg(pkgName: String): Boolean =
         pkgName.startsWith(PKG_PREFIX)
 
-    fun keyFor(provider: CloudProvider, folderId: String): String {
-        val norm = folderId.trim().ifBlank { "root" }
-        return "${provider.id}_${fnv64Hex(norm)}"
-    }
+    fun keyFor(provider: CloudProvider): String = provider.id
 
-    fun contains(entries: List<Entry>, provider: CloudProvider, folderId: String): Boolean {
-        val k = keyFor(provider, folderId)
-        return entries.any { it.key == k }
-    }
+    fun contains(entries: List<Entry>, provider: CloudProvider): Boolean =
+        entries.any { it.providerId == provider.id }
 
+    /**
+     * Adds or updates the single full-storage Browse extension for [provider].
+     * Always spans the entire cloud storage (never folder-specific) and never duplicates.
+     */
     fun addOrUpdate(
         context: Context,
         provider: CloudProvider,
-        folderId: String,
-        title: String,
-        folderName: String = "",
     ): Entry {
         ensureLoaded(context)
-        val key = keyFor(provider, folderId)
-        val cleanTitle = title.trim().ifBlank {
-            if (folderName.isNotBlank()) "${provider.displayName} • $folderName" else provider.displayName
-        }
         val entry = Entry(
-            key = key,
+            key = keyFor(provider),
             providerId = provider.id,
-            folderId = folderId,
-            title = cleanTitle,
-            folderName = folderName.trim(),
+            folderId = CloudStorageClient.rootFolderId(provider),
+            title = provider.displayName,
+            folderName = "",
         )
         synchronized(this) {
-            val current = _sourcesFlow.value.toMutableList()
-            val idx = current.indexOfFirst { it.key == key }
-            if (idx >= 0) {
-                current[idx] = entry
-            } else {
-                current.add(0, entry)
-            }
-            persistLocked(context, current)
+            val withoutDupes = _sourcesFlow.value.filterNot { it.providerId == provider.id }
+            val next = listOf(entry) + withoutDupes
+            persistLocked(context, next)
         }
         enableInSourcePreferences(entry.sourceId)
         return entry
     }
 
-    fun remove(context: Context, provider: CloudProvider, folderId: String) {
+    fun remove(context: Context, provider: CloudProvider) {
         ensureLoaded(context)
-        val key = keyFor(provider, folderId)
         synchronized(this) {
-            val next = _sourcesFlow.value.filterNot { it.key == key }
+            val next = _sourcesFlow.value.filterNot { it.providerId == provider.id }
             persistLocked(context, next)
         }
     }
@@ -141,7 +135,7 @@ object CloudBrowseSources {
         ensureLoaded(context)
         val key = pkgName.removePrefix(PKG_PREFIX)
         synchronized(this) {
-            val next = _sourcesFlow.value.filterNot { it.key == key }
+            val next = _sourcesFlow.value.filterNot { it.key == key || it.providerId == key }
             persistLocked(context, next)
         }
     }
@@ -150,15 +144,10 @@ object CloudBrowseSources {
         entries.map { entry ->
             val source = CloudCatalogueSource(entry)
             val drawable = buildProviderDrawable(context, entry.provider)
-            val subLabel = if (entry.folderName.isNotBlank()) {
-                "${entry.provider.displayName} • ${entry.folderName}"
-            } else {
-                entry.provider.displayName
-            }
             Extension.Installed(
-                name = entry.title,
+                name = entry.provider.displayName,
                 pkgName = entry.pkgName,
-                versionName = subLabel,
+                versionName = entry.provider.displayName,
                 versionCode = 1L,
                 libVersion = 1.6,
                 lang = "all",
@@ -182,7 +171,7 @@ object CloudBrowseSources {
     }
 
     fun getTitleForSource(context: Context, sourceId: Long): String? =
-        ensureLoaded(context).firstOrNull { it.sourceId == sourceId }?.title
+        ensureLoaded(context).firstOrNull { it.sourceId == sourceId }?.provider?.displayName
 
     fun buildProviderDrawable(context: Context, provider: CloudProvider): Drawable {
         val out = Bitmap.createBitmap(ICON_PX, ICON_PX, Bitmap.Config.ARGB_8888)
@@ -193,6 +182,7 @@ object CloudBrowseSources {
             style = Paint.Style.FILL
         }
         canvas.drawRoundRect(rect, CORNER_RADIUS_PX, CORNER_RADIUS_PX, bgPaint)
+
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = SUBTLE_BORDER
             style = Paint.Style.STROKE
@@ -201,6 +191,7 @@ object CloudBrowseSources {
         val inset = BORDER_STROKE_PX / 2f
         val borderRect = RectF(inset, inset, ICON_PX - inset, ICON_PX - inset)
         canvas.drawRoundRect(borderRect, CORNER_RADIUS_PX, CORNER_RADIUS_PX, borderPaint)
+
         val vector = ContextCompat.getDrawable(context, provider.logoRes)
         if (vector != null) {
             val pad = (ICON_PX * ICON_PADDING_RATIO).toInt()
@@ -240,33 +231,24 @@ object CloudBrowseSources {
         return SOURCE_ID_PREFIX or (h and SOURCE_ID_BODY_MASK)
     }
 
-    private fun fnv64Hex(raw: String): String {
-        var h = FNV_OFFSET
-        for (ch in raw) {
-            h = h xor ch.code.toLong()
-            h *= FNV_PRIME
-        }
-        return java.lang.Long.toUnsignedString(h, 16)
-    }
-
-    private fun parse(raw: String): List<Entry> {
+    private fun parseAndNormalize(raw: String): List<Entry> {
         if (raw.isBlank()) return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
+            val seenProviders = HashSet<String>()
             buildList(arr.length()) {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val key = obj.optString("k")
                     val providerId = obj.optString("p")
-                    val title = obj.optString("t")
-                    if (key.isBlank() || providerId.isBlank() || CloudProvider.fromId(providerId) == null) continue
+                    val provider = CloudProvider.fromId(providerId) ?: continue
+                    if (!seenProviders.add(provider.id)) continue
                     add(
                         Entry(
-                            key = key,
-                            providerId = providerId,
-                            folderId = obj.optString("f"),
-                            title = title.ifBlank { providerId },
-                            folderName = obj.optString("fn"),
+                            key = keyFor(provider),
+                            providerId = provider.id,
+                            folderId = CloudStorageClient.rootFolderId(provider),
+                            title = provider.displayName,
+                            folderName = "",
                         ),
                     )
                 }

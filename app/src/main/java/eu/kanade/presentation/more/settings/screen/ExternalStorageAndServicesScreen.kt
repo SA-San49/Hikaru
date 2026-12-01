@@ -461,9 +461,7 @@ private fun CloudStorageConnectorRow(
                 append(quota)
             }
             if (browseCount > 0) {
-                append(" • ")
-                append(browseCount)
-                append(" in Browse")
+                append(" • In Browse")
             }
         }
         else -> provider.tagline

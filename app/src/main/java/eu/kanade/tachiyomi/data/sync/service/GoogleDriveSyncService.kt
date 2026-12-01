@@ -5,25 +5,27 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Base64
-import com.google.api.client.auth.oauth2.TokenResponseException
-import com.google.api.client.googleapis.auth.oauth2.GoogleAuthorizationCodeFlow
-import com.google.api.client.googleapis.auth.oauth2.GoogleAuthorizationCodeTokenRequest
-import com.google.api.client.googleapis.auth.oauth2.GoogleClientSecrets
-import com.google.api.client.googleapis.auth.oauth2.GoogleCredential
-import com.google.api.client.googleapis.auth.oauth2.GoogleTokenResponse
-import com.google.api.client.http.InputStreamContent
-import com.google.api.client.http.javanet.NetHttpTransport
-import com.google.api.client.json.gson.GsonFactory
-import com.google.api.services.drive.Drive
-import com.google.api.services.drive.DriveScopes
-import com.google.api.services.drive.model.File
 import eu.kanade.domain.sync.SyncPreferences
+import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.data.backup.models.Backup
+import eu.kanade.tachiyomi.network.NetworkHelper
+import fi.iki.elonen.NanoHTTPD
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.protobuf.ProtoBuf
 import logcat.LogPriority
 import logcat.logcat
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
@@ -31,13 +33,19 @@ import tachiyomi.i18n.MR
 import tachiyomi.i18n.sy.SYMR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.io.PipedInputStream
-import java.io.PipedOutputStream
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
+
+private data class DriveAppDataFile(
+    val id: String,
+    val name: String,
+    val deviceId: String,
+)
 
 class GoogleDriveSyncService(context: Context, json: Json, syncPreferences: SyncPreferences) : SyncService(
     context,
@@ -63,8 +71,8 @@ class GoogleDriveSyncService(context: Context, json: Json, syncPreferences: Sync
     private val remoteFileName = "Hikaru_sync.proto.gz"
     private val legacyRemoteFileName = "AniZen_sync.proto.gz"
 
-    private val googleDriveService = GoogleDriveService(context)
-
+    private val googleDriveService: GoogleDriveService = Injekt.get()
+    private val networkHelper: NetworkHelper = Injekt.get()
     private val protoBuf: ProtoBuf = Injekt.get()
 
     override suspend fun doSync(syncData: SyncData): Backup? {
@@ -74,21 +82,17 @@ class GoogleDriveSyncService(context: Context, json: Json, syncPreferences: Sync
             val remoteSData = pullSyncData()
 
             if (remoteSData != null) {
-                // Get local unique device ID
                 val localDeviceId = syncPreferences.uniqueDeviceID()
                 val lastSyncDeviceId = remoteSData.deviceId
 
-                // Log the device IDs
                 logcat(LogPriority.DEBUG, "SyncService") {
                     "Local device ID: $localDeviceId, Last sync device ID: $lastSyncDeviceId"
                 }
 
-                // check if the last sync was done by the same device if so overwrite the remote data with the local data
                 return if (lastSyncDeviceId == localDeviceId) {
                     pushSyncData(syncData)
                     syncData.backup
                 } else {
-                    // Merge the local and remote sync data
                     val mergedSyncData = mergeSyncData(syncData, remoteSData)
                     pushSyncData(mergedSyncData)
                     mergedSyncData.backup
@@ -107,120 +111,177 @@ class GoogleDriveSyncService(context: Context, json: Json, syncPreferences: Sync
         googleDriveService.refreshToken()
     }
 
-    private fun pullSyncData(): SyncData? {
-        val drive = googleDriveService.driveService
-            ?: throw Exception(context.stringResource(SYMR.strings.google_drive_not_signed_in))
+    private fun requireAccessToken(): String {
+        val token = googleDriveService.currentAccessToken()
+        if (token.isBlank()) {
+            throw IOException(context.stringResource(SYMR.strings.google_drive_not_signed_in))
+        }
+        return token
+    }
 
-        val fileList = getAppDataFileList(drive).ifEmpty {
-            // Import an existing backup once, then pushSyncData renames it to the Hikaru filename.
-            getAppDataFileList(drive, legacyRemoteFileName)
+    private suspend fun pullSyncData(): SyncData? = withIOContext {
+        val accessToken = requireAccessToken()
+        val fileList = getAppDataFileList(accessToken).ifEmpty {
+            getAppDataFileList(accessToken, legacyRemoteFileName)
         }
         if (fileList.isEmpty()) {
             logcat(LogPriority.INFO) { "No files found in app data" }
-            return null
+            return@withIOContext null
         }
 
-        val gdriveFileId = fileList[0].id
-        logcat(LogPriority.DEBUG) { "Google Drive File ID: $gdriveFileId" }
+        val target = fileList[0]
+        logcat(LogPriority.DEBUG) { "Google Drive File ID: ${target.id}" }
 
         try {
-            drive.files().get(gdriveFileId).executeMediaAsInputStream().use { inputStream ->
-                GZIPInputStream(inputStream).use { gzipInputStream ->
+            val req = Request.Builder()
+                .url("$DRIVE_FILES_URL/${enc(target.id)}?alt=media")
+                .header("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+            networkHelper.client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("HTTP ${resp.code}: ${resp.body.string().take(MAX_ERROR_CHARS)}")
+                }
+                GZIPInputStream(resp.body.byteStream()).use { gzipInputStream ->
                     val byteArray = gzipInputStream.readBytes()
                     val backup = protoBuf.decodeFromByteArray(Backup.serializer(), byteArray)
-                    val deviceId = fileList[0].appProperties["deviceId"] ?: ""
-                    return SyncData(deviceId = deviceId, backup = backup)
+                    SyncData(deviceId = target.deviceId, backup = backup)
                 }
             }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, throwable = e) { "Error downloading file" }
-            throw Exception("Failed to download sync data: ${e.message}", e)
+            throw IOException("Failed to download sync data: ${e.message}", e)
         }
     }
 
-    private suspend fun pushSyncData(syncData: SyncData) {
-        val drive = googleDriveService.driveService
-            ?: throw Exception(context.stringResource(SYMR.strings.google_drive_not_signed_in))
-
-        val fileList = getAppDataFileList(drive).ifEmpty {
-            getAppDataFileList(drive, legacyRemoteFileName)
+    private suspend fun pushSyncData(syncData: SyncData) = withIOContext {
+        val accessToken = requireAccessToken()
+        val fileList = getAppDataFileList(accessToken).ifEmpty {
+            getAppDataFileList(accessToken, legacyRemoteFileName)
         }
-        val backup = syncData.backup ?: return
+        val backup = syncData.backup ?: return@withIOContext
 
         val byteArray = protoBuf.encodeToByteArray(Backup.serializer(), backup)
         if (byteArray.isEmpty()) {
             throw IllegalStateException(context.stringResource(MR.strings.empty_backup_error))
         }
 
-        PipedOutputStream().use { pos ->
-            PipedInputStream(pos).use { pis ->
-                withIOContext {
-                    launch {
-                        GZIPOutputStream(pos).use { gzipOutputStream ->
-                            gzipOutputStream.write(byteArray)
-                        }
-                    }
+        val gzipBytes = ByteArrayOutputStream().use { bos ->
+            GZIPOutputStream(bos).use { gzip -> gzip.write(byteArray) }
+            bos.toByteArray()
+        }
 
-                    val mediaContent = InputStreamContent("application/octet-stream", pis)
+        val existingFileId = fileList.firstOrNull()?.id
+        val metadata = JSONObject().apply {
+            put("name", remoteFileName)
+            put("mimeType", OCTET_STREAM_MIME)
+            put("appProperties", JSONObject().put("deviceId", syncData.deviceId))
+            if (existingFileId == null) {
+                put("parents", JSONArray().put("appDataFolder"))
+            }
+        }
 
-                    if (fileList.isNotEmpty()) {
-                        val fileId = fileList[0].id
-                        val fileMetadata = File().apply {
-                            name = remoteFileName
-                            mimeType = "application/octet-stream"
-                            appProperties = mapOf("deviceId" to syncData.deviceId)
-                        }
-                        drive.files().update(fileId, fileMetadata, mediaContent).execute()
-                        logcat(LogPriority.DEBUG) {
-                            "Updated existing sync data file in Google Drive with file ID: $fileId"
-                        }
-                    } else {
-                        val fileMetadata = File().apply {
-                            name = remoteFileName
-                            mimeType = "application/octet-stream"
-                            parents = listOf("appDataFolder")
-                            appProperties = mapOf("deviceId" to syncData.deviceId)
-                        }
-                        val uploadedFile = drive.files().create(fileMetadata, mediaContent)
-                            .setFields("id")
-                            .execute()
-                        logcat(LogPriority.DEBUG) {
-                            "Created new sync data file in Google Drive with file ID: ${uploadedFile.id}"
-                        }
-                    }
+        val boundary = "hikaru_sync_${System.currentTimeMillis()}"
+        val multipartBytes = buildMultipartRelatedBody(boundary, metadata.toString(), gzipBytes)
+        val body = multipartBytes.toRequestBody("multipart/related; boundary=$boundary".toMediaType())
+
+        val req = if (existingFileId != null) {
+            Request.Builder()
+                .url("$DRIVE_UPLOAD_URL/${enc(existingFileId)}?uploadType=multipart&fields=id")
+                .header("Authorization", "Bearer $accessToken")
+                .patch(body)
+                .build()
+        } else {
+            Request.Builder()
+                .url("$DRIVE_UPLOAD_URL?uploadType=multipart&fields=id")
+                .header("Authorization", "Bearer $accessToken")
+                .post(body)
+                .build()
+        }
+
+        networkHelper.client.newCall(req).execute().use { resp ->
+            val respBody = resp.body.string()
+            if (!resp.isSuccessful) {
+                throw IOException("Failed to upload sync data (HTTP ${resp.code}): ${respBody.take(MAX_ERROR_CHARS)}")
+            }
+            val uploadedId = runCatching { JSONObject(respBody).optString("id") }.getOrDefault(existingFileId.orEmpty())
+            logcat(LogPriority.DEBUG) {
+                if (existingFileId != null) {
+                    "Updated existing sync data file in Google Drive with file ID: $uploadedId"
+                } else {
+                    "Created new sync data file in Google Drive with file ID: $uploadedId"
                 }
             }
         }
     }
 
-    private fun getAppDataFileList(
-        drive: Drive,
-        fileName: String = remoteFileName,
-    ): MutableList<File> {
-        try {
-            // Search for the existing file by name in the appData folder
-            // Do not filter by MIME type: files are uploaded as application/octet-stream.
-            val query = "trashed = false and name = '$fileName'"
-            val fileList = drive.files()
-                .list()
-                .setSpaces("appDataFolder")
-                .setQ(query)
-                .setFields("files(id, name, createdTime, appProperties)")
-                .execute()
-                .files
-            logcat { "AppData folder file list: $fileList" }
+    private fun buildMultipartRelatedBody(
+        boundary: String,
+        metadataJson: String,
+        gzipBytes: ByteArray,
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        val crlf = "\r\n"
+        out.write("--$boundary$crlf".toByteArray(Charsets.UTF_8))
+        out.write("Content-Type: application/json; charset=UTF-8$crlf$crlf".toByteArray(Charsets.UTF_8))
+        out.write(metadataJson.toByteArray(Charsets.UTF_8))
+        out.write("$crlf--$boundary$crlf".toByteArray(Charsets.UTF_8))
+        out.write("Content-Type: $OCTET_STREAM_MIME$crlf$crlf".toByteArray(Charsets.UTF_8))
+        out.write(gzipBytes)
+        out.write("$crlf--$boundary--$crlf".toByteArray(Charsets.UTF_8))
+        return out.toByteArray()
+    }
 
-            return fileList
+    private fun getAppDataFileList(
+        accessToken: String,
+        fileName: String = remoteFileName,
+    ): List<DriveAppDataFile> {
+        return try {
+            val query = "trashed = false and name = '$fileName'"
+            val url = buildString {
+                append(DRIVE_FILES_URL)
+                append("?spaces=appDataFolder")
+                append("&q=").append(enc(query))
+                append("&fields=").append(enc("files(id,name,createdTime,appProperties)"))
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+            networkHelper.client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    logcat(LogPriority.ERROR) { "Failed listing appDataFolder: HTTP ${resp.code}" }
+                    return emptyList()
+                }
+                val root = JSONObject(resp.body.string())
+                val arr = root.optJSONArray("files") ?: JSONArray()
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optString("id")
+                        if (id.isBlank()) continue
+                        val appProps = obj.optJSONObject("appProperties")
+                        add(
+                            DriveAppDataFile(
+                                id = id,
+                                name = obj.optString("name"),
+                                deviceId = appProps?.optString("deviceId").orEmpty(),
+                            ),
+                        )
+                    }
+                }.also { list ->
+                    logcat { "AppData folder file list: $list" }
+                }
+            }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, throwable = e) { "Error no sync data found in appData folder" }
-            return mutableListOf()
+            emptyList()
         }
     }
 
     suspend fun deleteSyncDataFromGoogleDrive(): DeleteSyncDataStatus {
-        val drive = googleDriveService.driveService
-
-        if (drive == null) {
+        if (!googleDriveService.isSignedIn()) {
             logcat(LogPriority.ERROR) { "Google Drive service not initialized" }
             return DeleteSyncDataStatus.NOT_INITIALIZED
         }
@@ -228,9 +289,10 @@ class GoogleDriveSyncService(context: Context, json: Json, syncPreferences: Sync
 
         return withIOContext {
             try {
+                val accessToken = requireAccessToken()
                 val appDataFileList = (
-                    getAppDataFileList(drive) +
-                        getAppDataFileList(drive, legacyRemoteFileName)
+                    getAppDataFileList(accessToken) +
+                        getAppDataFileList(accessToken, legacyRemoteFileName)
                     ).distinctBy { it.id }
 
                 if (appDataFileList.isEmpty()) {
@@ -239,7 +301,16 @@ class GoogleDriveSyncService(context: Context, json: Json, syncPreferences: Sync
                     DeleteSyncDataStatus.NO_FILES
                 } else {
                     for (file in appDataFileList) {
-                        drive.files().delete(file.id).execute()
+                        val req = Request.Builder()
+                            .url("$DRIVE_FILES_URL/${enc(file.id)}")
+                            .header("Authorization", "Bearer $accessToken")
+                            .delete()
+                            .build()
+                        networkHelper.client.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful && resp.code != HTTP_NOT_FOUND) {
+                                throw IOException("Failed deleting ${file.id}: HTTP ${resp.code}")
+                            }
+                        }
                         this@GoogleDriveSyncService.logcat(
                             LogPriority.DEBUG,
                         ) { "Deleted sync data file in appData folder of Google Drive with file ID: ${file.id}" }
@@ -254,256 +325,409 @@ class GoogleDriveSyncService(context: Context, json: Json, syncPreferences: Sync
             }
         }
     }
+
+    private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    companion object {
+        private const val DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
+        private const val DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+        private const val OCTET_STREAM_MIME = "application/octet-stream"
+        private const val HTTP_NOT_FOUND = 404
+        private const val MAX_ERROR_CHARS = 300
+    }
 }
 
+@Suppress("TooManyFunctions")
 class GoogleDriveService(private val context: Context) {
-    var driveService: Drive? = null
+
+    private data class PendingSyncOAuth(
+        val state: String,
+        val codeVerifier: String,
+        val redirectUri: String,
+    )
+
     companion object {
-        const val REDIRECT_URI = "com.googleusercontent.apps.705695545139-mmm6o1b0c10li512pleehqgs4pgahn8k:/oauth2redirect"
+        const val DONE_DEEP_LINK_SCHEME = "eu.kanade.google.oauth"
+        private const val DONE_DEEP_LINK = "eu.kanade.google.oauth://done"
+        private const val GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+        private const val GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+        private const val SYNC_SCOPES =
+            "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata"
+        private const val LOOPBACK_HOST = "127.0.0.1"
+        private const val DEFAULT_LOOPBACK_PORT = 53682
         private const val OAUTH_STATE_TTL_MS = 10 * 60 * 1000L
+        private const val AUTO_SHUTDOWN_MS = 10 * 60 * 1000L
+        private const val POST_RESPONSE_SHUTDOWN_MS = 3_000L
         private const val OAUTH_STATE_BYTES = 32
-    }
-    private val syncPreferences = Injekt.get<SyncPreferences>()
-
-    init {
-        initGoogleDriveService()
+        private const val PKCE_VERIFIER_BYTES = 48
+        private const val SOCKET_TIMEOUT_MS = 10_000
     }
 
-    /**
-     * Initializes the Google Drive service by obtaining the access token and refresh token from the SyncPreferences
-     * and setting up the service using the obtained tokens.
-     */
-    private fun initGoogleDriveService() {
-        val accessToken = syncPreferences.googleDriveAccessToken().get()
-        val refreshToken = syncPreferences.googleDriveRefreshToken().get()
+    private val syncPreferences: SyncPreferences = Injekt.get()
+    private val networkHelper: NetworkHelper = Injekt.get()
+    private val secureRandom = SecureRandom()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        if (accessToken == "" || refreshToken == "") {
-            driveService = null
-            return
+    @Volatile
+    private var pendingAttempt: PendingSyncOAuth? = null
+
+    @Volatile
+    private var callbackServer: SyncLoopbackServer? = null
+
+    @Volatile
+    private var timeoutJob: Job? = null
+
+    fun isSignedIn(): Boolean =
+        syncPreferences.googleDriveRefreshToken().get().isNotBlank() ||
+            syncPreferences.googleDriveAccessToken().get().isNotBlank()
+
+    fun currentAccessToken(): String = syncPreferences.googleDriveAccessToken().get()
+
+    private fun resolveClientCredentials(): Pair<String, String> {
+        val clientId = BuildConfig.GOOGLE_DRIVE_CLIENT_ID.trim()
+        val clientSecret = BuildConfig.GOOGLE_DRIVE_CLIENT_SECRET.trim()
+        if (clientId.isBlank()) {
+            throw IllegalStateException("Google Drive credentials are not configured in this build.")
         }
-
-        setupGoogleDriveService(accessToken, refreshToken)
+        return clientId to clientSecret
     }
 
-    /**
-     * Launches an Intent to open the user's default browser for Google Drive sign-in.
-     * The Intent carries the authorization URL, which prompts the user to sign in
-     * and grant the application permission to access their Google Drive account.
-     * @return An Intent configured to launch a browser for Google Drive OAuth sign-in.
-     */
     fun getSignInIntent(): Intent {
         val authorizationUrl = generateAuthorizationUrl()
-
         return Intent(Intent.ACTION_VIEW).apply {
             data = Uri.parse(authorizationUrl)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 
-    /**
-     * Generates the authorization URL required for the user to grant the application
-     * permission to access their Google Drive account.
-     * Sets the approval prompt to "force" to ensure that the user is always prompted to grant access,
-     * even if they have previously granted access.
-     * @return The authorization URL.
-     */
     private fun generateAuthorizationUrl(): String {
-        val jsonFactory: GsonFactory = GsonFactory.getDefaultInstance()
-        val secrets = try {
-            GoogleClientSecrets.load(
-                jsonFactory,
-                context.assets.open("client_secrets.json").reader(),
-            )
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR) { "Google Drive client_secrets.json not found in assets" }
-            throw Exception("Google Drive credentials not found. Please add client_secrets.json to assets.", e)
-        }
+        val (clientId, _) = resolveClientCredentials()
+        val redirectUri = startLoopbackCallbackServer()
 
-        val flow = GoogleAuthorizationCodeFlow.Builder(
-            NetHttpTransport(),
-            jsonFactory,
-            secrets,
-            listOf(DriveScopes.DRIVE_FILE, DriveScopes.DRIVE_APPDATA),
-        ).setAccessType("offline").build()
+        val state = randomUrlSafe(OAUTH_STATE_BYTES)
+        val codeVerifier = randomUrlSafe(PKCE_VERIFIER_BYTES)
+        val codeChallenge = pkceChallenge(codeVerifier)
 
-        // Bind this sign-in attempt to an unguessable single-use state value so that an
-        // authorization code handed to us by another app can be rejected in the callback.
-        val state = ByteArray(OAUTH_STATE_BYTES)
-            .also { SecureRandom().nextBytes(it) }
-            .let { Base64.encodeToString(it, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING) }
+        pendingAttempt = PendingSyncOAuth(
+            state = state,
+            codeVerifier = codeVerifier,
+            redirectUri = redirectUri,
+        )
         syncPreferences.googleDriveOAuthState().set(state)
         syncPreferences.googleDriveOAuthStateIssuedAt().set(System.currentTimeMillis())
 
-        return flow.newAuthorizationUrl()
-            .setRedirectUri(REDIRECT_URI)
-            .setApprovalPrompt("force")
-            .setState(state)
-            .build()
+        return buildString {
+            append(GOOGLE_AUTH_URL)
+            append("?client_id=").append(enc(clientId))
+            append("&redirect_uri=").append(enc(redirectUri))
+            append("&response_type=code")
+            append("&scope=").append(enc(SYNC_SCOPES))
+            append("&access_type=offline")
+            append("&prompt=consent")
+            append("&state=").append(enc(state))
+            append("&code_challenge=").append(enc(codeChallenge))
+            append("&code_challenge_method=S256")
+        }
     }
 
-    /**
-     * Validates and consumes the single-use `state` value issued by [generateAuthorizationUrl].
-     *
-     * The sign-in callback activity is exported, so any app on the device can send it an
-     * authorization code for an account it controls. Requiring the callback to echo the exact
-     * state value we issued, within [OAUTH_STATE_TTL_MS], and consuming it on first use prevents
-     * a code we did not initiate from being exchanged and silently linked.
-     *
-     * @return true when [candidate] matches the outstanding state value.
-     */
+    @Synchronized
+    private fun startLoopbackCallbackServer(): String {
+        stopCallbackServer()
+        val created = try {
+            SyncLoopbackServer(DEFAULT_LOOPBACK_PORT).also {
+                it.start(SOCKET_TIMEOUT_MS, false)
+            }
+        } catch (_: Exception) {
+            SyncLoopbackServer(0).also {
+                it.start(SOCKET_TIMEOUT_MS, false)
+            }
+        }
+        callbackServer = created
+        timeoutJob?.cancel()
+        timeoutJob = scope.launch {
+            delay(AUTO_SHUTDOWN_MS)
+            synchronized(this@GoogleDriveService) {
+                if (callbackServer === created) {
+                    stopCallbackServer()
+                }
+            }
+        }
+        return "http://$LOOPBACK_HOST:${created.listeningPort}/"
+    }
+
+    @Synchronized
+    private fun stopCallbackServer() {
+        timeoutJob?.cancel()
+        timeoutJob = null
+        runCatching { callbackServer?.stop() }
+        callbackServer = null
+    }
+
+    private fun scheduleServerShutdown(target: SyncLoopbackServer) {
+        scope.launch {
+            delay(POST_RESPONSE_SHUTDOWN_MS)
+            synchronized(this@GoogleDriveService) {
+                if (callbackServer === target) {
+                    stopCallbackServer()
+                }
+            }
+        }
+    }
+
     fun consumeOAuthState(candidate: String?): Boolean {
         val expected = syncPreferences.googleDriveOAuthState().get()
         val issuedAt = syncPreferences.googleDriveOAuthStateIssuedAt().get()
-
-        // Consume unconditionally: a state value must never be accepted twice.
         syncPreferences.googleDriveOAuthState().set("")
         syncPreferences.googleDriveOAuthStateIssuedAt().set(0L)
-
         if (expected.isEmpty() || candidate.isNullOrEmpty()) {
             return false
         }
-
         if (System.currentTimeMillis() - issuedAt > OAUTH_STATE_TTL_MS) {
             return false
         }
-
         return MessageDigest.isEqual(
             expected.toByteArray(Charsets.UTF_8),
             candidate.toByteArray(Charsets.UTF_8),
         )
     }
+
     internal suspend fun refreshToken() = withIOContext {
         val refreshToken = syncPreferences.googleDriveRefreshToken().get()
-
-        val jsonFactory: GsonFactory = GsonFactory.getDefaultInstance()
-        val secrets = try {
-            GoogleClientSecrets.load(
-                jsonFactory,
-                context.assets.open("client_secrets.json").reader(),
-            )
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR) { "Google Drive client_secrets.json not found in assets during refresh" }
-            return@withIOContext
+        if (refreshToken.isBlank()) {
+            throw IOException(context.stringResource(SYMR.strings.google_drive_not_signed_in))
         }
-
-        val credential = GoogleCredential.Builder()
-            .setJsonFactory(jsonFactory)
-            .setTransport(NetHttpTransport())
-            .setClientSecrets(secrets)
+        val (clientId, clientSecret) = resolveClientCredentials()
+        val form = FormBody.Builder()
+            .add("client_id", clientId)
+            .add("refresh_token", refreshToken)
+            .add("grant_type", "refresh_token")
+        if (clientSecret.isNotBlank()) {
+            form.add("client_secret", clientSecret)
+        }
+        val req = Request.Builder()
+            .url(GOOGLE_TOKEN_URL)
+            .post(form.build())
             .build()
-
-        if (refreshToken == "") {
-            throw Exception(context.stringResource(SYMR.strings.google_drive_not_signed_in))
-        }
-
-        credential.refreshToken = refreshToken
 
         try {
-            credential.refreshToken()
-            val newAccessToken = credential.accessToken
-            // Save the new access token
-            syncPreferences.googleDriveAccessToken().set(newAccessToken)
-            setupGoogleDriveService(newAccessToken, credential.refreshToken)
-        } catch (e: TokenResponseException) {
-            if (e.details.error == "invalid_grant") {
-                // The refresh token is invalid, prompt the user to sign in again
-                this@GoogleDriveService.logcat(LogPriority.ERROR, throwable = e) {
-                    "Refresh token is invalid, prompt user to sign in again"
+            networkHelper.client.newCall(req).execute().use { resp ->
+                val raw = resp.body.string()
+                val json = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+                if (!resp.isSuccessful) {
+                    val errorCode = json.optString("error")
+                    val errorDesc = json.optString("error_description").ifBlank { errorCode }
+                    if (errorCode == "invalid_grant") {
+                        this@GoogleDriveService.logcat(LogPriority.ERROR) {
+                            "Refresh token is invalid, prompt user to sign in again"
+                        }
+                    } else {
+                        this@GoogleDriveService.logcat(LogPriority.ERROR) {
+                            "Failed to refresh access token: $errorDesc"
+                        }
+                    }
+                    throw IOException(errorDesc.ifBlank { "HTTP ${resp.code}" })
                 }
-                throw e.message?.let { Exception(it, e) } ?: Exception("Unknown error", e)
-            } else {
-                // Token refresh failed; handle this situation
-                this@GoogleDriveService.logcat(LogPriority.ERROR) { "Failed to refresh access token ${e.message}" }
-                this@GoogleDriveService.logcat(LogPriority.ERROR) { "Google Drive sync will be disabled" }
-                throw e.message?.let { Exception(it, e) } ?: Exception("Unknown error", e)
+                val newAccessToken = json.optString("access_token")
+                if (newAccessToken.isBlank()) {
+                    throw IOException("Google did not return an access token")
+                }
+                syncPreferences.googleDriveAccessToken().set(newAccessToken)
+                val newRefreshToken = json.optString("refresh_token")
+                if (newRefreshToken.isNotBlank()) {
+                    syncPreferences.googleDriveRefreshToken().set(newRefreshToken)
+                }
             }
         } catch (e: IOException) {
-            // Token refresh failed; handle this situation
-            this@GoogleDriveService.logcat(LogPriority.ERROR, throwable = e) { "Failed to refresh access token" }
-            this@GoogleDriveService.logcat(LogPriority.ERROR) { "Google Drive sync will be disabled" }
-            throw e.message?.let { Exception(it, e) } ?: Exception("Unknown error", e)
+            this@GoogleDriveService.logcat(LogPriority.ERROR, throwable = e) {
+                "Failed to refresh access token"
+            }
+            throw e
         }
     }
 
-    /**
-     * Sets up the Google Drive service using the provided access token and refresh token.
-     * @param accessToken The access token obtained from the SyncPreferences.
-     * @param refreshToken The refresh token obtained from the SyncPreferences.
-     */
-    private fun setupGoogleDriveService(accessToken: String, refreshToken: String) {
-        val jsonFactory: GsonFactory = GsonFactory.getDefaultInstance()
-        val secrets = GoogleClientSecrets.load(
-            jsonFactory,
-            context.assets.open("client_secrets.json").reader(),
-        )
-
-        val credential = GoogleCredential.Builder()
-            .setJsonFactory(jsonFactory)
-            .setTransport(NetHttpTransport())
-            .setClientSecrets(secrets)
-            .build()
-
-        credential.accessToken = accessToken
-        credential.refreshToken = refreshToken
-
-        driveService = Drive.Builder(
-            NetHttpTransport(),
-            jsonFactory,
-            credential,
-        ).setApplicationName(context.stringResource(MR.strings.app_name))
-            .build()
-    }
-
-    /**
-     * Handles the authorization code returned after the user has granted the application permission to access their
-     * Google Drive account.
-     * It obtains the access token and refresh token using the authorization code, saves the tokens to the
-     * SyncPreferences, sets up the Google Drive service using the obtained tokens, and initializes the service.
-     * @param authorizationCode The authorization code obtained from the OAuthCallbackServer.
-     * @param activity The current activity.
-     * @param onSuccess A callback function to be called on successful authorization.
-     * @param onFailure A callback function to be called on authorization failure.
-     */
     fun handleAuthorizationCode(
         authorizationCode: String,
         activity: Activity,
         onSuccess: () -> Unit,
         onFailure: (String) -> Unit,
     ) {
-        val jsonFactory: GsonFactory = GsonFactory.getDefaultInstance()
-        val secrets = GoogleClientSecrets.load(
-            jsonFactory,
-            context.assets.open("client_secrets.json").reader(),
-        )
-
-        val tokenResponse: GoogleTokenResponse = GoogleAuthorizationCodeTokenRequest(
-            NetHttpTransport(),
-            jsonFactory,
-            secrets.installed.clientId,
-            secrets.installed.clientSecret,
-            authorizationCode,
-            REDIRECT_URI,
-        ).setGrantType("authorization_code").execute()
-
         try {
-            // Save the access token and refresh token
-            val accessToken = tokenResponse.accessToken
-            val refreshToken = tokenResponse.refreshToken
-
-            // Save the tokens to SyncPreferences
-            syncPreferences.googleDriveAccessToken().set(accessToken)
-            syncPreferences.googleDriveRefreshToken().set(refreshToken)
-
-            setupGoogleDriveService(accessToken, refreshToken)
-            initGoogleDriveService()
-
-            activity.runOnUiThread {
-                onSuccess()
-            }
+            val attempt = pendingAttempt
+            pendingAttempt = null
+            exchangeAuthorizationCode(
+                authorizationCode = authorizationCode,
+                redirectUri = attempt?.redirectUri.orEmpty(),
+                codeVerifier = attempt?.codeVerifier.orEmpty(),
+            )
+            activity.runOnUiThread { onSuccess() }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, throwable = e) { "Failed to handle authorization code" }
-            activity.runOnUiThread {
-                onFailure(e.localizedMessage ?: "Unknown error")
+            activity.runOnUiThread { onFailure(e.localizedMessage ?: "Unknown error") }
+        }
+    }
+
+    private fun exchangeAuthorizationCode(
+        authorizationCode: String,
+        redirectUri: String,
+        codeVerifier: String,
+    ) {
+        val (clientId, clientSecret) = resolveClientCredentials()
+        val form = FormBody.Builder()
+            .add("client_id", clientId)
+            .add("code", authorizationCode)
+            .add("grant_type", "authorization_code")
+        if (redirectUri.isNotBlank()) {
+            form.add("redirect_uri", redirectUri)
+        }
+        if (codeVerifier.isNotBlank()) {
+            form.add("code_verifier", codeVerifier)
+        }
+        if (clientSecret.isNotBlank()) {
+            form.add("client_secret", clientSecret)
+        }
+        val req = Request.Builder()
+            .url(GOOGLE_TOKEN_URL)
+            .post(form.build())
+            .build()
+
+        networkHelper.client.newCall(req).execute().use { resp ->
+            val raw = resp.body.string()
+            val json = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+            if (!resp.isSuccessful) {
+                val msg = json.optString("error_description")
+                    .ifBlank { json.optString("error") }
+                    .ifBlank { "HTTP ${resp.code}" }
+                throw IOException(msg)
+            }
+            val accessToken = json.optString("access_token")
+            if (accessToken.isBlank()) {
+                throw IOException("Google did not return an access token")
+            }
+            val refreshToken = json.optString("refresh_token")
+            syncPreferences.googleDriveAccessToken().set(accessToken)
+            if (refreshToken.isNotBlank()) {
+                syncPreferences.googleDriveRefreshToken().set(refreshToken)
+            }
+        }
+    }
+
+    private inner class SyncLoopbackServer(port: Int) : NanoHTTPD(LOOPBACK_HOST, port) {
+        @Suppress("ReturnCount")
+        override fun serve(session: IHTTPSession): Response {
+            val path = session.uri.orEmpty()
+            if (path == "/favicon.ico") {
+                return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "")
+            }
+            val params = session.parameters.mapValues { it.value.firstOrNull().orEmpty() }
+            val returnedError = params["error_description"]?.ifBlank { null } ?: params["error"]
+            val returnedCode = params["code"]
+            val returnedState = params["state"]
+            val attempt = pendingAttempt
+            pendingAttempt = null
+            scheduleServerShutdown(this)
+
+            if (!returnedError.isNullOrBlank()) {
+                return outcomeResponse(
+                    isSuccess = false,
+                    message = returnedError,
+                )
+            }
+            if (!consumeOAuthState(returnedState) || attempt == null || returnedCode.isNullOrBlank()) {
+                return outcomeResponse(
+                    isSuccess = false,
+                    message = "Invalid or expired sign-in attempt",
+                )
+            }
+            return try {
+                exchangeAuthorizationCode(
+                    authorizationCode = returnedCode,
+                    redirectUri = attempt.redirectUri,
+                    codeVerifier = attempt.codeVerifier,
+                )
+                outcomeResponse(
+                    isSuccess = true,
+                    message = "Google Drive Sync connected. Returning to Hikaru...",
+                )
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, throwable = e) { "Google Drive sync code exchange failed" }
+                outcomeResponse(
+                    isSuccess = false,
+                    message = e.message ?: "Sign-in failed",
+                )
+            }
+        }
+
+        private fun outcomeResponse(isSuccess: Boolean, message: String): Response {
+            val redirectUrl = if (isSuccess) {
+                "$DONE_DEEP_LINK?status=ok"
+            } else {
+                "$DONE_DEEP_LINK?status=error&error=${enc(message)}"
+            }
+            val safeTitle = if (isSuccess) "Connected to Google Drive" else "Google Drive sign-in failed"
+            val safeMsg = htmlEscape(message)
+            val badgeColor = if (isSuccess) "#16a34a" else "#dc2626"
+            val badgeText = if (isSuccess) "Success" else "Sign-in issue"
+            val html = """
+                <!doctype html>
+                <html lang="en">
+                <head>
+                  <meta charset="utf-8" />
+                  <meta name="viewport" content="width=device-width,initial-scale=1" />
+                  <title>$safeTitle</title>
+                  <style>
+                    body{font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#f1f3f8;
+                    display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;}
+                    .card{max-width:420px;width:100%;background:#1b1f27;border-radius:20px;padding:28px;
+                    text-align:center;box-shadow:0 16px 40px rgba(0,0,0,.45);}
+                    .pill{display:inline-block;padding:5px 12px;border-radius:999px;font-size:12px;
+                    font-weight:600;background:$badgeColor;color:#fff;margin-bottom:14px;}
+                    h2{margin:0 0 10px 0;font-size:20px;}
+                    p{margin:0 0 22px 0;color:#b2bac8;font-size:14px;line-height:1.5;}
+                    a.btn{display:inline-block;background:#3b82f6;color:#fff;text-decoration:none;
+                    padding:12px 22px;border-radius:12px;font-weight:600;font-size:14px;}
+                  </style>
+                </head>
+                <body>
+                  <div class="card">
+                    <div class="pill">$badgeText</div>
+                    <h2>$safeTitle</h2>
+                    <p>$safeMsg</p>
+                    <a class="btn" href="$redirectUrl">Return to Hikaru</a>
+                  </div>
+                  <script>
+                    setTimeout(function(){ window.location.replace("$redirectUrl"); }, 450);
+                  </script>
+                </body>
+                </html>
+            """.trimIndent()
+            return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html).apply {
+                addHeader("Cache-Control", "no-store")
+                addHeader("X-Content-Type-Options", "nosniff")
+            }
+        }
+    }
+
+    private fun randomUrlSafe(byteCount: Int): String {
+        val bytes = ByteArray(byteCount).also { secureRandom.nextBytes(it) }
+        return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    private fun pkceChallenge(verifier: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        return Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    private fun htmlEscape(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            when (ch) {
+                '&' -> append("&amp;")
+                '<' -> append("&lt;")
+                '>' -> append("&gt;")
+                '"' -> append("&quot;")
+                '\'' -> append("&#39;")
+                else -> append(ch)
             }
         }
     }

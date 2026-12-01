@@ -356,7 +356,7 @@ class CloudCatalogueSource(
         val scanned = CloudStorageClient.collectRecursiveMedia(
             context = appContext,
             provider = entry.provider,
-            rootFolderId = entry.folderId,
+            rootFolderId = CloudStorageClient.rootFolderId(entry.provider),
             maxDepth = MAX_SCAN_DEPTH,
             forceRefresh = force,
         ).getOrElse { err ->
@@ -774,7 +774,7 @@ class CloudCatalogueSource(
         private const val PREF_USE_ORIGINAL_FILENAME = "cloud_use_original_filename"
         private const val DEFAULT_QUALITY = "original"
         private const val PAGE_SIZE = 30
-        private const val MAX_SCAN_DEPTH = 3
+        private const val MAX_SCAN_DEPTH = 6
         private const val SCAN_TTL_MS = 180_000L
         private const val POSTER_CONCURRENCY = 4
         private const val POSTER_TIMEOUT_MS = 6_000L

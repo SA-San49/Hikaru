@@ -14,42 +14,33 @@ import uy.kohesive.injekt.api.get
 import java.io.IOException
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
-import java.util.ArrayDeque
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Unified cloud browsing, recursive media scanning (for Browse Extensions), and high-speed
- * 15 MB buffered streaming across Google Drive, Dropbox, MEGA, Microsoft OneDrive, and pCloud.
+ * Unified read-only client for folder browsing, recursive full-storage media scanning, and fast
+ * 15 MB buffered streaming across Google Drive, Dropbox, and MEGA.
+ * Only folders, video files, and image files are exposed.
  */
-@Suppress("TooManyFunctions", "LargeClass", "MagicNumber")
+@Suppress("MagicNumber", "TooManyFunctions")
 object CloudStorageClient {
     const val GOOGLE_DRIVE_ROOT = "root"
     const val GOOGLE_DRIVE_SHARED = "sharedWithMe"
-    const val ONEDRIVE_ROOT = "root"
-    const val ONEDRIVE_SHARED = "sharedWithMe"
 
-    private const val MAX_PAGES = 10
-    private const val MAX_SCAN_FOLDERS = 40
-    private const val GOOGLE_PAGE_SIZE = 200
-    private const val DROPBOX_PAGE_SIZE = 500
-    private const val ONEDRIVE_PAGE_SIZE = 200
-    private const val PCLOUD_DEFAULT_HOST = "api.pcloud.com"
     private const val GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
     private const val GOOGLE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
-    private const val GRAPH_BASE = "https://graph.microsoft.com/v1.0"
+    private const val GOOGLE_PAGE_SIZE = 200
+    private const val DROPBOX_PAGE_SIZE = 500
+    private const val MAX_PAGES = 10
+    private const val MAX_SCAN_FOLDERS = 120
 
-    private val DRIVE_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,256}$")
-    private val ONEDRIVE_ID_REGEX = Regex("^[A-Za-z0-9!._:-]{1,256}$")
+    private val DRIVE_ID_REGEX = Regex("^[A-Za-z0-9._-]{1,256}$")
 
     private val networkHelper: NetworkHelper by lazy { Injekt.get() }
-    private val jsonMediaType = "application/json".toMediaType()
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    @Volatile
-    private var cachedMegaSid: String = ""
-
-    @Volatile
-    private var cachedMegaTree: MegaApiClient.MegaTree? = null
+    private val megaTreeCache = ConcurrentHashMap<String, MegaApiClient.MegaTree>()
 
     data class ScannedMedia(
         val videos: List<CloudEntry>,
@@ -58,8 +49,7 @@ object CloudStorageClient {
 
     fun invalidateCache(provider: CloudProvider? = null) {
         if (provider == null || provider == CloudProvider.MEGA) {
-            cachedMegaSid = ""
-            cachedMegaTree = null
+            megaTreeCache.clear()
         }
     }
 
@@ -67,47 +57,48 @@ object CloudStorageClient {
         CloudProvider.GOOGLE_DRIVE -> GOOGLE_DRIVE_ROOT
         CloudProvider.DROPBOX -> ""
         CloudProvider.MEGA -> ""
-        CloudProvider.ONEDRIVE -> ONEDRIVE_ROOT
-        CloudProvider.PCLOUD -> "0"
     }
 
     suspend fun listFolder(
         context: Context,
         provider: CloudProvider,
-        folderId: String = rootFolderId(provider),
+        folderId: String,
         forceRefresh: Boolean = false,
     ): Result<List<CloudEntry>> = withContext(Dispatchers.IO) {
         runCatching {
             val saved = CloudStorageStore.sessionFor(context, provider)
                 ?: throw IOException("Not signed in to ${provider.displayName}")
             val session = CloudOAuthManager.refreshIfNeeded(context, saved)
-            when (provider) {
+            val raw = when (provider) {
                 CloudProvider.GOOGLE_DRIVE -> listGoogleDrive(session, folderId.ifBlank { GOOGLE_DRIVE_ROOT })
                 CloudProvider.DROPBOX -> listDropbox(session, folderId)
                 CloudProvider.MEGA -> listMega(session, folderId, forceRefresh)
-                CloudProvider.ONEDRIVE -> listOneDrive(session, folderId.ifBlank { ONEDRIVE_ROOT })
-                CloudProvider.PCLOUD -> listPcloud(session, folderId.ifBlank { "0" })
             }
+            raw.filter { it.isAllowedMedia }
         }
     }
 
     /**
-     * Breadth-first scan of a cloud folder (up to [maxDepth] levels deep) collecting
-     * videos and local cover images for Cloud Browse Extensions.
+     * Breadth-first scan of the full cloud storage (up to [maxDepth] levels deep) collecting
+     * only videos and local cover images for the provider's single Cloud Browse Extension.
      */
     suspend fun collectRecursiveMedia(
         context: Context,
         provider: CloudProvider,
         rootFolderId: String,
-        maxDepth: Int = 3,
+        maxDepth: Int = 6,
         forceRefresh: Boolean = false,
     ): Result<ScannedMedia> = withContext(Dispatchers.IO) {
         runCatching {
             val videos = ArrayList<CloudEntry>()
             val images = ArrayList<CloudEntry>()
+            val seenEntryIds = HashSet<String>()
             val visited = HashSet<String>()
             val queue = ArrayDeque<Triple<String, Int, String>>()
             queue.add(Triple(rootFolderId, 0, ""))
+            if (provider == CloudProvider.GOOGLE_DRIVE && rootFolderId == GOOGLE_DRIVE_ROOT) {
+                queue.add(Triple(GOOGLE_DRIVE_SHARED, 0, "Shared with me"))
+            }
             var scannedFolders = 0
 
             while (queue.isNotEmpty() && scannedFolders < MAX_SCAN_FOLDERS) {
@@ -134,8 +125,12 @@ object CloudStorageClient {
                                 queue.add(Triple(entry.id, depth + 1, entry.name))
                             }
                         }
-                        entry.isVideo -> videos.add(tagged)
-                        entry.isImage -> images.add(tagged)
+                        entry.isVideo -> {
+                            if (seenEntryIds.add(entry.id)) videos.add(tagged)
+                        }
+                        entry.isImage -> {
+                            if (seenEntryIds.add(entry.id)) images.add(tagged)
+                        }
                     }
                 }
             }
@@ -156,8 +151,6 @@ object CloudStorageClient {
                 CloudProvider.GOOGLE_DRIVE -> resolveGoogleDriveStream(session, entry)
                 CloudProvider.DROPBOX -> resolveDropboxStream(session, entry)
                 CloudProvider.MEGA -> MegaApiClient.resolveStream(session, entry).getOrThrow()
-                CloudProvider.ONEDRIVE -> resolveOneDriveStream(session, entry)
-                CloudProvider.PCLOUD -> resolvePcloudStream(session, entry)
             }
         }
     }
@@ -346,115 +339,6 @@ object CloudStorageClient {
     }
 
     // -----------------------------------------------------------------------
-    // Microsoft OneDrive (rclone-aligned: Graph API v1.0, Shared with me, nextLink)
-    // -----------------------------------------------------------------------
-
-    private fun listOneDrive(session: CloudSession, folderId: String): List<CloudEntry> {
-        val entries = ArrayList<CloudEntry>()
-        var nextUrl: String = when {
-            folderId == ONEDRIVE_ROOT ->
-                "$GRAPH_BASE/me/drive/root/children?\$top=$ONEDRIVE_PAGE_SIZE"
-            folderId == ONEDRIVE_SHARED ->
-                "$GRAPH_BASE/me/drive/sharedWithMe?\$top=$ONEDRIVE_PAGE_SIZE"
-            folderId.contains(':') -> {
-                require(ONEDRIVE_ID_REGEX.matches(folderId)) { "Invalid OneDrive item ID" }
-                val (driveId, itemId) = folderId.split(':', limit = 2)
-                "$GRAPH_BASE/drives/${enc(driveId)}/items/${enc(itemId)}/children?\$top=$ONEDRIVE_PAGE_SIZE"
-            }
-            else -> {
-                require(ONEDRIVE_ID_REGEX.matches(folderId)) { "Invalid OneDrive folder ID" }
-                "$GRAPH_BASE/me/drive/items/${enc(folderId)}/children?\$top=$ONEDRIVE_PAGE_SIZE"
-            }
-        }
-
-        for (page in 0 until MAX_PAGES) {
-            if (nextUrl.isBlank()) break
-            require(nextUrl.startsWith("https://graph.microsoft.com/", ignoreCase = true)) {
-                "Unexpected OneDrive pagination host"
-            }
-            val req = Request.Builder()
-                .url(nextUrl)
-                .header("Authorization", "Bearer ${session.accessToken}")
-                .build()
-            networkHelper.client.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (resp.code == 401) throw IOException("OneDrive session expired — please sign in again")
-                if (!resp.isSuccessful) {
-                    val msg = runCatching {
-                        JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
-                    }.getOrDefault("")
-                    throw IOException(msg.ifBlank { "OneDrive error (HTTP ${resp.code})" })
-                }
-                val root = JSONObject(raw)
-                val values = root.optJSONArray("value") ?: JSONArray()
-                for (i in 0 until values.length()) {
-                    val item = values.optJSONObject(i) ?: continue
-                    val remote = item.optJSONObject("remoteItem")
-                    val effectiveObj = remote ?: item
-                    val isFolder = effectiveObj.has("folder") || item.has("folder")
-                    val rawId = effectiveObj.optString("id").ifBlank { item.optString("id") }
-                    val remoteDriveId = remote?.optJSONObject("parentReference")?.optString("driveId").orEmpty()
-                    val fullId = if (remoteDriveId.isNotBlank()) "$remoteDriveId:$rawId" else rawId
-                    val name = item.optString("name").ifBlank { effectiveObj.optString("name") }
-                    val mime = effectiveObj.optJSONObject("file")?.optString("mimeType").orEmpty()
-                        .ifBlank { if (isFolder) "" else guessMime(name) }
-                    entries.add(
-                        CloudEntry(
-                            id = fullId,
-                            name = name,
-                            isFolder = isFolder,
-                            sizeBytes = effectiveObj.optLong("size", item.optLong("size", 0L)),
-                            mimeType = mime,
-                            modifiedAtMs = parseIso8601(item.optString("lastModifiedDateTime")),
-                            downloadHint = item.optString("@microsoft.graph.downloadUrl"),
-                        ),
-                    )
-                }
-                nextUrl = root.optString("@odata.nextLink")
-            }
-        }
-        entries.sortWith(compareBy<CloudEntry> { !it.isFolder }.thenBy { it.name.lowercase() })
-        return entries
-    }
-
-    private fun resolveOneDriveStream(session: CloudSession, entry: CloudEntry): CloudStreamTarget {
-        require(ONEDRIVE_ID_REGEX.matches(entry.id)) { "Invalid OneDrive file ID" }
-        val itemEndpoint = if (entry.id.contains(':')) {
-            val (driveId, itemId) = entry.id.split(':', limit = 2)
-            "$GRAPH_BASE/drives/${enc(driveId)}/items/${enc(itemId)}"
-        } else {
-            "$GRAPH_BASE/me/drive/items/${enc(entry.id)}"
-        }
-        // Fetch a fresh pre-authenticated Graph downloadUrl (valid ~1 hour on Microsoft CDN).
-        val freshDownloadUrl = runCatching {
-            val req = Request.Builder()
-                .url(itemEndpoint)
-                .header("Authorization", "Bearer ${session.accessToken}")
-                .build()
-            networkHelper.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching ""
-                JSONObject(resp.body?.string().orEmpty()).optString("@microsoft.graph.downloadUrl")
-            }
-        }.getOrDefault("").ifBlank { entry.downloadHint }
-
-        val proxyUrl = if (freshDownloadUrl.startsWith("https://", ignoreCase = true)) {
-            CloudStreamProxy.registerHttpStream(
-                remoteUrl = freshDownloadUrl,
-                totalSize = entry.sizeBytes,
-                mimeType = entry.mimeType.ifBlank { guessMime(entry.name) },
-            )
-        } else {
-            CloudStreamProxy.registerHttpStream(
-                remoteUrl = "$itemEndpoint/content",
-                headers = mapOf("Authorization" to "Bearer ${session.accessToken}"),
-                totalSize = entry.sizeBytes,
-                mimeType = entry.mimeType.ifBlank { guessMime(entry.name) },
-            )
-        }
-        return CloudStreamTarget(url = proxyUrl, fileName = entry.name, sizeBytes = entry.sizeBytes)
-    }
-
-    // -----------------------------------------------------------------------
     // MEGA
     // -----------------------------------------------------------------------
 
@@ -463,123 +347,39 @@ object CloudStorageClient {
         folderId: String,
         forceRefresh: Boolean,
     ): List<CloudEntry> {
-        val tree = if (!forceRefresh && cachedMegaSid == session.accessToken && cachedMegaTree != null) {
-            cachedMegaTree!!
+        val cacheKey = session.accessToken
+        val tree = if (!forceRefresh) {
+            megaTreeCache[cacheKey]
         } else {
-            MegaApiClient.loadTree(session).getOrThrow().also {
-                cachedMegaSid = session.accessToken
-                cachedMegaTree = it
-            }
+            null
+        } ?: MegaApiClient.fetchTree(session).getOrThrow().also {
+            megaTreeCache[cacheKey] = it
         }
         val targetParent = folderId.ifBlank { tree.rootId }
         return tree.byParent[targetParent].orEmpty()
     }
 
-    // -----------------------------------------------------------------------
-    // pCloud
-    // -----------------------------------------------------------------------
-
-    private fun safePcloudHost(session: CloudSession): String {
-        val candidate = session.apiHost.trim().lowercase()
-        return if (candidate.isNotBlank() && CloudOAuthManager.isValidPcloudHost(candidate)) {
-            candidate
-        } else {
-            PCLOUD_DEFAULT_HOST
-        }
-    }
-
-    private fun listPcloud(session: CloudSession, folderId: String): List<CloudEntry> {
-        val host = safePcloudHost(session)
-        val fid = folderId.toLongOrNull() ?: 0L
-        val req = Request.Builder()
-            .url("https://$host/listfolder?folderid=$fid")
-            .header("Authorization", "Bearer ${session.accessToken}")
-            .build()
-        networkHelper.client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw IOException("pCloud HTTP ${resp.code}")
-            val root = JSONObject(raw)
-            val resultCode = root.optInt("result", -1)
-            if (resultCode != 0) {
-                throw IOException(pcloudErrorMessage(resultCode, root.optString("error")))
-            }
-            val contents = root.optJSONObject("metadata")?.optJSONArray("contents") ?: JSONArray()
-            val out = ArrayList<CloudEntry>(contents.length())
-            for (i in 0 until contents.length()) {
-                val item = contents.optJSONObject(i) ?: continue
-                val isFolder = item.optBoolean("isfolder", false)
-                val id = if (isFolder) {
-                    item.optLong("folderid", 0L).toString()
-                } else {
-                    item.optLong("fileid", 0L).toString()
-                }
-                val name = item.optString("name")
-                out.add(
-                    CloudEntry(
-                        id = id,
-                        name = name,
-                        isFolder = isFolder,
-                        sizeBytes = item.optLong("size", 0L),
-                        mimeType = item.optString("contenttype").ifBlank { if (isFolder) "" else guessMime(name) },
-                        path = item.optString("path"),
-                    ),
-                )
-            }
-            out.sortWith(compareBy<CloudEntry> { !it.isFolder }.thenBy { it.name.lowercase() })
-            return out
-        }
-    }
-
-    private fun resolvePcloudStream(session: CloudSession, entry: CloudEntry): CloudStreamTarget {
-        val host = safePcloudHost(session)
-        val fileId = entry.id.toLongOrNull() ?: throw IOException("Invalid pCloud file ID")
-        val req = Request.Builder()
-            .url("https://$host/getfilelink?fileid=$fileId")
-            .header("Authorization", "Bearer ${session.accessToken}")
-            .build()
-        networkHelper.client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw IOException("pCloud HTTP ${resp.code}")
-            val root = JSONObject(raw)
-            val resultCode = root.optInt("result", -1)
-            if (resultCode != 0) {
-                throw IOException(pcloudErrorMessage(resultCode, root.optString("error")))
-            }
-            val hosts = root.optJSONArray("hosts")
-            val cdnHost = hosts?.optString(0).orEmpty().trim()
-            val path = root.optString("path")
-            require(cdnHost.isNotBlank() && path.isNotBlank()) { "pCloud did not return a stream link" }
-            require(CloudOAuthManager.isValidPcloudHost(cdnHost)) { "Unexpected pCloud media host" }
-            val proxyUrl = CloudStreamProxy.registerHttpStream(
-                remoteUrl = "https://$cdnHost$path",
-                totalSize = entry.sizeBytes,
-                mimeType = entry.mimeType.ifBlank { guessMime(entry.name) },
-            )
-            return CloudStreamTarget(url = proxyUrl, fileName = entry.name, sizeBytes = entry.sizeBytes)
-        }
-    }
-
-    private fun pcloudErrorMessage(code: Int, fallback: String): String = when (code) {
-        1000, 2000 -> "pCloud session expired — please sign in again"
-        2003 -> "Access denied by pCloud"
-        2005, 2009 -> "Folder or file not found on pCloud"
-        else -> fallback.ifBlank { "pCloud error ($code)" }
-    }
-
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     private fun guessMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+        "mp4", "m4v" -> "video/mp4"
         "mkv" -> "video/x-matroska"
         "webm" -> "video/webm"
         "mov" -> "video/quicktime"
         "avi" -> "video/x-msvideo"
+        "ts" -> "video/mp2t"
+        "flv" -> "video/x-flv"
+        "wmv" -> "video/x-ms-wmv"
+        "3gp" -> "video/3gpp"
+        "mpg", "mpeg" -> "video/mpeg"
         "jpg", "jpeg" -> "image/jpeg"
         "png" -> "image/png"
         "webp" -> "image/webp"
         "gif" -> "image/gif"
-        "mp3" -> "audio/mpeg"
-        "flac" -> "audio/flac"
-        else -> "video/mp4"
+        "bmp" -> "image/bmp"
+        "avif" -> "image/avif"
+        "heic" -> "image/heic"
+        else -> "application/octet-stream"
     }
 
     private fun parseIso8601(raw: String): Long {
