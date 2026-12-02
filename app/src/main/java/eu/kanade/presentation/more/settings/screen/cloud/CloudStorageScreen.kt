@@ -3,9 +3,9 @@ package eu.kanade.presentation.more.settings.screen.cloud
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -82,16 +82,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -620,7 +612,7 @@ internal fun CloudProviderBadge(
     }
 }
 
-@Suppress("MagicNumber", "LongMethod")
+@Suppress("MagicNumber")
 @Composable
 internal fun GlowingExtensionToggleIcon(
     inBrowse: Boolean,
@@ -630,188 +622,91 @@ internal fun GlowingExtensionToggleIcon(
     buttonSize: Dp = 36.dp,
 ) {
     val primary = MaterialTheme.colorScheme.primary
-    val tertiary = MaterialTheme.colorScheme.tertiary
-    val secondary = MaterialTheme.colorScheme.secondary
-    val brightHighlight = lerp(primary, Color.White, 0.52f)
     val cornerRadius = buttonSize * 0.30f
 
-    val infiniteTransition = rememberInfiniteTransition(label = "ext_aurora")
-    val orbitAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "ext_orbit",
-    )
-    val rippleProgress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "ext_ripple",
-    )
-    val shimmerProgress by infiniteTransition.animateFloat(
-        initialValue = -0.6f,
-        targetValue = 1.6f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "ext_shimmer",
-    )
-    val breatheScale by infiniteTransition.animateFloat(
-        initialValue = 0.96f,
-        targetValue = 1.06f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "ext_breathe",
-    )
+    val glowAlpha by if (inBrowse) {
+        val infiniteTransition = rememberInfiniteTransition(label = "ext_glow")
+        infiniteTransition.animateFloat(
+            initialValue = 0.28f,
+            targetValue = 0.52f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1800, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "ext_glow_alpha",
+        )
+    } else {
+        animateFloatAsState(
+            targetValue = 0f,
+            animationSpec = tween(durationMillis = 220),
+            label = "ext_glow_off",
+        )
+    }
 
     val containerColor by animateColorAsState(
         targetValue = if (inBrowse) {
-            primary.copy(alpha = 0.22f)
+            primary.copy(alpha = 0.16f)
         } else {
-            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
+            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.50f)
         },
-        animationSpec = tween(durationMillis = 240),
+        animationSpec = tween(durationMillis = 220),
         label = "ext_bg",
     )
-    val inactiveBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.36f)
+    val borderColor by animateColorAsState(
+        targetValue = if (inBrowse) {
+            primary.copy(alpha = 0.78f)
+        } else {
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+        },
+        animationSpec = tween(durationMillis = 220),
+        label = "ext_border",
+    )
     val iconTint by animateColorAsState(
-        targetValue = if (inBrowse) brightHighlight else MaterialTheme.colorScheme.onSurfaceVariant,
-        animationSpec = tween(durationMillis = 240),
+        targetValue = if (inBrowse) primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        animationSpec = tween(durationMillis = 220),
         label = "ext_tint",
     )
 
-    val haloContainerSize = buttonSize + 12.dp
     Box(
         modifier = modifier
-            .size(haloContainerSize)
+            .size(buttonSize + 10.dp)
             .drawBehind {
-                if (inBrowse) {
-                    val glowRadius = size.minDimension * (0.56f + 0.14f * (breatheScale - 0.96f) / 0.10f)
-                    // Layer 1: Multi-tone breathing theme aura
+                if (glowAlpha > 0.01f) {
+                    val radius = size.minDimension * 0.62f
                     drawCircle(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                primary.copy(alpha = 0.52f),
-                                tertiary.copy(alpha = 0.26f),
+                                primary.copy(alpha = glowAlpha),
+                                primary.copy(alpha = glowAlpha * 0.30f),
                                 Color.Transparent,
                             ),
                             center = center,
-                            radius = glowRadius,
+                            radius = radius,
                         ),
-                        radius = glowRadius,
+                        radius = radius,
                         center = center,
                     )
-                    // Layer 2: Expanding resonance pulse wave
-                    val tilePx = buttonSize.toPx()
-                    val expandPx = rippleProgress * (size.minDimension - tilePx) * 0.85f
-                    val ringSide = tilePx + expandPx
-                    val ringOffset = (size.minDimension - ringSide) / 2f
-                    val ringCorner = cornerRadius.toPx() + expandPx * 0.28f
-                    val ringAlpha = (1f - rippleProgress) * (1f - rippleProgress) * 0.72f
-                    if (ringAlpha > 0.02f) {
-                        drawRoundRect(
-                            color = lerp(primary, tertiary, rippleProgress).copy(alpha = ringAlpha),
-                            topLeft = Offset(ringOffset, ringOffset),
-                            size = Size(ringSide, ringSide),
-                            cornerRadius = CornerRadius(ringCorner, ringCorner),
-                            style = Stroke(width = (1.6f * (1f - rippleProgress * 0.5f)).dp.toPx()),
-                        )
-                    }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        Box(
+        Surface(
             modifier = Modifier
                 .size(buttonSize)
                 .clip(RoundedCornerShape(cornerRadius))
-                .clickable(onClick = onClick)
-                .drawWithContent {
-                    val cr = cornerRadius.toPx()
-                    // Base tile fill
-                    drawRoundRect(
-                        color = containerColor,
-                        cornerRadius = CornerRadius(cr, cr),
-                    )
-                    if (inBrowse) {
-                        // Diagonal glossy light sheen sweep across tile face
-                        val sx = size.width * shimmerProgress
-                        drawRoundRect(
-                            brush = Brush.linearGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    brightHighlight.copy(alpha = 0.34f),
-                                    Color.Transparent,
-                                ),
-                                start = Offset(sx - size.width * 0.55f, 0f),
-                                end = Offset(sx, size.height),
-                            ),
-                            cornerRadius = CornerRadius(cr, cr),
-                        )
-                    }
-                    drawContent()
-                    // Border: rotating prismatic aurora ring when active, clean hairline when inactive
-                    val strokePx = (if (inBrowse) 1.75.dp else 0.8.dp).toPx()
-                    val inset = strokePx / 2f
-                    if (inBrowse) {
-                        rotate(degrees = orbitAngle, pivot = center) {
-                            drawRoundRect(
-                                brush = Brush.sweepGradient(
-                                    colors = listOf(
-                                        primary,
-                                        tertiary,
-                                        brightHighlight,
-                                        secondary,
-                                        primary,
-                                    ),
-                                    center = center,
-                                ),
-                                topLeft = Offset(inset, inset),
-                                size = Size(size.width - strokePx, size.height - strokePx),
-                                cornerRadius = CornerRadius(cr, cr),
-                                style = Stroke(width = strokePx),
-                            )
-                        }
-                        // Twinkling spark accent dot in top-right corner
-                        val sparkAlpha = 0.55f + 0.45f * ((breatheScale - 0.96f) / 0.10f).coerceIn(0f, 1f)
-                        drawCircle(
-                            color = brightHighlight.copy(alpha = sparkAlpha),
-                            radius = 2.1.dp.toPx(),
-                            center = Offset(size.width - 5.5.dp.toPx(), 5.5.dp.toPx()),
-                        )
-                    } else {
-                        drawRoundRect(
-                            color = inactiveBorder,
-                            topLeft = Offset(inset, inset),
-                            size = Size(size.width - strokePx, size.height - strokePx),
-                            cornerRadius = CornerRadius(cr, cr),
-                            style = Stroke(width = strokePx),
-                        )
-                    }
-                },
-            contentAlignment = Alignment.Center,
+                .clickable(onClick = onClick),
+            shape = RoundedCornerShape(cornerRadius),
+            color = containerColor,
+            border = BorderStroke(if (inBrowse) 1.2.dp else 0.75.dp, borderColor),
         ) {
-            Icon(
-                imageVector = if (inBrowse) Icons.Filled.Extension else Icons.Outlined.Extension,
-                contentDescription = contentDescription,
-                tint = iconTint,
-                modifier = Modifier
-                    .size(buttonSize * 0.56f)
-                    .graphicsLayer {
-                        val sc = if (inBrowse) breatheScale else 1f
-                        scaleX = sc
-                        scaleY = sc
-                    },
-            )
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (inBrowse) Icons.Filled.Extension else Icons.Outlined.Extension,
+                    contentDescription = contentDescription,
+                    tint = iconTint,
+                    modifier = Modifier.size(buttonSize * 0.56f),
+                )
+            }
         }
     }
 }
