@@ -3,6 +3,7 @@ package eu.kanade.presentation.more.settings.screen.cloud
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -81,8 +82,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -611,100 +620,198 @@ internal fun CloudProviderBadge(
     }
 }
 
-@Suppress("MagicNumber")
+@Suppress("MagicNumber", "LongMethod")
 @Composable
-private fun CloudExtensionToggleIcon(
+internal fun GlowingExtensionToggleIcon(
     inBrowse: Boolean,
-    glowColor: Color,
-    providerName: String,
+    contentDescription: String,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    buttonSize: Dp = 36.dp,
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "cloud_ext_glow")
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.34f,
-        targetValue = 0.72f,
+    val primary = MaterialTheme.colorScheme.primary
+    val tertiary = MaterialTheme.colorScheme.tertiary
+    val secondary = MaterialTheme.colorScheme.secondary
+    val brightHighlight = lerp(primary, Color.White, 0.52f)
+    val cornerRadius = buttonSize * 0.30f
+
+    val infiniteTransition = rememberInfiniteTransition(label = "ext_aurora")
+    val orbitAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1600, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 2800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "ext_orbit",
+    )
+    val rippleProgress by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "ext_ripple",
+    )
+    val shimmerProgress by infiniteTransition.animateFloat(
+        initialValue = -0.6f,
+        targetValue = 1.6f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "ext_shimmer",
+    )
+    val breatheScale by infiniteTransition.animateFloat(
+        initialValue = 0.96f,
+        targetValue = 1.06f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse,
         ),
-        label = "cloud_ext_pulse",
-    )
-    val containerColor by animateColorAsState(
-        targetValue = if (inBrowse) {
-            glowColor.copy(alpha = 0.22f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
-        },
-        animationSpec = tween(durationMillis = 260),
-        label = "cloud_ext_bg",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (inBrowse) {
-            glowColor.copy(alpha = 0.85f)
-        } else {
-            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.38f)
-        },
-        animationSpec = tween(durationMillis = 260),
-        label = "cloud_ext_border",
-    )
-    val iconTint by animateColorAsState(
-        targetValue = if (inBrowse) {
-            glowColor
-        } else {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        },
-        animationSpec = tween(durationMillis = 260),
-        label = "cloud_ext_tint",
+        label = "ext_breathe",
     )
 
+    val containerColor by animateColorAsState(
+        targetValue = if (inBrowse) {
+            primary.copy(alpha = 0.22f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
+        },
+        animationSpec = tween(durationMillis = 240),
+        label = "ext_bg",
+    )
+    val inactiveBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.36f)
+    val iconTint by animateColorAsState(
+        targetValue = if (inBrowse) brightHighlight else MaterialTheme.colorScheme.onSurfaceVariant,
+        animationSpec = tween(durationMillis = 240),
+        label = "ext_tint",
+    )
+
+    val haloContainerSize = buttonSize + 12.dp
     Box(
-        modifier = Modifier
-            .size(48.dp)
+        modifier = modifier
+            .size(haloContainerSize)
             .drawBehind {
                 if (inBrowse) {
-                    val radius = size.minDimension * 0.68f
+                    val glowRadius = size.minDimension * (0.56f + 0.14f * (breatheScale - 0.96f) / 0.10f)
+                    // Layer 1: Multi-tone breathing theme aura
                     drawCircle(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                glowColor.copy(alpha = pulseAlpha),
-                                glowColor.copy(alpha = pulseAlpha * 0.36f),
+                                primary.copy(alpha = 0.52f),
+                                tertiary.copy(alpha = 0.26f),
                                 Color.Transparent,
                             ),
                             center = center,
-                            radius = radius,
+                            radius = glowRadius,
                         ),
-                        radius = radius,
+                        radius = glowRadius,
                         center = center,
                     )
+                    // Layer 2: Expanding resonance pulse wave
+                    val tilePx = buttonSize.toPx()
+                    val expandPx = rippleProgress * (size.minDimension - tilePx) * 0.85f
+                    val ringSide = tilePx + expandPx
+                    val ringOffset = (size.minDimension - ringSide) / 2f
+                    val ringCorner = cornerRadius.toPx() + expandPx * 0.28f
+                    val ringAlpha = (1f - rippleProgress) * (1f - rippleProgress) * 0.72f
+                    if (ringAlpha > 0.02f) {
+                        drawRoundRect(
+                            color = lerp(primary, tertiary, rippleProgress).copy(alpha = ringAlpha),
+                            topLeft = Offset(ringOffset, ringOffset),
+                            size = Size(ringSide, ringSide),
+                            cornerRadius = CornerRadius(ringCorner, ringCorner),
+                            style = Stroke(width = (1.6f * (1f - rippleProgress * 0.5f)).dp.toPx()),
+                        )
+                    }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
+        Box(
             modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .clickable(onClick = onClick),
-            shape = RoundedCornerShape(11.dp),
-            color = containerColor,
-            border = BorderStroke(if (inBrowse) 1.25.dp else 0.75.dp, borderColor),
+                .size(buttonSize)
+                .clip(RoundedCornerShape(cornerRadius))
+                .clickable(onClick = onClick)
+                .drawWithContent {
+                    val cr = cornerRadius.toPx()
+                    // Base tile fill
+                    drawRoundRect(
+                        color = containerColor,
+                        cornerRadius = CornerRadius(cr, cr),
+                    )
+                    if (inBrowse) {
+                        // Diagonal glossy light sheen sweep across tile face
+                        val sx = size.width * shimmerProgress
+                        drawRoundRect(
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    brightHighlight.copy(alpha = 0.34f),
+                                    Color.Transparent,
+                                ),
+                                start = Offset(sx - size.width * 0.55f, 0f),
+                                end = Offset(sx, size.height),
+                            ),
+                            cornerRadius = CornerRadius(cr, cr),
+                        )
+                    }
+                    drawContent()
+                    // Border: rotating prismatic aurora ring when active, clean hairline when inactive
+                    val strokePx = (if (inBrowse) 1.75.dp else 0.8.dp).toPx()
+                    val inset = strokePx / 2f
+                    if (inBrowse) {
+                        rotate(degrees = orbitAngle, pivot = center) {
+                            drawRoundRect(
+                                brush = Brush.sweepGradient(
+                                    colors = listOf(
+                                        primary,
+                                        tertiary,
+                                        brightHighlight,
+                                        secondary,
+                                        primary,
+                                    ),
+                                    center = center,
+                                ),
+                                topLeft = Offset(inset, inset),
+                                size = Size(size.width - strokePx, size.height - strokePx),
+                                cornerRadius = CornerRadius(cr, cr),
+                                style = Stroke(width = strokePx),
+                            )
+                        }
+                        // Twinkling spark accent dot in top-right corner
+                        val sparkAlpha = 0.55f + 0.45f * ((breatheScale - 0.96f) / 0.10f).coerceIn(0f, 1f)
+                        drawCircle(
+                            color = brightHighlight.copy(alpha = sparkAlpha),
+                            radius = 2.1.dp.toPx(),
+                            center = Offset(size.width - 5.5.dp.toPx(), 5.5.dp.toPx()),
+                        )
+                    } else {
+                        drawRoundRect(
+                            color = inactiveBorder,
+                            topLeft = Offset(inset, inset),
+                            size = Size(size.width - strokePx, size.height - strokePx),
+                            cornerRadius = CornerRadius(cr, cr),
+                            style = Stroke(width = strokePx),
+                        )
+                    }
+                },
+            contentAlignment = Alignment.Center,
         ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = if (inBrowse) {
-                        Icons.Filled.Extension
-                    } else {
-                        Icons.Outlined.Extension
+            Icon(
+                imageVector = if (inBrowse) Icons.Filled.Extension else Icons.Outlined.Extension,
+                contentDescription = contentDescription,
+                tint = iconTint,
+                modifier = Modifier
+                    .size(buttonSize * 0.56f)
+                    .graphicsLayer {
+                        val sc = if (inBrowse) breatheScale else 1f
+                        scaleX = sc
+                        scaleY = sc
                     },
-                    contentDescription = if (inBrowse) {
-                        "Remove $providerName from Browse extensions"
-                    } else {
-                        "Add $providerName to Browse extensions"
-                    },
-                    tint = iconTint,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
+            )
         }
     }
 }
@@ -1087,7 +1194,7 @@ private fun CloudBrowserContent(
     onDownloadOrDeleteEntry: (CloudEntry) -> Unit,
     onRetry: () -> Unit,
 ) {
-    val brandColor = Color(provider.brandColorHex)
+    val themeAccent = MaterialTheme.colorScheme.primary
     val filtered = remember(entries, searchQuery) {
         val q = searchQuery.trim()
         if (q.isBlank()) entries else entries.filter { it.name.contains(q, ignoreCase = true) }
@@ -1134,10 +1241,13 @@ private fun CloudBrowserContent(
                             )
                         }
                     }
-                    CloudExtensionToggleIcon(
+                    GlowingExtensionToggleIcon(
                         inBrowse = inBrowse,
-                        glowColor = brandColor,
-                        providerName = provider.displayName,
+                        contentDescription = if (inBrowse) {
+                            "Remove ${provider.displayName} from Browse extensions"
+                        } else {
+                            "Add ${provider.displayName} to Browse extensions"
+                        },
                         onClick = onToggleBrowse,
                     )
                 }
@@ -1150,8 +1260,8 @@ private fun CloudBrowserContent(
                             .fillMaxWidth()
                             .height(4.dp)
                             .clip(CircleShape),
-                        color = brandColor,
-                        trackColor = brandColor.copy(alpha = 0.16f),
+                        color = themeAccent,
+                        trackColor = themeAccent.copy(alpha = 0.16f),
                     )
                 }
             }
@@ -1189,7 +1299,7 @@ private fun CloudBrowserContent(
                 val isLast = idx == pathStack.lastIndex
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = if (isLast) brandColor.copy(alpha = 0.16f) else Color.Transparent,
+                    color = if (isLast) themeAccent.copy(alpha = 0.16f) else Color.Transparent,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable(enabled = !isLast) { onSelectCrumb(idx) },
@@ -1198,7 +1308,7 @@ private fun CloudBrowserContent(
                         text = crumb.name,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isLast) brandColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (isLast) themeAccent else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
@@ -1237,7 +1347,7 @@ private fun CloudBrowserContent(
         when {
             isLoading -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = brandColor)
+                    CircularProgressIndicator(color = themeAccent)
                 }
             }
             errorMessage != null -> {
@@ -1289,7 +1399,7 @@ private fun CloudBrowserContent(
                         val dlState = downloadStates[dlKey]
                         CloudEntryRow(
                             entry = entry,
-                            brandColor = brandColor,
+                            themeAccent = themeAccent,
                             isOpening = openingEntryId == entry.id,
                             downloadState = dlState,
                             selectionMode = selectedIds.isNotEmpty(),
@@ -1318,7 +1428,7 @@ private fun CloudBrowserContent(
 @Composable
 private fun CloudEntryRow(
     entry: CloudEntry,
-    brandColor: Color,
+    themeAccent: Color,
     isOpening: Boolean,
     downloadState: CloudVideoDownloader.DownloadItemState?,
     selectionMode: Boolean,
@@ -1333,7 +1443,7 @@ private fun CloudEntryRow(
         else -> Icons.Outlined.Image
     }
     val iconTint = when {
-        entry.isFolder -> brandColor
+        entry.isFolder -> themeAccent
         entry.isVideo -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.tertiary
     }

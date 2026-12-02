@@ -200,6 +200,8 @@ object Td {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val started = AtomicBoolean(false)
     private val restartWanted = AtomicBoolean(false)
+    private val resetAuthWanted = AtomicBoolean(false)
+    private val pendingQrWanted = AtomicBoolean(false)
 
     @Volatile
     private var appContext: Context? = null
@@ -240,6 +242,9 @@ object Td {
 
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
+
+    private val _requestingQr = MutableStateFlow(false)
+    val requestingQr: StateFlow<Boolean> = _requestingQr.asStateFlow()
 
     private val _sentTo = MutableStateFlow("")
     val sentTo: StateFlow<String> = _sentTo.asStateFlow()
@@ -315,6 +320,7 @@ object Td {
     fun restart() {
         _problem.value = null
         _busy.value = false
+        _requestingQr.value = false
         val running = client
         if (running == null) {
             live = null
@@ -325,6 +331,37 @@ object Td {
         restartWanted.set(true)
         _auth.value = Auth.Starting
         runCatching { running.send(TdApi.Close(), null, null) }
+    }
+
+    /**
+     * Wipes any persisted half-finished authentication state (WaitCode / WaitPassword / WaitOtherDevice)
+     * so "Use a different number", "Start over", and QR login return cleanly to a fresh session.
+     */
+    fun resetAuth(requestQrAfterReset: Boolean = false) {
+        _problem.value = null
+        _busy.value = false
+        _requestingQr.value = requestQrAfterReset
+        _sentTo.value = ""
+        pendingQrWanted.set(requestQrAfterReset)
+        val running = client
+        if (running == null) {
+            wipeTdlibDb()
+            live = null
+            started.set(false)
+            pending?.let { (id, hash) -> start(id, hash) }
+            return
+        }
+        resetAuthWanted.set(true)
+        restartWanted.set(true)
+        _auth.value = Auth.Starting
+        runCatching { running.send(TdApi.Close(), null, null) }
+    }
+
+    private fun wipeTdlibDb() {
+        val ctx = appContext ?: return
+        runCatching {
+            File(ctx.filesDir, "tdlib/db").deleteRecursively()
+        }
     }
 
     fun clearProblem() {
@@ -384,6 +421,7 @@ object Td {
         scope.launch {
             delay(BUSY_TIMEOUT_MS)
             if (_busy.value) _busy.value = false
+            if (_requestingQr.value) _requestingQr.value = false
         }
     }
 
@@ -427,6 +465,9 @@ object Td {
     fun signOut() {
         _problem.value = null
         _busy.value = false
+        _requestingQr.value = false
+        pendingQrWanted.set(false)
+        restartWanted.set(true)
         runCatching { client?.send(TdApi.LogOut(), null, null) }
         chatValues.clear()
         userValues.clear()
@@ -550,20 +591,38 @@ object Td {
     }
 
     fun requestQrLogin() {
-        val c = client ?: return
+        val c = client
+        if (c == null) {
+            resetAuth(requestQrAfterReset = true)
+            return
+        }
         _problem.value = null
         _busy.value = true
+        _requestingQr.value = true
         armBusyTimeout()
         runCatching {
             c.send(
                 TdApi.RequestQrCodeAuthentication(longArrayOf()),
                 Client.ResultHandler { result ->
                     _busy.value = false
-                    if (result is TdApi.Error) fail(result)
+                    _requestingQr.value = false
+                    if (result is TdApi.Error) {
+                        val msg = result.message.orEmpty()
+                        if (msg.contains("unexpected", ignoreCase = true) ||
+                            msg.contains("PHONE_NUMBER", ignoreCase = true)
+                        ) {
+                            resetAuth(requestQrAfterReset = true)
+                        } else {
+                            fail(result)
+                        }
+                    }
                 },
                 null,
             )
-        }.onFailure { note(it) }
+        }.onFailure {
+            _requestingQr.value = false
+            note(it)
+        }
     }
 
     fun loadChats() {
@@ -717,6 +776,9 @@ object Td {
                 _busy.value = false
                 if (_auth.value != Auth.WaitPhone) _sentTo.value = ""
                 _auth.value = Auth.WaitPhone
+                if (pendingQrWanted.getAndSet(false)) {
+                    requestQrLogin()
+                }
             }
             is TdApi.AuthorizationStateWaitCode -> {
                 _busy.value = false
@@ -734,6 +796,8 @@ object Td {
             }
             is TdApi.AuthorizationStateWaitOtherDeviceConfirmation -> {
                 _busy.value = false
+                _requestingQr.value = false
+                _problem.value = null
                 _auth.value = Auth.WaitOtherDevice(state.link)
             }
             is TdApi.AuthorizationStateReady -> {
@@ -760,7 +824,11 @@ object Td {
                 _chats.value = emptyList()
                 _me.value = ""
                 _busy.value = false
+                _requestingQr.value = false
                 _auth.value = Auth.Closed
+                if (resetAuthWanted.getAndSet(false)) {
+                    wipeTdlibDb()
+                }
                 if (restartWanted.getAndSet(false)) {
                     pending?.let { (id, hash) -> start(id, hash) }
                 }

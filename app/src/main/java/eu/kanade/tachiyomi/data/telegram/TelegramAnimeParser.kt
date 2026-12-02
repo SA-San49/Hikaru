@@ -310,6 +310,10 @@ object TelegramAnimeParser {
         """(?:\s+[-–|]\s*|\s*[-–|]\s+)(\d{1,4}(?:\.\d+)?)(?:v\d)?(?:\s+END)?\s*$""",
         RegexOption.IGNORE_CASE,
     )
+    private val HYPHEN_SLUG_TRAILING_EP_REGEX = Regex(
+        """-(\d{1,4}(?:\.\d+)?)(?:v\d)?$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val TRAILING_PADDED_EP_REGEX = Regex(
         """(?<!Part)(?<!Cour)(?<!Vol)(?<!Arc)(?<!Season)\s+(0\d{1,3}(?:\.\d+)?)(?:v\d)?(?:\s+END)?\s*$""",
         RegexOption.IGNORE_CASE,
@@ -1210,6 +1214,18 @@ object TelegramAnimeParser {
                 st.matchedToken = m.value.trim()
                 st.text = st.text.removeRange(m.range)
                 return
+            }
+        }
+
+        if (!st.text.contains(' ') && st.text.count { it == '-' } >= 2) {
+            HYPHEN_SLUG_TRAILING_EP_REGEX.find(st.text)?.let { m ->
+                val epVal = m.groupValues[1].toFloatOrNull()
+                if (epVal != null && !isLikelyYear(epVal) && epVal <= MAX_EPISODE_NUM.toFloat()) {
+                    st.episodeNumber = epVal
+                    st.matchedToken = m.value.trim()
+                    st.text = st.text.removeRange(m.range).replace('-', ' ')
+                    return
+                }
             }
         }
 

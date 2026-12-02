@@ -67,9 +67,7 @@ class CloudCatalogueSource(
     private val appContext: Context by lazy { Injekt.get<Application>().applicationContext }
     private val networkHelper: NetworkHelper by lazy { Injekt.get() }
     private val telegramPrefs: TelegramPreferences by lazy { Injekt.get() }
-    private val sourcePrefs by lazy {
-        appContext.getSharedPreferences("cloud_source_prefs_$id", Context.MODE_PRIVATE)
-    }
+    private val sourcePrefs by lazy { getSourcePreferences() }
 
     private val scanMutex = Mutex()
     private val keepCacheOnNextRefresh = AtomicBoolean(false)
@@ -85,6 +83,9 @@ class CloudCatalogueSource(
 
     @Volatile
     private var lastScanAtMs: Long = 0L
+
+    @Volatile
+    private var aniListBackoffUntilMs: Long = 0L
 
     override fun isAutoGroupingEnabled(): Boolean =
         sourcePrefs.getBoolean(PREF_AUTO_GROUPING, true)
@@ -381,8 +382,26 @@ class CloudCatalogueSource(
         lastScanAtMs = System.currentTimeMillis()
     }
 
+    private fun parentFolderHint(ce: CloudEntry): String {
+        val rawPath = ce.path.trim()
+        if (rawPath.isBlank()) return ""
+        val folder = if (rawPath.contains('/')) {
+            val withoutFile = if (rawPath.endsWith("/" + ce.name, ignoreCase = true)) {
+                rawPath.substringBeforeLast('/')
+            } else {
+                rawPath
+            }
+            withoutFile.substringAfterLast('/').trim()
+        } else {
+            rawPath
+        }
+        return if (folder.lowercase(Locale.ROOT) in GENERIC_FOLDER_NAMES) "" else folder
+    }
+
     private fun toChatVideo(ce: CloudEntry, msgId: Long): Td.ChatVideo {
-        val folderHint = ce.path.trim().substringAfterLast('/').trim()
+        val baseNoExt = ce.name.substringBeforeLast('.').trim()
+        val needsFolderHint = GENERIC_EPISODE_FILENAME_REGEX.matches(baseNoExt)
+        val folderHint = if (needsFolderHint) parentFolderHint(ce) else ""
         return Td.ChatVideo(
             chatId = id,
             messageId = msgId,
@@ -391,14 +410,14 @@ class CloudCatalogueSource(
             duration = 0,
             date = (ce.modifiedAtMs / 1000L).toInt().coerceAtLeast(0),
             size = ce.sizeBytes,
-            thumb = null,
+            thumb = ce.thumbnailUrl.takeIf { it.isNotBlank() },
             caption = folderHint,
             fileName = ce.name,
         )
     }
 
     private fun toChatImage(ce: CloudEntry, msgId: Long): Td.ChatImage {
-        val folderHint = ce.path.trim().substringAfterLast('/').trim()
+        val folderHint = parentFolderHint(ce)
         return Td.ChatImage(
             chatId = id,
             messageId = msgId,
@@ -549,25 +568,54 @@ class CloudCatalogueSource(
         val to = minOf(from + PAGE_SIZE, all.size)
         val slice = all.subList(from, to)
 
+        val pageDeadline = System.currentTimeMillis() + PAGE_POSTER_DEADLINE_MS
         val sem = Semaphore(POSTER_CONCURRENCY)
         val animes = coroutineScope {
             slice.map { series ->
                 async {
-                    val thumb = sem.withPermit {
-                        withTimeoutOrNull(POSTER_TIMEOUT_MS) {
-                            resolvePosterUrl(
-                                groupKey = series.groupKey,
-                                series = series,
-                                fallbackTitle = series.displayTitle,
-                                forceRefresh = false,
-                            )
-                        }.orEmpty()
+                    val instantThumb = resolveInstantPosterUrl(series)
+                    val thumb = if (instantThumb.isNotBlank()) {
+                        instantThumb
+                    } else {
+                        val remainingMs = pageDeadline - System.currentTimeMillis()
+                        if (remainingMs <= 150L) {
+                            ""
+                        } else {
+                            sem.withPermit {
+                                val budget = minOf(POSTER_TIMEOUT_MS, pageDeadline - System.currentTimeMillis())
+                                if (budget <= 100L) {
+                                    ""
+                                } else {
+                                    withTimeoutOrNull(budget) {
+                                        resolvePosterUrl(
+                                            groupKey = series.groupKey,
+                                            series = series,
+                                            fallbackTitle = series.displayTitle,
+                                            forceRefresh = false,
+                                        )
+                                    }.orEmpty()
+                                }
+                            }
+                        }
                     }
                     toSAnime(series, thumb)
                 }
             }.awaitAll()
         }
         return AnimesPage(animes, to < all.size)
+    }
+
+    private fun resolveInstantPosterUrl(series: TelegramAnimeParser.GroupedSeries): String {
+        val lookupKey = itemToSeriesKey[series.groupKey] ?: series.groupKey
+        posterUrlCache[lookupKey]?.let { return it }
+        val videoThumb = series.videos.firstNotNullOfOrNull { pv ->
+            videosByMsgId[pv.video.messageId]?.thumbnailUrl?.takeIf { it.startsWith("https://") }
+        }
+        if (!videoThumb.isNullOrBlank()) {
+            posterUrlCache[lookupKey] = videoThumb
+            return videoThumb
+        }
+        return ""
     }
 
     private fun toSAnime(series: TelegramAnimeParser.GroupedSeries, thumbUrl: String): SAnime {
@@ -618,12 +666,25 @@ class CloudCatalogueSource(
             }
         }
 
-        // 2. Fallback to AniList cover lookup (treating '-' and '_' as spaces via buildPosterSearchQuery)
+        // 2. Built-in cloud thumbnail (e.g. Google Drive thumbnailLink)
+        val cloudThumb = series?.videos?.firstNotNullOfOrNull { pv ->
+            videosByMsgId[pv.video.messageId]?.thumbnailUrl?.takeIf { it.startsWith("https://") }
+        }
+        if (!cloudThumb.isNullOrBlank() && !forceRefresh) {
+            posterUrlCache[lookupKey] = cloudThumb
+            posterMissKeys.remove(lookupKey)
+            return cloudThumb
+        }
+
+        // 3. Fallback to AniList cover lookup (skip temporarily if rate-limited)
+        if (System.currentTimeMillis() < aniListBackoffUntilMs) {
+            return cloudThumb.orEmpty()
+        }
         val rawTitle = series?.seriesTitle?.ifBlank { fallbackTitle } ?: fallbackTitle
         val query = TelegramAnimeParser.buildPosterSearchQuery(rawTitle)
         if (query.isBlank()) {
             posterMissKeys += lookupKey
-            return ""
+            return cloudThumb.orEmpty()
         }
         val remote = fetchAniListCover(query)
         if (!remote.isNullOrBlank()) {
@@ -632,7 +693,7 @@ class CloudCatalogueSource(
             return remote
         }
         posterMissKeys += lookupKey
-        return ""
+        return cloudThumb.orEmpty()
     }
 
     private suspend fun fetchAniListCover(search: String): String? = withContext(Dispatchers.IO) {
@@ -650,6 +711,10 @@ class CloudCatalogueSource(
                 .header("Accept", "application/json")
                 .build()
             networkHelper.client.newCall(req).execute().use { resp ->
+                if (resp.code == 429) {
+                    aniListBackoffUntilMs = System.currentTimeMillis() + ANILIST_BACKOFF_MS
+                    return@runCatching null
+                }
                 if (!resp.isSuccessful) return@runCatching null
                 val body = resp.body.string()
                 val cover = JSONObject(body)
@@ -776,9 +841,20 @@ class CloudCatalogueSource(
         private const val PAGE_SIZE = 30
         private const val MAX_SCAN_DEPTH = 6
         private const val SCAN_TTL_MS = 180_000L
-        private const val POSTER_CONCURRENCY = 4
-        private const val POSTER_TIMEOUT_MS = 6_000L
+        private const val POSTER_CONCURRENCY = 6
+        private const val POSTER_TIMEOUT_MS = 1_500L
+        private const val PAGE_POSTER_DEADLINE_MS = 2_200L
+        private const val ANILIST_BACKOFF_MS = 45_000L
         private const val ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
+        private val GENERIC_FOLDER_NAMES = setOf(
+            "root", "my drive", "shared with me", "source", "sources", "downloads",
+            "download", "videos", "video", "movies", "movie", "anime", "media", "files",
+        )
+        private val GENERIC_EPISODE_FILENAME_REGEX = Regex(
+            "^\\s*(?:(?:s\\d{1,2})?[\\s._-]*e(?:p(?:isode)?)?[\\s._-]*)?\\d{1,4}(?:\\.\\d+)?(?:v\\d)?" +
+                "(?:[\\s._-]*(?:1080p|720p|480p|2160p|4k|bd|web|sub|dub|raw|x264|x265|hevc|av1))*\\s*$",
+            RegexOption.IGNORE_CASE,
+        )
         private const val FNV_OFFSET = -3750763034362895579L
         private const val FNV_PRIME = 1099511628211L
         private const val LONG_POSITIVE_MASK = 0x7FFF_FFFF_FFFF_FFFFL

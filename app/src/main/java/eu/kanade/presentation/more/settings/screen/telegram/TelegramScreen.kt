@@ -1,7 +1,12 @@
 package eu.kanade.presentation.more.settings.screen.telegram
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -83,7 +88,9 @@ import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import coil3.compose.AsyncImage
 import com.google.zxing.BarcodeFormat
-import com.google.zxing.MultiFormatWriter
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import eu.kanade.presentation.more.settings.screen.cloud.GlowingExtensionToggleIcon
 import eu.kanade.domain.telegram.TelegramPreferences
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.AppBarActions
@@ -300,8 +307,53 @@ class TelegramScreen : Screen() {
                                 openChat = id
                             },
                             onLongPressChat = { chat -> longPressedChat = chat },
+                            onToggleBrowseChat = { chat ->
+                                if (!savingExtension) {
+                                    savingExtension = true
+                                    val already = TelegramBrowseSources.containsChat(browseSourcesRaw, chat.id)
+                                    scope.launch {
+                                        if (already) {
+                                            TelegramBrowseSources.removeChat(telegramPrefs, chat.id)
+                                            context.toast("Removed ${chat.title} from Browse extensions")
+                                        } else {
+                                            withContext(Dispatchers.IO) {
+                                                TelegramBrowseSources.addOrUpdateChat(
+                                                    context = context,
+                                                    prefs = telegramPrefs,
+                                                    chat = chat,
+                                                )
+                                            }
+                                            context.toast("Added ${chat.title} as extension in Browse")
+                                        }
+                                        savingExtension = false
+                                    }
+                                }
+                            },
                             onLongPressPublicChannel = { handle, title ->
                                 longPressedPublicChannel = handle to title
+                            },
+                            onToggleBrowsePublicChannel = { handle, title ->
+                                if (!savingExtension) {
+                                    savingExtension = true
+                                    val already = TelegramBrowseSources.containsHandle(browseSourcesRaw, handle)
+                                    scope.launch {
+                                        if (already) {
+                                            TelegramBrowseSources.removeHandle(telegramPrefs, handle)
+                                            context.toast("Removed ${title.ifBlank { handle }} from Browse extensions")
+                                        } else {
+                                            withContext(Dispatchers.IO) {
+                                                TelegramBrowseSources.addOrUpdatePublicChannel(
+                                                    context = context,
+                                                    prefs = telegramPrefs,
+                                                    handle = handle,
+                                                    title = title.ifBlank { handle },
+                                                )
+                                            }
+                                            context.toast("Added ${title.ifBlank { handle }} as extension in Browse")
+                                        }
+                                        savingExtension = false
+                                    }
+                                }
                             },
                             onAddChannel = { addPicker = true },
                             onAddLink = {
@@ -698,7 +750,9 @@ private fun TelegramHome(
     onOpenChannel: (String) -> Unit,
     onOpenChat: (Long, String) -> Unit,
     onLongPressChat: (Td.Chat) -> Unit,
+    onToggleBrowseChat: (Td.Chat) -> Unit,
     onLongPressPublicChannel: (String, String) -> Unit,
+    onToggleBrowsePublicChannel: (String, String) -> Unit,
     onAddChannel: () -> Unit,
     onAddLink: () -> Unit,
     onRemoveChannel: (String) -> Unit,
@@ -906,6 +960,7 @@ private fun TelegramHome(
                                 isAddedToBrowse = isAddedToBrowse,
                                 onOpen = { onOpenChat(chat.id, chat.title) },
                                 onLongPress = { onLongPressChat(chat) },
+                                onToggleBrowse = { onToggleBrowseChat(chat) },
                             )
                         }
                     }
@@ -942,6 +997,7 @@ private fun TelegramHome(
                                     isAddedToBrowse = isAddedToBrowse,
                                     onOpen = { onOpenChannel(handle) },
                                     onLongPress = { onLongPressPublicChannel(handle, title) },
+                                    onToggleBrowse = { onToggleBrowsePublicChannel(handle, title) },
                                     onRemove = { onRemoveChannel(handle) },
                                 )
                             }
@@ -1100,6 +1156,7 @@ private fun TelegramLinkRow(
 }
 
 @OptIn(ExperimentalFoundationApi::class)
+@Suppress("LongParameterList")
 @Composable
 private fun TelegramChannelRow(
     title: String,
@@ -1107,6 +1164,7 @@ private fun TelegramChannelRow(
     isAddedToBrowse: Boolean,
     onOpen: () -> Unit,
     onLongPress: () -> Unit,
+    onToggleBrowse: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -1147,6 +1205,16 @@ private fun TelegramChannelRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        GlowingExtensionToggleIcon(
+            inBrowse = isAddedToBrowse,
+            contentDescription = if (isAddedToBrowse) {
+                "Remove $title from Browse extensions"
+            } else {
+                "Add $title to Browse extensions"
+            },
+            onClick = onToggleBrowse,
+            buttonSize = 32.dp,
+        )
         IconButton(onClick = onRemove) {
             Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove")
         }
@@ -1160,6 +1228,7 @@ private fun TelegramChatRow(
     isAddedToBrowse: Boolean,
     onOpen: () -> Unit,
     onLongPress: () -> Unit,
+    onToggleBrowse: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
     val baseLabel = when (chat.kind) {
@@ -1220,6 +1289,17 @@ private fun TelegramChatRow(
                 modifier = Modifier.padding(end = 6.dp),
             )
         }
+        GlowingExtensionToggleIcon(
+            inBrowse = isAddedToBrowse,
+            contentDescription = if (isAddedToBrowse) {
+                "Remove ${chat.title} from Browse extensions"
+            } else {
+                "Add ${chat.title} to Browse extensions"
+            },
+            onClick = onToggleBrowse,
+            buttonSize = 32.dp,
+        )
+        Spacer(Modifier.width(4.dp))
         Icon(
             imageVector = Icons.Filled.PlayArrow,
             contentDescription = null,
@@ -1301,6 +1381,7 @@ private fun TelegramAccountCard() {
     val me by Td.me.collectAsState()
     val problem by Td.problem.collectAsState()
     val busy by Td.busy.collectAsState()
+    val requestingQr by Td.requestingQr.collectAsState()
     val sentTo by Td.sentTo.collectAsState()
 
     var apiId by remember(savedId) {
@@ -1545,7 +1626,7 @@ private fun TelegramAccountCard() {
                             enabled = !busy && phone.isNotBlank(),
                             onClick = { Td.submitPhone(phone) },
                         ) {
-                            if (busy) {
+                            if (busy && !requestingQr) {
                                 CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                                 Spacer(Modifier.width(8.dp))
                                 Text("Sending…")
@@ -1554,9 +1635,15 @@ private fun TelegramAccountCard() {
                             }
                         }
                         TextButton(enabled = !busy, onClick = { Td.requestQrLogin() }) {
-                            Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("QR code")
+                            if (requestingQr) {
+                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Loading…")
+                            } else {
+                                Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("QR code")
+                            }
                         }
                         Spacer(Modifier.weight(1f))
                         TextButton(enabled = !busy, onClick = { changeKeys() }) {
@@ -1598,7 +1685,14 @@ private fun TelegramAccountCard() {
                             }
                         }
                         Spacer(Modifier.width(8.dp))
-                        TextButton(enabled = !busy, onClick = { Td.restart() }) {
+                        TextButton(
+                            enabled = !busy,
+                            onClick = {
+                                code = ""
+                                phone = ""
+                                Td.resetAuth()
+                            },
+                        ) {
                             Text("Use a different number")
                         }
                     }
@@ -1638,7 +1732,7 @@ private fun TelegramAccountCard() {
                             }
                         }
                         Spacer(Modifier.width(8.dp))
-                        TextButton(enabled = !busy, onClick = { Td.restart() }) {
+                        TextButton(enabled = !busy, onClick = { password = ""; code = ""; Td.resetAuth() }) {
                             Text("Start over")
                         }
                     }
@@ -1671,7 +1765,7 @@ private fun TelegramAccountCard() {
                             Text(if (busy) "Creating…" else "Create account")
                         }
                         Spacer(Modifier.width(8.dp))
-                        TextButton(enabled = !busy, onClick = { Td.restart() }) {
+                        TextButton(enabled = !busy, onClick = { password = ""; code = ""; Td.resetAuth() }) {
                             Text("Start over")
                         }
                     }
@@ -1690,21 +1784,63 @@ private fun TelegramAccountCard() {
                                 bitmap = qrBitmap,
                                 contentDescription = "Telegram QR login code",
                                 modifier = Modifier
-                                    .size(180.dp)
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .size(210.dp)
+                                    .clip(RoundedCornerShape(14.dp))
                                     .background(androidx.compose.ui.graphics.Color.White)
-                                    .padding(8.dp),
+                                    .padding(10.dp),
                             )
                         }
+                    } else {
+                        Text(
+                            text = "Unable to render QR image — use the login link below instead.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
                     Text(
-                        text = "Open Telegram on your phone → Settings → Devices → Link Desktop Device.",
+                        text = "Scan from another device (Telegram → Settings → Devices → Link Desktop Device), " +
+                            "or open directly in Telegram on this device.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Spacer(Modifier.height(6.dp))
-                    TextButton(onClick = { Td.restart() }) {
-                        Text("Start over")
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val opened = runCatching {
+                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(state.link)).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    context.startActivity(intent)
+                                    true
+                                }.getOrDefault(false)
+                                if (!opened) {
+                                    context.toast(
+                                        "Telegram app not found — scan the QR from another device",
+                                    )
+                                }
+                            },
+                        ) {
+                            Text("Open in Telegram")
+                        }
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Telegram QR login", state.link))
+                                    context.toast("Login link copied")
+                                }
+                            },
+                        ) {
+                            Text("Copy link")
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = { Td.resetAuth() }) {
+                            Text("Use phone")
+                        }
                     }
                 }
             }
@@ -1715,7 +1851,14 @@ private fun TelegramAccountCard() {
 private fun generateQrBitmap(content: String): ImageBitmap? {
     if (content.isBlank()) return null
     return runCatching {
-        val matrix = MultiFormatWriter().encode(content, BarcodeFormat.QR_CODE, QR_CODE_SIZE_PX, QR_CODE_SIZE_PX)
+        val hints = mapOf(EncodeHintType.MARGIN to 1)
+        val matrix = QRCodeWriter().encode(
+            content,
+            BarcodeFormat.QR_CODE,
+            QR_CODE_SIZE_PX,
+            QR_CODE_SIZE_PX,
+            hints,
+        )
         val width = matrix.width
         val height = matrix.height
         val pixels = IntArray(width * height)

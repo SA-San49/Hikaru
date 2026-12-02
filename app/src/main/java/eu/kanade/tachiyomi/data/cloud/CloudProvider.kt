@@ -104,6 +104,7 @@ data class CloudEntry(
     val downloadHint: String = "",
     val cryptoKey: String = "",
     val cryptoIv: String = "",
+    val thumbnailUrl: String = "",
 ) {
     val isVideo: Boolean
         get() {

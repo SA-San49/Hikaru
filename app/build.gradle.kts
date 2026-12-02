@@ -205,14 +205,13 @@ android {
 
     packaging {
         jniLibs {
-            // Load native libraries directly from the aligned APK via mmap (extractNativeLibs=false)
-            // instead of extracting a duplicate ~100 MB copy to /data/app/.../lib on install.
-            useLegacyPackaging = false
+            // Compress native libraries inside the APK so downloadable APK size stays ~55-65 MB
+            // (instead of ~125-145 MB uncompressed).
+            useLegacyPackaging = true
             pickFirsts += listOf("**/libc++_shared.so")
         }
         dex {
-            // Allow ART on Android 9+ to mmap DEX directly without duplicating bytecode into vdex.
-            useLegacyPackaging = false
+            useLegacyPackaging = true
         }
         resources {
             excludes += setOf(

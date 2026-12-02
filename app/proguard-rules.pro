@@ -305,3 +305,7 @@
 # TDLib (Telegram client)
 -keep class org.drinkless.tdlib.** { *; }
 -dontwarn org.drinkless.tdlib.**
+
+# ZXing QR Code generation (Telegram QR login)
+-keep class com.google.zxing.** { *; }
+-dontwarn com.google.zxing.**
