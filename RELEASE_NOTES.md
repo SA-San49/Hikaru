@@ -1,29 +1,30 @@
-<!-- version: 0.5.223 -->
+<!-- version: 0.5.224 -->
 <!--
-  Hand-written release notes for v0.5.223 (PR #16 + PR #17).
+  Hand-written release notes for v0.5.224 (PR #18).
   Everything outside this comment block is published verbatim to GitHub Releases
   and the Discord update channel.
 -->
+Hey everyone! **Hikaru v0.5.224** is live with one of our biggest content updates yet — introducing **External Storage & Services**, full **Telegram**, **Google Drive**, **Dropbox**, and **MEGA** integration, one-tap **Browse Extensions**, ultra-fast buffered streaming, and a smoother Download Queue! 🚀
 
-Hey everyone! **Hikaru v0.5.223** is here with one of our biggest visual & performance updates yet — featuring custom launcher icons, 8 animated bottom bar styles, 5 brand-new themes, an Expressive Material 3 settings makeover, and dramatically faster Local Source loading! 🚀
+### 📡 External Storage & Services + Telegram Integration
+- **Unified External Storage Hub**: Connect and manage your cloud drives and Telegram inside **Settings → External storage and services** with official brand icons and live connection status.
+- **Flexible Telegram Login & Public Channels**: Sign in via phone code, 2FA password, or **QR Code** (with direct **Open in Telegram**, **Copy link**, and reliable **Use a different number** session reset) — or add public channels and `t.me` video post links without signing in.
+- **Zero-Bloat Media Caching**: Telegram media caching defaults to **OFF** to protect device storage, with a top-right settings toggle to customize caching anytime.
 
-### 🎨 Appearance, App Icons & Bottom Bar Studio
-- **Customizable App Icons (6 Styles)**: Choose between **Default**, **Blood Moon**, **Sakura Lantern**, **Enso Sakura**, **Violet Twilight**, and **Moonlit Cat** inside **Settings → Appearance → App Icon**, complete with a live launcher preview hero stage and one-tap **Restart** dock.
-- **8 Animated Bottom Navigation Bar Styles**: Customize your navigation bar in **Settings → Appearance → Bottom Navigation Bar** using a swipeable live studio with unique tab-sliding animations: **Classic Material**, **Glass Dock**, **Capsule Bar**, **Elevated Bubble**, **Floating Center**, **Wave Dock**, **Floating Pill**, and **Center Dock**.
-- **5 New Color Themes & Modern Previews**: Redesigned the theme selector cards with a cleaner modern layout and added **Slate Mist** (our new sleek default accent), **Cyberpunk**, **Aurora**, **Sakura**, and **Crimson Noir**.
+### ☁️ Cloud Storage Drives & Google Drive Sync
+- **Google Drive, Dropbox & MEGA**: Sign in seamlessly via browser OAuth (Google Drive & Dropbox) or encrypted direct API login with 2FA (MEGA) — no manual Client ID or Secret setup required.
+- **Clean Media-Only Browsing**: Cloud folders adopt your active app theme and filter strictly to video files, image files, and folders, complete with in-app image previews.
+- **Updated Google Drive Backup Sync**: **Data and storage → Sync → Google Drive** now uses streamlined direct Drive REST sync with the unified OAuth client.
 
-### ✨ Expressive Material 3 Settings & About
-- **Redesigned Settings & More**: Refreshed **More**, **Settings**, **Player Settings**, sub-settings screens, **About**, and selection dialogs with grouped rounded cards, color-coded icon badges, smooth check-thumb switches, and tonal value pills — while keeping the classic transparent Hikaru kanji header.
-- **Working In-App Update Checker**: Tapping **Check for updates** in **About** now properly checks for new Hikaru releases and safely launches the APK installer, while Discord and GitHub icons preserve their original brand colors.
+### 🧩 One-Tap Browse Extensions & Series Organization
+- **Theme-Matched Extension Toggle**: Tap the glowing extension icon on any Telegram channel/chat or cloud drive (or long-press on Telegram) to add it to **Browse** — with each cloud drive registering once across your whole drive to prevent folder duplicates.
+- **Smart Grouping, Merge & Unmerge**: Customize **Auto grouping**, **Use original file name at episode list**, and **Original** quality playback per extension. Long-press to **Merge** series with automatic fallback episode numbering, or **Unmerge** individual episodes anytime.
+- **Automatic Posters**: Matches local cloud/Telegram cover images first with automatic AniList cover lookup and pull-to-refresh support.
 
-### ⚡ Local Anime Source Overhaul
-- **Instant Episode Loading**: Removed blocking per-episode scans so series with hundreds of episodes open almost instantly instead of freezing or getting stuck at 0 episodes.
-- **Batch Folder Scanning**: Replaced hundreds of slow Android storage lookups with single-query folder scanning and smart caching, keeping browsing fast even on budget devices.
-- **Lazy On-Demand Video Thumbnails**: Episode thumbnails now generate only for items visible on screen using hardware decoding first, with strict memory caps, bounded disk caching, and instant scroll cancellation.
-- **Richer Format & Subtitle Support**: Added background cover generation for local series without covers, 1-level season subfolder support, wider video formats (`.m4v`, `.ts`, `.m2ts`, `.3gp`, `.mpg`, `.mpeg`, `.ogm`, `.ogv`), and automatic local `.srt`/`.ass`/`.ssa`/`.vtt`/`.sub` subtitle detection.
+### ⚡ High-Speed Streaming & Smoother Download Queue
+- **Fast Progressive Chunked Playback**: Adaptive read-ahead chunk buffering pre-warms video headers and seek tables (maintaining up to 15 MB+ rolling read-ahead) for rapid startup and smooth seeking on both small and multi-gigabyte videos across Telegram and all cloud drives.
+- **Reliable Video Surface & Downloads**: Fixed black-screen / audio-only playback issues, integrated Telegram and Cloud videos directly into the **Download Queue** with smooth 1.25s live speed & ETA updates, and added instant Download-to-Delete toggles.
 
-### 🛠️ Under the Hood & Cleanup
-- **Over 4 MB Smaller APKs**: Converted icon assets to WebP and stripped unused packaging metadata for lighter downloads.
-- **Faster Episode Sync & Smooth Scrolling**: Upgraded episode database syncing to linear time and optimized **More** & **Settings** rendering to eliminate lag.
-- **Launcher Icon Reliability**: Fixed icon switching across stable, beta, and preview variants while preserving app labels, shortcuts, and full-color adaptive icon artwork.
-- **Jimaku Removal**: Removed deprecated Jimaku subtitle integration and unused API settings.
+### 🛠️ Under the Hood
+- **Compact APK Downloads**: Kept compressed native packaging so release APKs stay light and fast to download.
+- **Verified Policies**: Updated **Hikaru** privacy policy and terms pages for smoother Google OAuth verification.
