@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.ui.download
 
+import android.animation.ObjectAnimator
 import android.view.View
+import android.view.animation.LinearInterpolator
 import androidx.recyclerview.widget.ItemTouchHelper
 import eu.davidea.viewholders.FlexibleViewHolder
 import eu.kanade.tachiyomi.R
@@ -29,13 +31,25 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
 
     private lateinit var download: Download
 
+    private var progressAnimator: ObjectAnimator? = null
+    private var lastAnimatedEpisodeId: Long? = null
+
+    val boundEpisodeId: Long?
+        get() = if (::download.isInitialized) download.episode.id else null
+
     /**
      * Binds this holder with the given category.
      *
      * @param download the download to bind.
      */
     fun bind(download: Download) {
+        val switchedEpisode = lastAnimatedEpisodeId != download.episode.id
         this.download = download
+        lastAnimatedEpisodeId = download.episode.id
+        if (switchedEpisode) {
+            progressAnimator?.cancel()
+            progressAnimator = null
+        }
         // Update the chapter name.
         binding.chapterTitle.text = download.episode.name
 
@@ -52,8 +66,8 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
             binding.granularProgress.visibility = View.GONE
             // ANZ <--
         } else {
-            binding.downloadProgress.max = 100
-            notifyProgress()
+            binding.downloadProgress.max = PROGRESS_MAX
+            notifyProgress(animate = !switchedEpisode)
             notifyDownloadedPages()
         }
     }
@@ -61,27 +75,50 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
     /**
      * Updates the progress bar of the download.
      */
-    fun notifyProgress() {
-        if (binding.downloadProgress.max == 1) {
-            binding.downloadProgress.max = 100
+    fun notifyProgress(animate: Boolean = true) {
+        if (binding.downloadProgress.max != PROGRESS_MAX) {
+            binding.downloadProgress.max = PROGRESS_MAX
         }
         // ANZ -->
         val isDash = download.engineType?.contains("DASH") == true // ANZ
         val showGranular = !isDash && (
             (download.engineType == "HLS" && download.totalSegments > 1) ||
-            (download.activeThreads > 1)
-        )
+                (download.activeThreads > 1)
+            )
         binding.granularProgress.visibility = if (showGranular) View.VISIBLE else View.GONE
         if (showGranular) {
             binding.granularProgress.bind(download)
         }
         // ANZ <--
-        
-        if (download.progress == 0) {
+
+        val targetProgress = (download.exactProgressFraction * PROGRESS_MAX)
+            .toInt()
+            .coerceIn(0, PROGRESS_MAX)
+        if (targetProgress == 0 && download.downloadedBytesCount == 0L) {
+            progressAnimator?.cancel()
+            progressAnimator = null
             binding.downloadProgress.isIndeterminate = true
         } else {
+            val wasIndeterminate = binding.downloadProgress.isIndeterminate
             binding.downloadProgress.isIndeterminate = false
-            binding.downloadProgress.setProgressCompat(download.progress, true)
+            val currentVisual = if (wasIndeterminate) 0 else binding.downloadProgress.progress
+            if (!animate || targetProgress <= currentVisual) {
+                progressAnimator?.cancel()
+                progressAnimator = null
+                binding.downloadProgress.progress = targetProgress
+            } else {
+                progressAnimator?.cancel()
+                progressAnimator = ObjectAnimator.ofInt(
+                    binding.downloadProgress,
+                    "progress",
+                    currentVisual,
+                    targetProgress,
+                ).apply {
+                    duration = PROGRESS_ANIM_DURATION_MS
+                    interpolator = LINEAR_INTERPOLATOR
+                    start()
+                }
+            }
         }
     }
 
@@ -215,5 +252,11 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
                 adapter.downloadItemListener.onMenuItemClick(bindingAdapterPosition, this)
             },
         )
+    }
+
+    companion object {
+        private const val PROGRESS_MAX = 1_000
+        private const val PROGRESS_ANIM_DURATION_MS = 1_220L
+        private val LINEAR_INTERPOLATOR = LinearInterpolator()
     }
 }

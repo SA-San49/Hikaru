@@ -108,6 +108,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.animesource.model.FetchType
+import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import tachiyomi.domain.anime.model.SeasonDisplayMode
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.Source
@@ -187,6 +188,7 @@ fun AnimeScreen(
     onClearAnimeClicked: () -> Unit,
     onOpenAnimeFolderClicked: () -> Unit,
     onMergeClicked: (() -> Unit)?,
+    onUnmergeClicked: ((List<Episode>) -> Unit)? = null,
     onMultiBookmarkClicked: (List<Episode>, bookmarked: Boolean) -> Unit,
     onMultiFillermarkClicked: (List<Episode>, fillermarked: Boolean) -> Unit,
     onMultiMarkAsSeenClicked: (List<Episode>, markAsSeen: Boolean) -> Unit,
@@ -276,6 +278,7 @@ fun AnimeScreen(
             onInvertSelection = onInvertSelection,
             onSettingsClicked = onSettingsClicked,
             onMergeClicked = onMergeClicked,
+            onUnmergeClicked = onUnmergeClicked,
             onEditIntervalClicked = onEditIntervalClicked,
             onToggleDiscoveryExpansion = onToggleDiscoveryExpansion,
             combinedItems = combinedItems,
@@ -323,6 +326,7 @@ fun AnimeScreen(
             onClearAnimeClicked = onClearAnimeClicked,
             onOpenAnimeFolderClicked = onOpenAnimeFolderClicked,
             onMergeClicked = onMergeClicked,
+            onUnmergeClicked = onUnmergeClicked,
             onMultiBookmarkClicked = onMultiBookmarkClicked,
             onMultiFillermarkClicked = onMultiFillermarkClicked,
             onMultiMarkAsSeenClicked = onMultiMarkAsSeenClicked,
@@ -391,6 +395,7 @@ private fun AnimeScreenSmallImpl(
     onClearAnimeClicked: () -> Unit,
     onOpenAnimeFolderClicked: () -> Unit,
     onMergeClicked: (() -> Unit)?,
+    onUnmergeClicked: ((List<Episode>) -> Unit)? = null,
     onMultiBookmarkClicked: (List<Episode>, bookmarked: Boolean) -> Unit,
     onMultiFillermarkClicked: (List<Episode>, fillermarked: Boolean) -> Unit,
     onMultiMarkAsSeenClicked: (List<Episode>, markAsSeen: Boolean) -> Unit,
@@ -571,6 +576,7 @@ private fun AnimeScreenSmallImpl(
                         onDownloadEpisode = onDownloadEpisode,
                         onMultiDeleteClicked = onMultiDeleteClicked,
                         onContinueWatching = { onContinueWatching(null) },
+                        onUnmergeClicked = onUnmergeClicked,
                         fillFraction = 1f,
                         alwaysUseExternalPlayer = alwaysUseExternalPlayer,
                     )
@@ -904,6 +910,7 @@ fun AnimeScreenLargeImpl(
     onClearAnimeClicked: () -> Unit,
     onOpenAnimeFolderClicked: () -> Unit,
     onMergeClicked: (() -> Unit)?,
+    onUnmergeClicked: ((List<Episode>) -> Unit)? = null,
     onMultiBookmarkClicked: (List<Episode>, bookmarked: Boolean) -> Unit,
     onMultiFillermarkClicked: (List<Episode>, fillermarked: Boolean) -> Unit,
     onMultiMarkAsSeenClicked: (List<Episode>, markAsSeen: Boolean) -> Unit,
@@ -1078,6 +1085,7 @@ fun AnimeScreenLargeImpl(
                             onDownloadEpisode = onDownloadEpisode,
                             onMultiDeleteClicked = onMultiDeleteClicked,
                             onContinueWatching = { onContinueWatching(null) },
+                            onUnmergeClicked = onUnmergeClicked,
                             fillFraction = 0.5f,
                             alwaysUseExternalPlayer = alwaysUseExternalPlayer,
                         )
@@ -1416,8 +1424,9 @@ private fun EpisodeItemWrapper(
                     item.fileSize = fileSizeAsync
                 }
             }
+            val forceOriginalName = (source as? ExternalCatalogueSource)?.useOriginalFileNameForEpisodes() == true
             AnimeEpisodeListItem(
-                title = if (anime.displayMode == Anime.EPISODE_DISPLAY_NUMBER) {
+                title = if (!forceOriginalName && anime.displayMode == Anime.EPISODE_DISPLAY_NUMBER) {
                     stringResource(
                         MR.strings.display_mode_episode,
                         formatEpisodeNumber(item.episode.episodeNumber),
@@ -1482,6 +1491,7 @@ private fun SharedAnimeBottomActionMenu(
     onDownloadEpisode: ((List<EpisodeList.Item>, EpisodeDownloadAction) -> Unit)?,
     onMultiDeleteClicked: (List<Episode>) -> Unit,
     onContinueWatching: () -> Unit,
+    onUnmergeClicked: ((List<Episode>) -> Unit)? = null,
     fillFraction: Float,
     alwaysUseExternalPlayer: Boolean,
     modifier: Modifier = Modifier,
@@ -1525,7 +1535,10 @@ private fun SharedAnimeBottomActionMenu(
         }.takeIf { !alwaysUseExternalPlayer && selected.size == 1 },
         onInternalClicked = {
             onEpisodeClicked(selected.fastMap { it.episode }.first(), true)
-        }.takeIf { alwaysUseExternalPlayer && selected.size == 1 }
+        }.takeIf { alwaysUseExternalPlayer && selected.size == 1 },
+        onUnmergeClicked = onUnmergeClicked?.let { handler ->
+            { handler(selected.fastMap { it.episode }) }
+        },
     )
 }
 

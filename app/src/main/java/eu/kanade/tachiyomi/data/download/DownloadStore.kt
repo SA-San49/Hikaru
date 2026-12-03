@@ -45,7 +45,8 @@ class DownloadStore(
      */
     fun addAll(downloads: List<Download>) {
         preferences.edit {
-            downloads.forEach { putString(getKey(it), serialize(it)) }
+            downloads.filterNot { it.anime.url.startsWith("/tg/direct/") }
+                .forEach { putString(getKey(it), serialize(it)) }
         }
     }
 
@@ -54,6 +55,7 @@ class DownloadStore(
      * Prevents SQLiteDatabaseLockedException during high-concurrency downloads.
      */
     fun update(download: Download, force: Boolean = false) {
+        if (download.anime.url.startsWith("/tg/direct/")) return
         val key = getKey(download)
         val now = System.currentTimeMillis()
         val lastUpdate = lastUpdateMap.getOrDefault(key, 0L)

@@ -439,8 +439,12 @@ object SettingsDataScreen : SearchableSettings {
             Preference.PreferenceItem.TextPreference(
                 title = stringResource(SYMR.strings.pref_google_drive_sign_in),
                 onClick = {
-                    val intent = googleDriveSync.getSignInIntent()
-                    context.startActivity(intent)
+                    runCatching {
+                        val intent = googleDriveSync.getSignInIntent()
+                        context.startActivity(intent)
+                    }.onFailure { err ->
+                        context.toast(err.message ?: "Google Drive sign-in unavailable")
+                    }
                 },
             ),
             getGoogleDrivePurge(),

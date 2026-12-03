@@ -46,6 +46,7 @@ import logcat.logcat
 import uy.kohesive.injekt.injectLazy
 import kotlin.reflect.KProperty
 
+@Suppress("TooManyFunctions")
 class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(context, attributes) {
 
     private val playerPreferences: PlayerPreferences by injectLazy()
@@ -61,6 +62,8 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     var initialized = false
     private var lastAdaptiveCheckTime = 0L
     private var surfaceAttached = false
+    val isReadyForPlayback: Boolean
+        get() = initialized && surfaceAttached
 
     fun initialize(
         configDir: String,
@@ -89,9 +92,12 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         observeProperties()
 
         if (holder.surface.isValid) surfaceCreated(holder)
+        flushPendingPlayback()
     }
 
     fun destroy() {
+        pendingVideoToPlay = null
+        pendingPlayBlock = null
         holder.removeCallback(this)
         if (surfaceAttached) surfaceDestroyed(holder)
 
@@ -107,9 +113,18 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         if (surfaceAttached || mpv?.isInitialized != true) return
         super.surfaceCreated(holder)
         surfaceAttached = true
+        mpv?.setPropertyString("force-window", "yes")
         val frame = holder.surfaceFrame
         if (frame.width() > 0 && frame.height() > 0) {
             mpv?.setPropertyString("android-surface-size", "${frame.width()}x${frame.height()}")
+        }
+        flushPendingPlayback()
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        super.surfaceChanged(holder, format, width, height)
+        if (mpv?.isInitialized == true && width > 0 && height > 0) {
+            mpv?.setPropertyString("android-surface-size", "${width}x${height}")
         }
     }
 
@@ -117,6 +132,20 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         if (!surfaceAttached) return
         super.surfaceDestroyed(holder)
         surfaceAttached = false
+    }
+
+    fun ensureSurfaceSynced() {
+        if (!initialized || isExiting) return
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+            return
+        }
+        if (surfaceAttached) {
+            val frame = holder.surfaceFrame
+            if (frame.width() > 0 && frame.height() > 0) {
+                mpv?.setPropertyString("android-surface-size", "${frame.width()}x${frame.height()}")
+            }
+        }
     }
 
     private fun getPropertyInt(property: String): Int? {
@@ -232,13 +261,30 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     }
 
     private var pendingVideoToPlay: Pair<eu.kanade.tachiyomi.animesource.model.Video, Long?>? = null
+    private var pendingPlayBlock: ((eu.kanade.tachiyomi.animesource.model.Video, Long?) -> Unit)? = null
 
-    fun queueOrPlayVideo(video: eu.kanade.tachiyomi.animesource.model.Video, position: Long?, playBlock: (eu.kanade.tachiyomi.animesource.model.Video, Long?) -> Unit) {
-        if (!initialized) {
+    fun queueOrPlayVideo(
+        video: eu.kanade.tachiyomi.animesource.model.Video,
+        position: Long?,
+        playBlock: (eu.kanade.tachiyomi.animesource.model.Video, Long?) -> Unit,
+    ) {
+        if (!isReadyForPlayback) {
             pendingVideoToPlay = video to position
+            pendingPlayBlock = playBlock
         } else {
+            pendingVideoToPlay = null
+            pendingPlayBlock = null
             playBlock(video, position)
         }
+    }
+
+    private fun flushPendingPlayback() {
+        if (!isReadyForPlayback || isExiting) return
+        val pending = pendingVideoToPlay ?: return
+        val block = pendingPlayBlock ?: return
+        pendingVideoToPlay = null
+        pendingPlayBlock = null
+        block(pending.first, pending.second)
     }
 
     fun initOptions(vo: String) {
@@ -281,6 +327,7 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         MPVLib.setOptionString("input-default-bindings", "yes")
         MPVLib.setOptionString("keep-open", "yes")
         MPVLib.setOptionString("ytdl", "no")
+        MPVLib.setOptionString("audio-display", "no")
         MPVLib.setOptionString("cookies", "yes")
         MPVLib.setOptionString("cache", "yes")
         MPVLib.setOptionString("demuxer-thread", "yes")
@@ -321,9 +368,7 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         // before the first file is loaded.
         applySubtitleRuntimeOptions()
         onPlayerReady?.invoke()
-        pendingVideoToPlay?.let { (vid, pos) ->
-            pendingVideoToPlay = null
-        }
+        flushPendingPlayback()
         advancedPreferences.playerStatisticsPage().get().let {
             if (it in 1..5) {
                 MPVLib.command(arrayOf("script-binding", "stats/display-stats-toggle"))

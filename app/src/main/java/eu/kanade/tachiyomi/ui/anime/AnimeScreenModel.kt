@@ -36,6 +36,10 @@ import eu.kanade.tachiyomi.animesource.model.Credit
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
+import android.net.Uri
+import eu.kanade.domain.telegram.TelegramPreferences
+import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
+import eu.kanade.tachiyomi.data.telegram.TelegramSeriesMergeStore
 import eu.kanade.tachiyomi.data.torrentServer.service.TorrentServerService
 import eu.kanade.tachiyomi.data.track.EnhancedTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
@@ -76,6 +80,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
@@ -170,6 +175,7 @@ class AnimeScreenModel(
     private val downloadPreferences: DownloadPreferences = Injekt.get(),
     private val libraryPreferences: LibraryPreferences = Injekt.get(),
     private val trackPreferences: TrackPreferences = Injekt.get(),
+    private val telegramPreferences: TelegramPreferences = Injekt.get(),
     internal val playerPreferences: PlayerPreferences = Injekt.get(),
     internal val gesturePreferences: GesturePreferences = Injekt.get(),
     private val trackerManager: TrackerManager = Injekt.get(),
@@ -324,6 +330,9 @@ class AnimeScreenModel(
         showEpisodeSummary: Boolean = anime.showSummaries(),
         showEpisodeThumbnail: Boolean = anime.showPreviews(),
         hideMissingEpisodes: Boolean = libraryPreferences.hideMissingEpisodes().get(),
+        isTelegramMerged: Boolean = (source as? ExternalCatalogueSource)?.let {
+            TelegramSeriesMergeStore.hasMergeForUrl(telegramPreferences, it.id, anime.url)
+        } ?: false,
     ): State.Success {
         val episodesStatusHash = episodes.sumOf { 
             it.episode.lastModifiedAt + 
@@ -581,6 +590,7 @@ class AnimeScreenModel(
             showEpisodeSummary = showEpisodeSummary,
             showEpisodeThumbnail = showEpisodeThumbnail,
             hideMissingEpisodes = hideMissingEpisodes,
+            isTelegramMerged = isTelegramMerged,
         )
     }
 
@@ -635,6 +645,11 @@ class AnimeScreenModel(
                     dialog = null,
                     selectedSeason = savedSeason,
                     skipDupeEpisodes = libraryPreferences.skipDupeEpisodes().get(),
+                    isTelegramMerged = isTelegramSeriesUnmergeable(
+                        source = animeSource,
+                        anime = anime,
+                        episodeCount = initialEpisodes.size,
+                    ),
                     hideMissingEpisodes = libraryPreferences.hideMissingEpisodes().get(),
                 )
             }
@@ -723,6 +738,11 @@ class AnimeScreenModel(
                             processedSeasonItems = seasonItems.toImmutableList(),
                             availableScanlators = availableScanlators.toImmutableList(),
                             excludedScanlators = excludedScanlators.toImmutableSet(),
+                            isTelegramMerged = isTelegramSeriesUnmergeable(
+                                source = it.source,
+                                anime = correctedAnime,
+                                episodeCount = episodes.size,
+                            ),
                         )
                     }
                     if (correctedAnime.cast.isNullOrEmpty()) {
@@ -749,8 +769,18 @@ class AnimeScreenModel(
 
             if (isActive) {
                 val isLocal = initialAnime.isLocal()
+                val isTelegram = animeSource is ExternalCatalogueSource
+                if (isTelegram) {
+                    downloadCache.invalidateCache()
+                    ExternalCatalogueSource.preferenceRevision
+                        .drop(1)
+                        .onEach {
+                            fetchEpisodesFromSource(manualFetch = false)
+                        }
+                        .launchIn(screenModelScope)
+                }
                 val needRefreshInfo = !initialAnime.initialized
-                val needRefreshEpisode = initialEpisodes.isEmpty() || isLocal
+                val needRefreshEpisode = initialEpisodes.isEmpty() || isLocal || isTelegram
 
                 if (needRefreshInfo || needRefreshEpisode) {
                     if (isLocal && needRefreshInfo && needRefreshEpisode) {
@@ -780,8 +810,14 @@ class AnimeScreenModel(
             updateSuccessState { it.copySuccess(isRefreshingData = true) }
             val current = successState?.anime
             val isLocal = current?.isLocal() == true
-            if (manualFetch && isLocal) {
-                (successState?.source as? LocalAnimeSource)?.invalidateCache(current.url)
+            if (manualFetch && current != null) {
+                val src = successState?.source
+                if (src is LocalAnimeSource) {
+                    src.invalidateCache(current.url)
+                } else if (src is ExternalCatalogueSource) {
+                    src.invalidateSeriesPosterCache(current.url)
+                    downloadCache.invalidateCache()
+                }
             }
             val canFetchConcurrently = current != null && current.fetchType != FetchType.Seasons
             if (canFetchConcurrently && (current.initialized || isLocal)) {
@@ -2260,6 +2296,67 @@ class AnimeScreenModel(
         }
     }
 
+    private fun isTelegramSeriesUnmergeable(
+        source: Source?,
+        anime: Anime,
+        episodeCount: Int,
+    ): Boolean {
+        val tg = source as? ExternalCatalogueSource ?: return false
+        if (TelegramSeriesMergeStore.isUnmergedEntryUrl(anime.url)) return false
+        if (TelegramSeriesMergeStore.hasMergeForUrl(telegramPreferences, tg.id, anime.url)) return true
+        return TelegramSeriesMergeStore.isExternalSeriesUrl(anime.url) && episodeCount > 1
+    }
+
+    fun unmergeTelegramEpisodes(selectedEpisodes: List<Episode>) {
+        val state = successState ?: return
+        val src = state.source as? ExternalCatalogueSource ?: return
+        if (selectedEpisodes.isEmpty()) return
+        val selectedMsgIds = selectedEpisodes.mapNotNull { ep ->
+            Uri.parse("https://t.me" + ep.url).getQueryParameter("msg")?.toLongOrNull()
+        }.toSet()
+        if (selectedMsgIds.isEmpty()) return
+
+        val seriesKey = TelegramSeriesMergeStore.extractSeriesKey(state.anime.url)
+        val remainingKeys = state.episodes.asSequence()
+            .mapNotNull { item ->
+                val mid = Uri.parse("https://t.me" + item.episode.url).getQueryParameter("msg")?.toLongOrNull()
+                if (mid != null && mid !in selectedMsgIds) src.cachedGroupKeyForMessage(mid) else null
+            }
+            .toSet()
+        val droppedMemberKeys = selectedMsgIds.mapNotNull { mid ->
+            src.cachedGroupKeyForMessage(mid)
+        }.filterNot { it in remainingKeys }.toSet()
+
+        val changed = TelegramSeriesMergeStore.unmergeEpisodes(
+            prefs = telegramPreferences,
+            sourceId = src.id,
+            seriesKey = seriesKey,
+            messageIds = selectedMsgIds,
+            unmergedMemberKeys = droppedMemberKeys,
+            seriesTitle = state.anime.title,
+            seriesUrl = state.anime.url,
+        )
+        toggleAllSelection(false)
+        if (!changed) return
+
+        src.markKeepCacheOnRefresh()
+        screenModelScope.launch {
+            updateSuccessState { it.copySuccess(isRefreshingData = true) }
+            fetchEpisodesFromSource(manualFetch = true)
+            updateSuccessState {
+                it.copySuccess(
+                    isRefreshingData = false,
+                    isTelegramMerged = isTelegramSeriesUnmergeable(
+                        source = src,
+                        anime = it.anime,
+                        episodeCount = it.episodes.size,
+                    ),
+                )
+            }
+            snackbarHostState.showSnackbar("Unmerged ${selectedMsgIds.size} episode(s)")
+        }
+    }
+
     fun showMigrateDialog(duplicate: Anime) = updateSuccessState { it.copySuccess(dialog = Dialog.Migrate(newAnime = it.anime, oldAnime = duplicate)) }
     fun showAnimeSkipIntroDialog() = updateSuccessState { it.copySuccess(dialog = Dialog.ChangeAnimeSkipIntro) }
     fun showClearAnimeDialog() = updateSuccessState { it.copySuccess(dialog = Dialog.ClearAnime) }
@@ -2358,6 +2455,7 @@ class AnimeScreenModel(
             val hideMissingEpisodes: Boolean = false,
             val availableScanlators: ImmutableList<String> = persistentListOf(),
             val excludedScanlators: ImmutableSet<String> = persistentSetOf(),
+            val isTelegramMerged: Boolean = false,
         ) : State {
             companion object {
                 fun create(
@@ -2376,6 +2474,7 @@ class AnimeScreenModel(
                     hideMissingEpisodes: Boolean = false,
                     availableScanlators: ImmutableList<String> = persistentListOf(),
                     excludedScanlators: ImmutableSet<String> = persistentSetOf(),
+                    isTelegramMerged: Boolean = false,
                 ): Success {
                     val processedEpisodes = episodes.applyFilters(anime, skipDupeEpisodes).toImmutableList()
                     val missingEpisodeCount = if (hideMissingEpisodes) 0 else processedEpisodes.map { it.episode.episodeNumber }.missingEpisodesCount()
@@ -2571,6 +2670,7 @@ class AnimeScreenModel(
                         // <-- AY
                         availableScanlators = availableScanlators,
                         excludedScanlators = excludedScanlators,
+                        isTelegramMerged = isTelegramMerged,
                     )
                 }
             }

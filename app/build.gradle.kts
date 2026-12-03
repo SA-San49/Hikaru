@@ -71,6 +71,33 @@ android {
             "MAL_CLIENT_SECRET",
             "\"${(project.findProperty("malClientSecret") as String?) ?: System.getenv("MAL_CLIENT_SECRET").orEmpty()}\"",
         )
+        val googleDriveClientId = (project.findProperty("googleDriveClientId") as String?)
+            ?.takeIf { it.isNotBlank() }
+            ?: System.getenv("Google_Drive_Client_Id")?.takeIf { it.isNotBlank() }
+            ?: System.getenv("GOOGLE_DRIVE_CLIENT_ID").orEmpty()
+        val googleDriveClientSecret = (project.findProperty("googleDriveClientSecret") as String?)
+            ?.takeIf { it.isNotBlank() }
+            ?: System.getenv("Google_Drive_Client_Secret")?.takeIf { it.isNotBlank() }
+            ?: System.getenv("GOOGLE_DRIVE_CLIENT_SECRET").orEmpty()
+        val dropboxClientId = (project.findProperty("dropboxClientId") as String?)
+            ?.takeIf { it.isNotBlank() }
+            ?: System.getenv("Dropbox_Client_Id")?.takeIf { it.isNotBlank() }
+            ?: System.getenv("DROPBOX_CLIENT_ID").orEmpty()
+        buildConfigField(
+            "String",
+            "GOOGLE_DRIVE_CLIENT_ID",
+            "\"${googleDriveClientId.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
+        buildConfigField(
+            "String",
+            "GOOGLE_DRIVE_CLIENT_SECRET",
+            "\"${googleDriveClientSecret.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
+        buildConfigField(
+            "String",
+            "DROPBOX_CLIENT_ID",
+            "\"${dropboxClientId.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
         buildConfigField("String", "BUILD_TIME", "\"${getBuildTime(useLastCommitTime = false)}\"")
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
 
@@ -178,8 +205,13 @@ android {
 
     packaging {
         jniLibs {
-            // Keep native libraries uncompressed for the requested APK packaging.
-            useLegacyPackaging = false
+            // Compress native libraries inside the APK so downloadable APK size stays ~55-65 MB
+            // (instead of ~125-145 MB uncompressed).
+            useLegacyPackaging = true
+            pickFirsts += listOf("**/libc++_shared.so")
+        }
+        dex {
+            useLegacyPackaging = true
         }
         resources {
             excludes += setOf(
@@ -293,9 +325,6 @@ dependencies {
     implementation(androidx.paging.compose)
 
     implementation(libs.bundles.sqlite)
-    // SY -->
-    implementation(sylibs.sqlcipher)
-    // SY <-
 
     implementation(kotlinx.reflect)
     implementation(kotlinx.immutables)
@@ -407,8 +436,6 @@ dependencies {
     implementation(sylibs.ratingbar)
     implementation(sylibs.composeRatingbar)
 
-    // Google drive
-    implementation(sylibs.google.api.services.drive)
 
     // ZXing Android Embedded
     implementation(sylibs.zxing.android.embedded)

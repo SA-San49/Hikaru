@@ -84,6 +84,9 @@ jobs:
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
           MAL_CLIENT_SECRET: ${{ secrets.MAL_CLIENT_SECRET }}
+          Google_Drive_Client_Id: ${{ secrets.Google_Drive_Client_Id }}
+          Google_Drive_Client_Secret: ${{ secrets.Google_Drive_Client_Secret }}
+          Dropbox_Client_Id: ${{ secrets.Dropbox_Client_Id }}
           DISCORD_RPC_APP_ID: ${{ vars.DISCORD_RPC_APP_ID }}
 
       - name: Rename and validate APKs

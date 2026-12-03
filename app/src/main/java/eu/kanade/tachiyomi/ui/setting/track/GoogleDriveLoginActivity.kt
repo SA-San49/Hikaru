@@ -12,20 +12,38 @@ import uy.kohesive.injekt.api.get
 
 class GoogleDriveLoginActivity : BaseOAuthLoginActivity() {
     private val googleDriveService = Injekt.get<GoogleDriveService>()
+
     override fun handleResult(data: Uri?) {
-        // The callback is reachable by any app on the device, so reject anything that does not
-        // echo the single-use state value issued when this app started the sign-in attempt.
+        val status = data?.getQueryParameter("status")
+        if (status == "ok") {
+            Toast.makeText(
+                this@GoogleDriveLoginActivity,
+                stringResource(SYMR.strings.google_drive_login_success),
+                Toast.LENGTH_LONG,
+            ).show()
+            returnToSettings()
+            return
+        }
+        if (status == "error") {
+            val err = data.getQueryParameter("error").orEmpty().ifBlank { "Unknown error" }
+            Toast.makeText(
+                this@GoogleDriveLoginActivity,
+                stringResource(SYMR.strings.google_drive_login_failed, err),
+                Toast.LENGTH_LONG,
+            ).show()
+            returnToSettings()
+            return
+        }
+
         if (!googleDriveService.consumeOAuthState(data?.getQueryParameter("state"))) {
             Toast.makeText(
                 this@GoogleDriveLoginActivity,
                 stringResource(SYMR.strings.google_drive_login_failed, "invalid or expired sign-in attempt"),
                 Toast.LENGTH_LONG,
             ).show()
-
             returnToSettings()
             return
         }
-
         val code = data?.getQueryParameter("code")
         val error = data?.getQueryParameter("error")
         if (code != null) {
@@ -39,13 +57,12 @@ class GoogleDriveLoginActivity : BaseOAuthLoginActivity() {
                             stringResource(SYMR.strings.google_drive_login_success),
                             Toast.LENGTH_LONG,
                         ).show()
-
                         returnToSettings()
                     },
-                    onFailure = { error ->
+                    onFailure = { err ->
                         Toast.makeText(
                             this@GoogleDriveLoginActivity,
-                            stringResource(SYMR.strings.google_drive_login_failed, error),
+                            stringResource(SYMR.strings.google_drive_login_failed, err),
                             Toast.LENGTH_LONG,
                         ).show()
                         returnToSettings()
@@ -58,7 +75,6 @@ class GoogleDriveLoginActivity : BaseOAuthLoginActivity() {
                 stringResource(SYMR.strings.google_drive_login_failed, error),
                 Toast.LENGTH_LONG,
             ).show()
-
             returnToSettings()
         } else {
             returnToSettings()

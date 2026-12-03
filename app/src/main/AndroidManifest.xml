@@ -362,6 +362,21 @@
             </intent-filter>
         </activity>
         <activity
+            android:name=".ui.setting.cloud.CloudStorageOAuthActivity"
+            android:label="CloudStorageAuth"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+
+                <data
+                    android:scheme="hikaru"
+                    android:host="cloud-auth" />
+            </intent-filter>
+        </activity>
+        <activity
             android:name=".ui.setting.track.GoogleDriveLoginActivity"
             android:label="GoogleDrive"
             android:exported="true">

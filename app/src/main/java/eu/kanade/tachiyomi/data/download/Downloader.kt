@@ -153,6 +153,7 @@ class Downloader(
     }
 
     private fun calculateDynamicConcurrency(host: String): Int {
+        if (host == "127.0.0.1" || host == "localhost") return 1
         if (host.contains("animepahe") || host.contains("sibnet") || host.contains("video.sibnet")) return 1 // Adaptive: Hosters failing with multi-threading
         
         val userThreads = preferences.downloadThreads().get().coerceAtLeast(1)
@@ -325,6 +326,10 @@ class Downloader(
         downloaderJob?.cancel()
         downloaderJob = null
         activeDownloads.clear()
+        val tgDirectKeys = _queueState.value
+            .mapNotNull { dl -> dl.anime.url.takeIf { it.startsWith(TELEGRAM_DIRECT_PREFIX) }?.removePrefix(TELEGRAM_DIRECT_PREFIX) }
+        val cloudDirectKeys = _queueState.value
+            .mapNotNull { dl -> dl.anime.url.takeIf { it.startsWith(CLOUD_DIRECT_PREFIX) }?.removePrefix(CLOUD_DIRECT_PREFIX) }
         _queueState.update {
             it.forEach { download ->
                 download.status = Download.State.NOT_DOWNLOADED
@@ -333,6 +338,12 @@ class Downloader(
             }
             store.clear()
             emptyList()
+        }
+        tgDirectKeys.forEach { key ->
+            eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.onDownloadCancelled(key)
+        }
+        cloudDirectKeys.forEach { key ->
+            eu.kanade.tachiyomi.data.cloud.CloudVideoDownloader.onDownloadCancelled(key)
         }
         notifier.dismissProgress()
         notifier.dismissAll()
@@ -367,7 +378,7 @@ class Downloader(
         if (autoStart) start()
     }
 
-    fun addAllToQueue(downloads: List<Download>) {
+    fun addAllToQueue(downloads: List<Download>, startNow: Boolean = true) {
         _queueState.update { current ->
             val new = current.toMutableList()
             downloads.forEach { download ->
@@ -384,7 +395,7 @@ class Downloader(
             store.addAll(new)
             new
         }
-        start()
+        if (startNow) start()
     }
 
     fun removeFromQueue(anime: Anime) {
@@ -406,6 +417,12 @@ class Downloader(
 
     fun removeFromQueue(episodes: List<Episode>) {
         val episodeIds = episodes.map { it.id }
+        val removedTgKeys = queueState.value
+            .filter { it.episode.id in episodeIds && it.anime.url.startsWith(TELEGRAM_DIRECT_PREFIX) }
+            .map { it.anime.url.removePrefix(TELEGRAM_DIRECT_PREFIX) }
+        val removedCloudKeys = queueState.value
+            .filter { it.episode.id in episodeIds && it.anime.url.startsWith(CLOUD_DIRECT_PREFIX) }
+            .map { it.anime.url.removePrefix(CLOUD_DIRECT_PREFIX) }
         queueState.value.filter { it.episode.id in episodeIds }.forEach {
             if (it.episode.id in activeDownloads.keys) {
                 activeDownloads[it.episode.id]?.cancel()
@@ -417,6 +434,12 @@ class Downloader(
             val new = current.filterNot { it.episode.id in episodeIds }
             store.removeAll(current.filter { it.episode.id in episodeIds })
             new
+        }
+        removedTgKeys.forEach { key ->
+            eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.onDownloadCancelled(key)
+        }
+        removedCloudKeys.forEach { key ->
+            eu.kanade.tachiyomi.data.cloud.CloudVideoDownloader.onDownloadCancelled(key)
         }
         if (_queueState.value.isEmpty()) stop()
     }
@@ -516,6 +539,14 @@ class Downloader(
     }
 
     private suspend fun downloadEpisode(download: Download) {
+        if (download.anime.url.startsWith(TELEGRAM_DIRECT_PREFIX)) {
+            downloadTelegramDirect(download)
+            return
+        }
+        if (download.anime.url.startsWith(CLOUD_DIRECT_PREFIX)) {
+            downloadCloudDirect(download)
+            return
+        }
         val previousState = download.interruptedState ?: download.status
         download.interruptedState = null
 
@@ -874,7 +905,13 @@ class Downloader(
         }
 
         val client = networkHelper.downloadClient
-        val host = Uri.parse(video.videoUrl).host.orEmpty()
+        val downloadUrl = if (video.videoUrl.contains("127.0.0.1:49731/tg") && !video.videoUrl.contains("dl=1")) {
+            val sep = if (video.videoUrl.contains("?")) "&" else "?"
+            "${video.videoUrl}${sep}dl=1"
+        } else {
+            video.videoUrl
+        }
+        val host = Uri.parse(downloadUrl).host.orEmpty()
         val requestedThreads = calculateDynamicConcurrency(host)
         val headers = getHeaders(video)
         var size = download.totalSize
@@ -883,7 +920,7 @@ class Downloader(
             try {
                 executeCancellable(
                     client,
-                    Request.Builder().url(video.videoUrl).headers(headers).head().build(),
+                    Request.Builder().url(downloadUrl).headers(headers).head().build(),
                 ) { response ->
                     if (response.isSuccessful) size = response.header("Content-Length")?.toLongOrNull() ?: -1L
                 }
@@ -952,7 +989,7 @@ class Downloader(
                                 }
 
                                 val request = Request.Builder()
-                                    .url(video.videoUrl)
+                                    .url(downloadUrl)
                                     .headers(headers)
                                     .header("Range", "bytes=$start-$end")
                                     .build()
@@ -982,7 +1019,7 @@ class Downloader(
                                                     (localDownloaded.toDouble() / partTotalSize.coerceAtLeast(1L)).toFloat().coerceIn(0f, 1f)
 
                                                 val now = System.currentTimeMillis()
-                                                if (now - lastUpdate > 500L) {
+                                                if (now - lastUpdate >= 300L) {
                                                     download.update(downloadedBytes.sum(), size, false)
                                                     notifier.onProgressChange(download)
                                                     store.update(download)
@@ -1024,7 +1061,7 @@ class Downloader(
         retry {
             val start = if (finalFile.exists()) finalFile.length() else 0L
             if (size > 0L) download.partProgress[0] = (start.toFloat() / size).coerceIn(0f, 1f)
-            val requestBuilder = Request.Builder().url(video.videoUrl).headers(headers)
+            val requestBuilder = Request.Builder().url(downloadUrl).headers(headers)
             if (start > 0L) requestBuilder.header("Range", "bytes=$start-")
             val coroutineContext = currentCoroutineContext()
 
@@ -1080,7 +1117,7 @@ class Downloader(
                             }
 
                             val now = System.currentTimeMillis()
-                            if (now - lastUpdate > 500L) {
+                            if (now - lastUpdate >= 300L) {
                                 download.update(totalRead, size, false)
                                 notifier.onProgressChange(download)
                                 lastUpdate = now
@@ -1586,7 +1623,7 @@ class Downloader(
             }
             // ANZ <--
             
-            if (now - lastUpdate > 500L) {
+            if (now - lastUpdate >= 300L) {
                 lastUpdate = now
                 notifier.onProgressChange(download)
                 store.update(download)
@@ -1797,7 +1834,64 @@ class Downloader(
         }
     }
 
+
+    private suspend fun downloadTelegramDirect(download: Download) {
+        val key = download.anime.url.removePrefix(TELEGRAM_DIRECT_PREFIX)
+        try {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            download.status = Download.State.DOWNLOADING
+            notifyProgress(download)
+            eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.runQueuedDownload(
+                context = context,
+                download = download,
+                onProgressUpdate = { notifyProgress(download) },
+            )
+            download.status = Download.State.DOWNLOADED
+            notifyProgress(download)
+            _queueState.update { it - download }
+            store.remove(download)
+            notifier.dismissProgress(download)
+        } catch (e: CancellationException) {
+            eu.kanade.tachiyomi.data.telegram.TelegramVideoDownloader.onDownloadCancelled(key)
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Telegram direct download failed: ${download.episode.name}" }
+            download.status = Download.State.ERROR
+            notifyProgress(download)
+            notifier.onError(e.message)
+        }
+    }
+
+    private suspend fun downloadCloudDirect(download: Download) {
+        val key = download.anime.url.removePrefix(CLOUD_DIRECT_PREFIX)
+        try {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            download.status = Download.State.DOWNLOADING
+            notifyProgress(download)
+            eu.kanade.tachiyomi.data.cloud.CloudVideoDownloader.runQueuedDownload(
+                context = context,
+                download = download,
+                onProgressUpdate = { notifyProgress(download) },
+            )
+            download.status = Download.State.DOWNLOADED
+            notifyProgress(download)
+            _queueState.update { it - download }
+            store.remove(download)
+            notifier.dismissProgress(download)
+        } catch (e: CancellationException) {
+            eu.kanade.tachiyomi.data.cloud.CloudVideoDownloader.onDownloadCancelled(key)
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Cloud direct download failed: ${download.episode.name}" }
+            download.status = Download.State.ERROR
+            notifyProgress(download)
+            notifier.onError(e.message)
+        }
+    }
+
     companion object {
+        private const val TELEGRAM_DIRECT_PREFIX = "/tg/direct/"
+        private const val CLOUD_DIRECT_PREFIX = "/cloud/direct/"
         const val TMP_DIR_SUFFIX = "_tmp"
         const val WARNING_NOTIF_TIMEOUT_MS = 30_000L
     }

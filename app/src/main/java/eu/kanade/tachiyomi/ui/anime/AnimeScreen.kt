@@ -248,6 +248,7 @@ class AnimeScreen(
                 onClearAnimeClicked = screenModel::showClearAnimeDialog,
                 onOpenAnimeFolderClicked = { screenModel.openAnimeFolder(successState.source, successState.anime) },
                 onMergeClicked = screenModel::showEditMergedSettings.takeIf { successState.source.id == MERGED_SOURCE_ID },
+                onUnmergeClicked = screenModel::unmergeTelegramEpisodes.takeIf { successState.isTelegramMerged },
                 onMultiBookmarkClicked = screenModel::bookmarkEpisodes,
                 // AM (FILLERMARK) -->
                 onMultiFillermarkClicked = screenModel::fillermarkEpisodes,
@@ -351,7 +352,9 @@ class AnimeScreen(
 
                 is AnimeScreenModel.Dialog.ShowQualities -> {
                     EpisodeOptionsDialogScreen.onDismissDialog = onDismissRequest
-                    val episodeTitle = if (dialog.anime.displayMode == Anime.EPISODE_DISPLAY_NUMBER) {
+                    val forceOriginalName = (dialog.source as? eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource)
+                        ?.useOriginalFileNameForEpisodes() == true
+                    val episodeTitle = if (!forceOriginalName && dialog.anime.displayMode == Anime.EPISODE_DISPLAY_NUMBER) {
                         stringResource(
                             MR.strings.display_mode_episode,
                             formatEpisodeNumber(dialog.episode.episodeNumber),

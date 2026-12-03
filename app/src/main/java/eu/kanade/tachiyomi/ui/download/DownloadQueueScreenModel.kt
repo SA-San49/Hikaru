@@ -8,13 +8,17 @@ import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.databinding.DownloadListBinding
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.sample
@@ -33,9 +37,33 @@ class DownloadQueueScreenModel(
     private val _state = MutableStateFlow(emptyList<DownloadHeaderItem>())
     val state = _state.asStateFlow()
 
+    private val activeTicker = downloadManager.queueState
+        .map { downloads ->
+            downloads.any {
+                it.status == Download.State.DOWNLOADING ||
+                    it.status == Download.State.MERGING ||
+                    it.status == Download.State.DECRYPTING ||
+                    it.status == Download.State.FINALIZING
+            }
+        }
+        .distinctUntilChanged()
+        .flatMapLatest { hasActive ->
+            if (hasActive) {
+                flow {
+                    while (true) {
+                        emit(Unit)
+                        delay(SUMMARY_REFRESH_MS)
+                    }
+                }
+            } else {
+                emptyFlow()
+            }
+        }
+        .onStart { emit(Unit) }
+
     internal val queueSummary = combine(
         downloadManager.queueState,
-        downloadManager.progressFlow().sample(1000).map { Unit }.onStart { emit(Unit) },
+        activeTicker,
     ) { downloads, _ -> createQueueSummary(downloads) }
         .stateIn(
             screenModelScope,
@@ -113,6 +141,22 @@ class DownloadQueueScreenModel(
                 }
                 .collectLatest { newList -> _state.update { newList } }
         }
+
+        screenModelScope.launch {
+            activeTicker.collect {
+                downloadManager.queueState.value.forEach { dl ->
+                    if (
+                        dl.status == Download.State.DOWNLOADING ||
+                        dl.status == Download.State.MERGING ||
+                        dl.status == Download.State.DECRYPTING ||
+                        dl.status == Download.State.FINALIZING
+                    ) {
+                        dl.refreshMetricsIfActive(force = true)
+                        onUpdateProgress(dl)
+                    }
+                }
+            }
+        }
     }
 
     private fun createQueueSummary(downloads: List<Download>): DownloadQueueSummary {
@@ -127,15 +171,24 @@ class DownloadQueueScreenModel(
         }
         val failedCount = downloads.count { it.status == Download.State.ERROR }
         val remainingCount = active.size + waitingCount + failedCount
-        val activeEtas = active
-            .filter { it.status == Download.State.DOWNLOADING }
-            .mapNotNull { it.etaSecondsRemaining }
         val maxConcurrentDownloads = downloadManager.maxConcurrentDownloads
-        val progress = if (remainingCount == 0) {
-            0
-        } else {
-            (active.sumOf { it.progress } / remainingCount).coerceIn(0, 100)
+        val queuedItems = downloads.filter {
+            it.status == Download.State.QUEUE || it.status == Download.State.PAUSED
         }
+        val trackedItems = active + queuedItems
+        val allKnownSizes = trackedItems.isNotEmpty() && trackedItems.all { it.totalSize > 0L }
+        val progressFraction = when {
+            remainingCount == 0 -> 0f
+            allKnownSizes -> {
+                val totalBytes = trackedItems.sumOf { it.totalSize }.coerceAtLeast(1L)
+                val doneBytes = trackedItems.sumOf { it.downloadedBytesCount.coerceIn(0L, it.totalSize) }
+                (doneBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            }
+            else -> (active.sumOf { it.exactProgressFraction.toDouble() } / remainingCount)
+                .toFloat()
+                .coerceIn(0f, 1f)
+        }
+        val progress = (progressFraction * PERCENT_MAX_INT).toInt().coerceIn(0, PERCENT_MAX_INT)
 
         return DownloadQueueSummary(
             remainingCount = remainingCount,
@@ -143,12 +196,11 @@ class DownloadQueueScreenModel(
             waitingCount = waitingCount,
             failedCount = failedCount,
             progressPercent = progress,
+            progressFraction = progressFraction,
             speedBytesPerSecond = active.sumOf { it.speedBytesPerSecond.toLong().coerceAtLeast(0L) },
-            etaSeconds = DownloadQueueEtaEstimator.estimate(
-                activeEtasSeconds = activeEtas,
-                waitingCount = waitingCount,
+            etaSeconds = DownloadQueueEtaEstimator.estimateFromDownloads(
+                downloads = downloads,
                 maxConcurrentDownloads = maxConcurrentDownloads,
-                activeCount = active.size,
             ),
         )
     }
@@ -163,9 +215,9 @@ class DownloadQueueScreenModel(
         .stateIn(screenModelScope, SharingStarted.Eagerly, false)
 
     fun getDownloadStatusFlow() = downloadManager.statusFlow()
-        .sample(1000)
+        .sample(SUMMARY_REFRESH_MS)
     fun getDownloadProgressFlow() = downloadManager.progressFlow()
-        .sample(1000)
+        .sample(SUMMARY_REFRESH_MS)
 
     fun startDownloads() = downloadManager.startDownloads()
     fun pauseDownloads() = downloadManager.pauseDownloads()
@@ -188,7 +240,6 @@ class DownloadQueueScreenModel(
 
     fun onStatusChange(download: Download) {
         onUpdateProgress(download)
-        onUpdateDownloadedPages(download)
     }
 
     private fun onUpdateProgress(download: Download) {
@@ -202,8 +253,19 @@ class DownloadQueueScreenModel(
     }
 
     private fun getHolder(download: Download): DownloadHolder? {
-        return if (::controllerBinding.isInitialized) {
-            controllerBinding.root.findViewHolderForItemId(download.episode.id) as? DownloadHolder
-        } else null
+        if (!::controllerBinding.isInitialized) return null
+        val recycler = controllerBinding.root
+        val targetId = download.episode.id
+        for (i in 0 until recycler.childCount) {
+            val child = recycler.getChildAt(i) ?: continue
+            val holder = recycler.getChildViewHolder(child) as? DownloadHolder ?: continue
+            if (holder.boundEpisodeId == targetId) return holder
+        }
+        return recycler.findViewHolderForItemId(targetId) as? DownloadHolder
+    }
+
+    private companion object {
+        const val SUMMARY_REFRESH_MS = 1_250L
+        const val PERCENT_MAX_INT = 100
     }
 }

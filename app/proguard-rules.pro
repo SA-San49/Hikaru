@@ -148,21 +148,6 @@
 -keep class com.google.firebase.installations.** { *; }
 -keep interface com.google.firebase.installations.** { *; }
 
-# Google Drive
--keep class com.google.api.services.** { *; }
-
-# Google OAuth
--keep class com.google.api.client.** { *; }
-
-# SY -->
-# SqlCipher
--keepclassmembers class net.zetetic.database.sqlcipher.SQLiteCustomFunction { *; }
--keepclassmembers class net.zetetic.database.sqlcipher.SQLiteConnection { *; }
--keepclassmembers class net.zetetic.database.sqlcipher.SQLiteGlobal { *; }
--keepclassmembers class net.zetetic.database.sqlcipher.SQLiteDebug { *; }
--keepclassmembers class net.zetetic.database.sqlcipher.SQLiteDebug$* { *; }
-# SY <--
-
 # Design library
 -dontwarn com.google.android.material.**
 -keep class com.google.android.material.** { *; }
@@ -290,8 +275,6 @@
  -keep,allowoptimization class * extends uy.kohesive.injekt.api.TypeReference
  -keep,allowoptimization public class io.requery.android.database.sqlite.SQLiteConnection { *; }
 
- # Keep apache http client
- -keep class org.apache.http.** { *; }
 
 # Suggested rules
 -dontwarn com.oracle.svm.core.annotate.AutomaticFeature
@@ -318,3 +301,11 @@
 -dontwarn org.ietf.jgss.GSSManager
 -dontwarn org.ietf.jgss.GSSName
 -dontwarn org.ietf.jgss.Oid
+
+# TDLib (Telegram client)
+-keep class org.drinkless.tdlib.** { *; }
+-dontwarn org.drinkless.tdlib.**
+
+# ZXing QR Code generation (Telegram QR login)
+-keep class com.google.zxing.** { *; }
+-dontwarn com.google.zxing.**

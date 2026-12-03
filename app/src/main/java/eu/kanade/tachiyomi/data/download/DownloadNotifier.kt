@@ -117,11 +117,13 @@ internal class DownloadNotifier(private val context: Context) {
                 context.stringResource(MR.strings.action_pause),
                 NotificationReceiver.pauseAnimeDownloadsPendingBroadcast(context),
             )
-            addAction(
-                R.drawable.ic_book_24dp,
-                context.stringResource(MR.strings.action_show_anime),
-                NotificationReceiver.openAnimeEntryPendingActivity(context, download.anime.id),
-            )
+            if (download.anime.id > 0L) {
+                addAction(
+                    R.drawable.ic_book_24dp,
+                    context.stringResource(MR.strings.action_show_anime),
+                    NotificationReceiver.openAnimeEntryPendingActivity(context, download.anime.id),
+                )
+            }
 
             val downloadingProgressText = if (download.progress <= 0 && download.downloadedSize.isEmpty() && download.status == Download.State.DOWNLOADING) {
                 context.stringResource(MR.strings.update_check_notification_download_in_progress)
