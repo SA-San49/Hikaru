@@ -50,8 +50,8 @@ android {
     defaultConfig {
         applicationId = "app.hikaru"
 
-        versionCode = 224
-        versionName = "0.5.224"
+        versionCode = 225
+        versionName = "0.5.225"
 
         manifestPlaceholders["author"] = "@SA-San49"
 
