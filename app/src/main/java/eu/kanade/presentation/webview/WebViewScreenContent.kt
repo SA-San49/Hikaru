@@ -141,7 +141,7 @@ fun WebViewScreenContent(
                 view: WebView?,
                 request: WebResourceRequest?,
             ): Boolean {
-                val req = request ?: return super.shouldOverrideUrlLoading(view, request)
+                val req = request ?: return false
                 val targetUrl = req.url?.toString().orEmpty()
 
                 if (targetUrl.startsWith("blob:http", ignoreCase = true)) {
