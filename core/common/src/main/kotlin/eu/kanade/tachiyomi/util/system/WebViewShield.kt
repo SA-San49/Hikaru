@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.util.system
 
 import android.net.Uri
+import android.os.SystemClock
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
@@ -21,7 +22,10 @@ object WebViewShield {
     private const val HTTP_NO_CONTENT = 204
     private const val MIN_DOMAIN_PARTS = 2
     private const val MULTI_PART_TLD_MIN_PARTS = 3
+    private const val THREE_PART_TLD_MIN_PARTS = 4
+    private const val IPV4_DOT_COUNT = 3
     private const val MAX_CACHE_SECONDS = 86400
+    private const val USER_GESTURE_REDIRECT_WINDOW_MS = 5_000L
     private const val LONG_SUSPICIOUS_HOST_LENGTH = 22
 
     private val EMPTY_BYTES = ByteArray(0)
@@ -428,9 +432,28 @@ object WebViewShield {
     )
 
     private val MULTI_PART_PUBLIC_SUFFIXES: Set<String> = hashSetOf(
-        "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "co.jp", "ne.jp", "or.jp",
-        "com.br", "com.mx", "co.kr", "co.in", "co.id", "com.tw", "com.hk", "com.sg",
-        "com.tr", "com.ar", "co.nz", "co.za", "com.ua", "com.pl", "com.vn",
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp",
+        "com.cn", "net.cn", "org.cn", "edu.cn", "gov.cn",
+        "com.br", "net.br", "org.br", "com.mx", "org.mx",
+        "co.kr", "or.kr", "ne.kr", "co.in", "net.in", "org.in",
+        "co.id", "or.id", "web.id", "com.tw", "org.tw", "com.hk", "org.hk",
+        "com.sg", "org.sg", "com.my", "org.my", "com.ph", "org.ph", "com.pk",
+        "co.th", "in.th", "or.th", "com.vn", "org.vn", "com.bd",
+        "com.tr", "org.tr", "com.ar", "com.co", "com.pe", "com.ve", "com.ec", "com.uy",
+        "co.nz", "net.nz", "org.nz", "co.za", "org.za", "co.il", "org.il",
+        "com.sa", "com.eg", "com.ng", "com.ua", "org.ua", "com.pl", "net.pl", "org.pl",
+        "com.ru", "net.ru", "org.ru", "pp.ru", "com.es", "org.es", "nom.es",
+        "com.pt", "com.gr", "com.ro", "com.hr", "com.cy", "com.mt",
+        // Multi-tenant hosting & dynamic DNS suffixes where each subdomain is an independent site
+        "github.io", "gitlab.io", "pages.dev", "workers.dev", "netlify.app", "vercel.app",
+        "web.app", "firebaseapp.com", "appspot.com", "herokuapp.com", "onrender.com",
+        "fly.dev", "railway.app", "blogspot.com", "wordpress.com", "tumblr.com",
+        "wixsite.com", "weebly.com", "carrd.co", "notion.site", "s3.amazonaws.com",
+        "cloudfront.net", "azurewebsites.net", "storage.googleapis.com", "r2.dev",
+        "b-cdn.net", "eu.org", "ddns.net", "duckdns.org", "no-ip.org", "myshopify.com",
+        "substack.com", "medium.com",
     )
 
     /**
@@ -478,7 +501,36 @@ object WebViewShield {
         turboMode: Boolean = false,
         isChallengeOnly: Boolean = false,
     ): WebResourceResponse? {
-        if (request.isForMainFrame) return null
+        if (request.isForMainFrame) {
+            // Android WebView does not call shouldOverrideUrlLoading for POST form submissions.
+            // Guard cross-site POST navigations targeting blocked or suspicious ad destinations.
+            if (request.method.equals("POST", ignoreCase = true)) {
+                val postUri = request.url ?: return null
+                val postScheme = postUri.scheme?.lowercase(Locale.ENGLISH)
+                if (postScheme != "http" && postScheme != "https") {
+                    return createBlockedResponse("")
+                }
+                val postHost = postUri.host?.lowercase(Locale.ENGLISH) ?: return null
+                if (isAuthOrChallengeHost(postHost)) return null
+                if (isBlockedHost(postHost)) {
+                    return createBlockedResponse(postUri.path?.lowercase(Locale.ENGLISH).orEmpty())
+                }
+                val originHost = extractHost(pageUrl)
+                val isCrossSite = originHost != null && registrableDomain(postHost) != registrableDomain(originHost)
+                if (isCrossSite) {
+                    val postPath = postUri.path?.lowercase(Locale.ENGLISH).orEmpty()
+                    val postUrlLower = postUri.toString().lowercase(Locale.ENGLISH)
+                    if (
+                        isChallengeOnly ||
+                        !request.hasGesture() ||
+                        isSuspiciousRedirectDestination(postHost, postPath, postUrlLower)
+                    ) {
+                        return createBlockedResponse(postPath)
+                    }
+                }
+            }
+            return null
+        }
 
         val uri = request.url ?: return null
         val scheme = uri.scheme?.lowercase(Locale.ENGLISH) ?: return null
@@ -552,6 +604,9 @@ object WebViewShield {
         currentPageUrl: String?,
         initialUrl: String?,
         hasFinishedInitialLoad: Boolean,
+        isChallengeOnly: Boolean = false,
+        lastUserGestureAtMs: Long = 0L,
+        nowMs: Long = SystemClock.elapsedRealtime(),
     ): Boolean {
         val uri = request.url ?: return true
         val urlStr = uri.toString()
@@ -602,11 +657,21 @@ object WebViewShield {
             return true
         }
 
-        // Unsolicited automatic cross-domain redirect (JS window.location, meta refresh, hidden iframe hijack)
-        if (!request.hasGesture()) {
-            // Allow genuine initial HTTP 301/302 domain migrations before first page finishes loading
+        // In challenge-only mode (Cloudflare interceptor), block ALL cross-domain navigations
+        // outside trusted auth/challenge hosts (including redirects during startup).
+        if (isChallengeOnly) {
+            return true
+        }
+
+        // Apply no-gesture cross-domain redirect blocking only to main-frame navigations so
+        // legitimate cross-origin iframes (e.g. embedded players) continue loading, while
+        // still allowing user-clicked cross-domain HTTP redirect chains within a short window.
+        if (request.isForMainFrame && !request.hasGesture()) {
+            val isUserInitiatedRedirectChain = request.isRedirect &&
+                lastUserGestureAtMs > 0L &&
+                (nowMs - lastUserGestureAtMs) in 0L..USER_GESTURE_REDIRECT_WINDOW_MS
             val isLegitInitialMigration = request.isRedirect && !hasFinishedInitialLoad
-            if (!isLegitInitialMigration) {
+            if (!isUserInitiatedRedirectChain && !isLegitInitialMigration) {
                 return true
             }
         }
@@ -723,14 +788,34 @@ object WebViewShield {
      */
     fun registrableDomain(host: String): String {
         val clean = host.lowercase(Locale.ENGLISH).trimEnd('.')
+        if (clean.contains(':') || isIpv4Literal(clean)) return clean
         val parts = clean.split('.')
         if (parts.size <= MIN_DOMAIN_PARTS) return clean
         val lastTwo = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
+        if (parts.size >= THREE_PART_TLD_MIN_PARTS) {
+            val lastThree = "${parts[parts.size - 3]}.$lastTwo"
+            if (lastThree in MULTI_PART_PUBLIC_SUFFIXES) {
+                return "${parts[parts.size - 4]}.$lastThree"
+            }
+        }
         return if (lastTwo in MULTI_PART_PUBLIC_SUFFIXES && parts.size >= MULTI_PART_TLD_MIN_PARTS) {
             "${parts[parts.size - 3]}.$lastTwo"
         } else {
             lastTwo
         }
+    }
+
+    private fun isIpv4Literal(host: String): Boolean {
+        if (host.isEmpty()) return false
+        var dots = 0
+        for (ch in host) {
+            if (ch == '.') {
+                dots++
+            } else if (ch !in '0'..'9') {
+                return false
+            }
+        }
+        return dots == IPV4_DOT_COUNT
     }
 
     /**

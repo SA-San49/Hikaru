@@ -247,6 +247,8 @@
     <string name="pref_remember_aspect_ratio">Remember custom aspect ratio globally</string>
 
     <string name="pref_hosters">Hosters</string>
+    <string name="pref_quick_stream">QuickStream</string>
+    <string name="pref_quick_stream_summary">Prioritizes only the server selected in extension settings for faster startup. Other servers stay idle and only load as fallbacks if the prioritized server fails (or when tapped in Qualities).</string>
     <string name="pref_hosters_show_failure">Display failed hosters</string>
     <string name="pref_hosters_show_empty">Display empty hosters</string>
     <string name="pref_default_stream_per_anime">Remember default stream per anime</string>

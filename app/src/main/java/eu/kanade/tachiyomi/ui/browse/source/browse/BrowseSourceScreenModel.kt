@@ -9,9 +9,9 @@ import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.unit.dp
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
+import androidx.paging.PagingSource
+import androidx.paging.PagingState
 import androidx.paging.cachedIn
-import androidx.paging.filter
-import androidx.paging.map
 import cafe.adriel.voyager.core.model.StateScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
 import eu.kanade.core.preference.asState
@@ -34,6 +34,7 @@ import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -217,42 +218,71 @@ class BrowseSourceScreenModel(
             Pager(
                 PagingConfig(
                     pageSize = 20,
-                    prefetchDistance = 4,
+                    prefetchDistance = 9,
                     initialLoadSize = 20,
                     enablePlaceholders = false,
                 ),
             ) {
-                getRemoteAnime.subscribe(sourceId, listing.query ?: "", listing.filters)
-            }.flow.map { pagingData ->
-                val filtered = pagingData.map {
-                    val domainAnime = it.toDomainAnime(sourceId)
-                    var localAnime = networkToLocalAnime.getLocal(domainAnime)
-                    if (source is ExternalCatalogueSource) {
-                        val freshThumb = domainAnime.thumbnailUrl
-                        val thumbChanged = !freshThumb.isNullOrBlank() && freshThumb != localAnime.thumbnailUrl
-                        if (thumbChanged && (!localAnime.favorite || localAnime.thumbnailUrl.isNullOrBlank())) {
-                            val now = System.currentTimeMillis()
-                            updateAnime.await(
-                                AnimeUpdate(
-                                    id = localAnime.id,
-                                    thumbnailUrl = freshThumb,
-                                    coverLastModified = now,
-                                ),
-                            )
-                            localAnime = localAnime.copy(
-                                ogThumbnailUrl = freshThumb,
-                                coverLastModified = now,
-                            )
+                val remotePagingSource = getRemoteAnime.subscribe(sourceId, listing.query ?: "", listing.filters)
+                object : PagingSource<Long, StateFlow<Anime>>() {
+                    override suspend fun load(params: LoadParams<Long>): LoadResult<Long, StateFlow<Anime>> {
+                        return when (val result = remotePagingSource.load(params)) {
+                            is LoadResult.Error -> LoadResult.Error(result.throwable)
+                            is LoadResult.Invalid -> LoadResult.Invalid()
+                            is LoadResult.Page -> {
+                                val domainAnimes = result.data.map { it.toDomainAnime(sourceId) }
+                                // Hydrate the entire page in ONE atomic SQLite transaction instead of N serial commits
+                                val hydrated = networkToLocalAnime.awaitBatch(domainAnimes).toMutableList()
+                                if (source is ExternalCatalogueSource) {
+                                    val now = System.currentTimeMillis()
+                                    val thumbUpdates = mutableListOf<AnimeUpdate>()
+                                    for (idx in hydrated.indices) {
+                                        val localAnime = hydrated[idx]
+                                        val freshThumb = domainAnimes[idx].thumbnailUrl
+                                        val thumbChanged = !freshThumb.isNullOrBlank() &&
+                                            freshThumb != localAnime.thumbnailUrl
+                                        if (thumbChanged &&
+                                            (!localAnime.favorite || localAnime.thumbnailUrl.isNullOrBlank())
+                                        ) {
+                                            thumbUpdates.add(
+                                                AnimeUpdate(
+                                                    id = localAnime.id,
+                                                    thumbnailUrl = freshThumb,
+                                                    coverLastModified = now,
+                                                ),
+                                            )
+                                            hydrated[idx] = localAnime.copy(
+                                                ogThumbnailUrl = freshThumb,
+                                                coverLastModified = now,
+                                            )
+                                        }
+                                    }
+                                    if (thumbUpdates.isNotEmpty()) {
+                                        updateAnime.awaitAll(thumbUpdates)
+                                    }
+                                }
+                                val visible = if (hideInLibraryItems) {
+                                    hydrated.filter { !it.favorite }
+                                } else {
+                                    hydrated
+                                }
+                                LoadResult.Page(
+                                    data = visible.map { MutableStateFlow(it).asStateFlow() },
+                                    prevKey = result.prevKey,
+                                    nextKey = result.nextKey,
+                                )
+                            }
                         }
                     }
-                    MutableStateFlow(localAnime).asStateFlow()
+
+                    override fun getRefreshKey(state: PagingState<Long, StateFlow<Anime>>): Long? {
+                        return state.anchorPosition?.let { anchorPosition ->
+                            val anchorPage = state.closestPageToPosition(anchorPosition)
+                            anchorPage?.prevKey ?: anchorPage?.nextKey
+                        }
+                    }
                 }
-                if (hideInLibraryItems) {
-                    filtered.filter { !it.value.favorite }
-                } else {
-                    filtered
-                }
-            }.cachedIn(screenModelScope)
+            }.flow.cachedIn(screenModelScope)
         }
         .stateIn(screenModelScope, SharingStarted.Lazily, emptyFlow())
 

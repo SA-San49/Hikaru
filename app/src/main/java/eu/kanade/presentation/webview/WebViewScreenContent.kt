@@ -50,7 +50,9 @@ import kotlinx.collections.immutable.persistentListOf
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.i18n.stringResource
+import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 @Composable
@@ -86,6 +88,7 @@ fun WebViewScreenContent(
     // Lock-free references for WebViewClient callbacks executed on Chromium's IO thread
     val currentUrlRef = remember { AtomicReference(url) }
     val hasFinishedInitialLoadRef = remember { AtomicBoolean(false) }
+    val lastUserGestureNavAtMsRef = remember { AtomicLong(0L) }
     val turboModeRef = remember { AtomicBoolean(turboMode) }
 
     val webClient = remember {
@@ -153,14 +156,20 @@ fun WebViewScreenContent(
                     return false
                 }
 
+                val nowMs = SystemClock.elapsedRealtime()
                 if (WebViewShield.shouldBlockNavigation(
                         request = req,
                         currentPageUrl = currentUrlRef.get(),
                         initialUrl = url,
                         hasFinishedInitialLoad = hasFinishedInitialLoadRef.get(),
+                        lastUserGestureAtMs = lastUserGestureNavAtMsRef.get(),
+                        nowMs = nowMs,
                     )
                 ) {
                     return true
+                }
+                if (req.isForMainFrame && req.hasGesture()) {
+                    lastUserGestureNavAtMsRef.set(nowMs)
                 }
 
                 // Attach custom non-UA headers (e.g. Referer/Auth) only when actually needed;

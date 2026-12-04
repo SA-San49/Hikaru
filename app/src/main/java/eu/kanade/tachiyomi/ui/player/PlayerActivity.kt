@@ -101,8 +101,10 @@ import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import `is`.xyz.mpv.MPVLib
 import okhttp3.Headers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
@@ -128,6 +130,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Calendar
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.floor
 
@@ -158,7 +161,12 @@ class PlayerActivity : BaseActivity() {
     }
 
     private var mediaSession: MediaSession? = null
+    private val httpServerLock = Any()
     private var httpServer: HttpServer? = null
+    private var httpServerJob: Job? = null
+    private var httpServerOriginalVideo: Video? = null
+    private var httpServerRewrittenVideo: Video? = null
+    private val videoSelectionGeneration = AtomicLong(0L)
     private val gesturePreferences: GesturePreferences by lazy { viewModel.gesturePreferences }
     private val playerPreferences: PlayerPreferences by lazy { viewModel.playerPreferences }
     private val audioPreferences: AudioPreferences = Injekt.get()
@@ -473,11 +481,8 @@ class PlayerActivity : BaseActivity() {
         player.initialized = false
         player.destroy()
         castManager.cleanup()
-        try {
-            httpServer?.stop()
-        } catch (_: Exception) {
-        }
-        httpServer = null
+        videoSelectionGeneration.incrementAndGet()
+        stopExtensionHttpServer(restoreVideo = true)
 
         eu.kanade.tachiyomi.data.telegram.Td.onPlaybackStopped()
         // AM (DISCORD) -->
@@ -1537,6 +1542,9 @@ class PlayerActivity : BaseActivity() {
                 MPVLib.command(arrayOf("set", "start", "${player.timePos}"))
             }
         }
+        val generation = videoSelectionGeneration.incrementAndGet()
+        stopExtensionHttpServer(restoreVideo = false)
+
         if (video.videoUrl.startsWith(TorrentServerUtils.hostUrl) ||
             video.videoUrl.startsWith("magnet") ||
             video.videoUrl.endsWith(".torrent")
@@ -1544,35 +1552,99 @@ class PlayerActivity : BaseActivity() {
             launchIO {
                 TorrentServerService.start()
                 TorrentServerService.wait(10)
-                torrentLinkHandler(video.videoUrl, video.quality)
+                if (videoSelectionGeneration.get() == generation && !player.isExiting) {
+                    torrentLinkHandler(video.videoUrl, video.quality)
+                }
             }
         } else if (video.usesHttpServer()) {
-            launchIO {
+            val source = viewModel.currentSource.value as? AnimeHttpSource
+            val job = lifecycleScope.launch(Dispatchers.IO) {
+                var newServer: HttpServer? = null
                 try {
-                    httpServer?.stop()
-                    httpServer = (viewModel.currentSource.value as? AnimeHttpSource)?.createHttpServer()
-                    httpServer?.start()
-                    val port = httpServer?.listeningPort ?: 0
+                    if (videoSelectionGeneration.get() != generation || player.isExiting) return@launch
+                    newServer = source?.createHttpServer() ?: run {
+                        logcat(LogPriority.ERROR) { "Extension does not provide an HttpServer" }
+                        return@launch
+                    }
+                    newServer.start()
+                    val port = newServer.listeningPort
                     if (port <= 0) {
+                        newServer.stop()
                         logcat(LogPriority.ERROR) { "Failed to start extension HttpServer (invalid port: $port)" }
-                        return@launchIO
+                        return@launch
                     }
                     val rewrittenVideo = video.copyHttpServer(port)
+                    val adopted = synchronized(httpServerLock) {
+                        if (videoSelectionGeneration.get() != generation || player.isExiting) {
+                            false
+                        } else {
+                            httpServer = newServer
+                            httpServerOriginalVideo = video
+                            httpServerRewrittenVideo = rewrittenVideo
+                            true
+                        }
+                    }
+                    if (!adopted) {
+                        try {
+                            newServer.stop()
+                        } catch (_: Exception) {
+                        }
+                        return@launch
+                    }
                     viewModel.updateVideo(rewrittenVideo)
                     MPVLib.command(arrayOf("loadfile", parseVideoUrl(rewrittenVideo.videoUrl)))
+                } catch (e: CancellationException) {
+                    try {
+                        newServer?.stop()
+                    } catch (_: Exception) {
+                    }
+                    throw e
                 } catch (e: Exception) {
+                    try {
+                        newServer?.stop()
+                    } catch (_: Exception) {
+                    }
                     logcat(LogPriority.ERROR, e) { "Failed to start extension HttpServer" }
                 }
             }
-        } else {
-            try {
-                httpServer?.stop()
-            } catch (_: Exception) {
+            synchronized(httpServerLock) {
+                httpServerJob = job
             }
-            httpServer = null
+        } else {
             MPVLib.command(arrayOf("loadfile", parseVideoUrl(video.videoUrl)))
         }
         updateDiscordRPC(exitingPlayer = false)
+    }
+
+    private fun stopExtensionHttpServer(restoreVideo: Boolean) {
+        val serverToStop: HttpServer?
+        val jobToCancel: Job?
+        val videoToRestore: Video?
+        synchronized(httpServerLock) {
+            jobToCancel = httpServerJob
+            httpServerJob = null
+            serverToStop = httpServer
+            httpServer = null
+            videoToRestore = if (
+                restoreVideo &&
+                httpServerOriginalVideo != null &&
+                viewModel.currentVideo.value === httpServerRewrittenVideo
+            ) {
+                httpServerOriginalVideo
+            } else {
+                null
+            }
+            httpServerOriginalVideo = null
+            httpServerRewrittenVideo = null
+        }
+        jobToCancel?.cancel()
+        if (videoToRestore != null) {
+            viewModel.updateVideo(videoToRestore)
+        }
+        try {
+            serverToStop?.stop()
+        } catch (_: Exception) {
+        }
     }
 
     private fun torrentLinkHandler(videoUrl: String, quality: String) {

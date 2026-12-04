@@ -12,6 +12,7 @@ import androidx.work.WorkQuery
 import androidx.work.WorkerParameters
 import eu.kanade.domain.anime.interactor.UpdateAnime
 import eu.kanade.domain.anime.model.copyFrom
+import eu.kanade.tachiyomi.animesource.model.FetchType
 import tachiyomi.domain.anime.model.toSAnime
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.notification.Notifications
@@ -121,7 +122,21 @@ class MetadataUpdateJob(private val context: Context, workerParams: WorkerParame
                                 ) {
                                     val source = sourceManager.get(anime.source) ?: return@withUpdateNotification
                                     try {
-                                        val networkAnime = source.getAnimeDetails(anime.toSAnime())
+                                        val networkAnime = if (anime.fetchType == FetchType.Seasons) {
+                                            source.getAnimeSeasonUpdate(
+                                                anime = anime.toSAnime(),
+                                                seasons = emptyList(),
+                                                fetchDetails = true,
+                                                fetchSeasons = false,
+                                            ).anime
+                                        } else {
+                                            source.getAnimeEpisodeUpdate(
+                                                anime = anime.toSAnime(),
+                                                episodes = emptyList(),
+                                                fetchDetails = true,
+                                                fetchEpisodes = false,
+                                            ).anime
+                                        }
                                         val updatedAnime = anime.prepUpdateCover(coverCache, networkAnime, true)
                                             .copyFrom(networkAnime)
                                         try {

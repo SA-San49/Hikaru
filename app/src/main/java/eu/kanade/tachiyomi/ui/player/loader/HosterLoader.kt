@@ -86,8 +86,12 @@ class HosterLoader {
             source: AnimeSource,
             hosterList: List<Hoster>,
             defaultSelector: String,
+            quickStream: Boolean = false,
         ): Video? {
             if (defaultSelector.isBlank()) return null
+            if (quickStream) {
+                return resolveQuickStream(source, hosterList, defaultSelector)
+            }
             val hosterStates = MutableList<HosterState>(hosterList.size) { HosterState.Idle("") }
             val semaphore = Semaphore(HOSTER_LOAD_CONCURRENCY)
             // Prioritize hosters whose name matches the default selector so we hit early-return immediately
@@ -144,7 +148,14 @@ class HosterLoader {
             }
         }
 
-        suspend fun getBestVideo(source: AnimeSource, hosterList: List<Hoster>): Video? {
+        suspend fun getBestVideo(
+            source: AnimeSource,
+            hosterList: List<Hoster>,
+            quickStream: Boolean = false,
+        ): Video? {
+            if (quickStream) {
+                return resolveQuickStream(source, hosterList, defaultSelector = "")
+            }
             val hosterStates = MutableList<HosterState>(hosterList.size) { HosterState.Idle("") }
             val semaphore = Semaphore(HOSTER_LOAD_CONCURRENCY)
 
@@ -220,6 +231,54 @@ class HosterLoader {
                 e.video
             } finally {
                 // Ensure everything is cleaned up
+            }
+        }
+
+        /**
+         * QuickStream sequential loader: loads ONLY the prioritized server selected in extension
+         * settings (index 0 after sortHosters()) first; fallback servers are never fetched unless
+         * the prioritized server fails to return a playable video.
+         */
+        private suspend fun resolveQuickStream(
+            source: AnimeSource,
+            hosterList: List<Hoster>,
+            defaultSelector: String,
+        ): Video? {
+            if (hosterList.isEmpty()) return null
+            val prioritizedIndices = hosterList.indices.sortedBy { idx ->
+                when {
+                    idx == 0 -> 0
+                    defaultSelector.isNotBlank() &&
+                        hosterList[idx].hosterName.isNotBlank() &&
+                        defaultSelector.contains(hosterList[idx].hosterName, ignoreCase = true) -> 1
+                    else -> 2 + idx
+                }
+            }
+            return withContext(Dispatchers.IO) {
+                for (hosterIdx in prioritizedIndices) {
+                    val hosterState = EpisodeLoader.loadHosterVideos(source, hosterList[hosterIdx])
+                    if (hosterState !is HosterState.Ready || hosterState.videoList.isEmpty()) continue
+
+                    val candidateIndices = buildList {
+                        if (defaultSelector.isNotBlank()) {
+                            DefaultStreamSelector.findRankedInHosters(defaultSelector, listOf(hosterState))
+                                .forEach { (_, vIdx) -> add(vIdx) }
+                        }
+                        hosterState.videoList.forEachIndexed { vIdx, video ->
+                            if (video.preferred) add(vIdx)
+                        }
+                        hosterState.videoList.indices.forEach { add(it) }
+                    }.distinct()
+
+                    for (videoIdx in candidateIndices) {
+                        val video = hosterState.videoList.getOrNull(videoIdx) ?: continue
+                        val resolved = getResolvedVideo(source, video)
+                        if (resolved?.videoUrl?.isNotEmpty() == true) {
+                            return@withContext resolved
+                        }
+                    }
+                }
+                null
             }
         }
 

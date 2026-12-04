@@ -284,7 +284,7 @@ open class Video(
     }
 
     fun copyHttpServer(port: Int): Video {
-        val newHost = "http://localhost:$port"
+        val newHost = "http://127.0.0.1:$port"
         return this.copy(
             videoUrl = localUrl.replace(videoUrl, newHost),
             subtitleTracks = subtitleTracks.map {
@@ -305,7 +305,7 @@ open class Video(
 
     companion object {
         const val MPV_ARGS_TAG = "ANIYOMI_MPV_ARGS"
-        private val localUrl = Regex("""http:\/\/localhost:1(?!\d)""")
+        private val localUrl = Regex("""http://(?:localhost|127\.0\.0\.1):1(?!\d)""")
     }
 }
 

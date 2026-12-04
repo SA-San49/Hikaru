@@ -117,7 +117,7 @@ fun WebView.setDefaultSettings() {
         useWideViewPort = true
         loadWithOverviewMode = true
         cacheMode = WebSettings.LOAD_DEFAULT
-        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
 
         // Anti-popup & slow-internet media savings
         javaScriptCanOpenWindowsAutomatically = false
@@ -129,7 +129,7 @@ fun WebView.setDefaultSettings() {
             offscreenPreRaster = true
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            safeBrowsingEnabled = false
+            safeBrowsingEnabled = true
         }
 
         // Allow zooming
@@ -140,7 +140,7 @@ fun WebView.setDefaultSettings() {
 
     val cookieManager = CookieManager.getInstance()
     cookieManager.setAcceptCookie(true)
-    cookieManager.setAcceptThirdPartyCookies(this, true)
+    cookieManager.setAcceptThirdPartyCookies(this, false)
 }
 
 private fun WebView.getWebViewMajorVersion(): Int {

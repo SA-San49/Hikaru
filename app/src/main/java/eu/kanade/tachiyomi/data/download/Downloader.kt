@@ -570,6 +570,7 @@ class Downloader(
 
         notifier.onProgressChange(download)
         var httpServer: eu.kanade.tachiyomi.animesource.model.HttpServer? = null
+        var originalHttpServerVideo: Video? = null
         try {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             
@@ -609,7 +610,9 @@ class Downloader(
                 } ?: throw Exception(context.stringResource(MR.strings.video_list_empty_error))
             }.also { download.video = it }
 
-            if (video.usesHttpServer()) {
+            val usesExtensionHttpServer = video.usesHttpServer()
+            if (usesExtensionHttpServer) {
+                originalHttpServerVideo = video
                 val httpSource = download.source as? eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
                 httpServer = httpSource?.createHttpServer()
                 httpServer?.start()
@@ -636,9 +639,13 @@ class Downloader(
                 logcat(LogPriority.WARN, e) { "Subtitles failed but continuing download: ${e.message}" }
             }
 
-            if (download.changeDownloader) {
+            if (download.changeDownloader && !usesExtensionHttpServer) {
                 val success = externalDownload(download, animeDir, episodeDirname)
                 if (success) return else throw Exception("Could not open external downloader")
+            } else if (download.changeDownloader && usesExtensionHttpServer) {
+                logcat(LogPriority.WARN) {
+                    "Extension HTTP server stream cannot be handed off to an external downloader; using internal downloader"
+                }
             }
 
             val videoFile = when (download.engineType) {
@@ -658,6 +665,9 @@ class Downloader(
                 notifier.onError(e.message)
             }
         } finally {
+            if (originalHttpServerVideo != null) {
+                download.video = originalHttpServerVideo
+            }
             try {
                 httpServer?.stop()
             } catch (_: Exception) {

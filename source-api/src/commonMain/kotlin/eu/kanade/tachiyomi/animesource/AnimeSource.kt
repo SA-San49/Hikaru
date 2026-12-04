@@ -10,6 +10,8 @@ import eu.kanade.tachiyomi.animesource.model.SAnimeSeasonUpdate
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.util.awaitSingle
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import rx.Observable
 
 /**
@@ -101,9 +103,17 @@ interface AnimeSource {
     ): SAnimeEpisodeUpdate {
         // Bridges the combined API to the legacy methods so extensions built against
         // older lib versions keep working without any branching in the host app.
-        val updatedAnime = if (fetchDetails) getAnimeDetails(anime) else anime
-        val newEpisodes = if (fetchEpisodes) getEpisodeList(anime) else episodes
-        return SAnimeEpisodeUpdate(updatedAnime, newEpisodes)
+        return if (fetchDetails && fetchEpisodes) {
+            coroutineScope {
+                val updatedAnimeDeferred = async { getAnimeDetails(anime) }
+                val newEpisodesDeferred = async { getEpisodeList(anime) }
+                SAnimeEpisodeUpdate(updatedAnimeDeferred.await(), newEpisodesDeferred.await())
+            }
+        } else {
+            val updatedAnime = if (fetchDetails) getAnimeDetails(anime) else anime
+            val newEpisodes = if (fetchEpisodes) getEpisodeList(anime) else episodes
+            SAnimeEpisodeUpdate(updatedAnime, newEpisodes)
+        }
     }
 
     /**
@@ -129,9 +139,17 @@ interface AnimeSource {
         fetchDetails: Boolean,
         fetchSeasons: Boolean,
     ): SAnimeSeasonUpdate {
-        val updatedAnime = if (fetchDetails) getAnimeDetails(anime) else anime
-        val newSeasons = if (fetchSeasons) getSeasonList(anime) else seasons
-        return SAnimeSeasonUpdate(updatedAnime, newSeasons)
+        return if (fetchDetails && fetchSeasons) {
+            coroutineScope {
+                val updatedAnimeDeferred = async { getAnimeDetails(anime) }
+                val newSeasonsDeferred = async { getSeasonList(anime) }
+                SAnimeSeasonUpdate(updatedAnimeDeferred.await(), newSeasonsDeferred.await())
+            }
+        } else {
+            val updatedAnime = if (fetchDetails) getAnimeDetails(anime) else anime
+            val newSeasons = if (fetchSeasons) getSeasonList(anime) else seasons
+            SAnimeSeasonUpdate(updatedAnime, newSeasons)
+        }
     }
 
     /**

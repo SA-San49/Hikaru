@@ -21,6 +21,8 @@ kotlin {
 
                 implementation(project.dependencies.platform(compose.bom))
                 implementation(compose.runtime)
+                implementation(project.dependencies.platform(kotlinx.coroutines.bom))
+                implementation(kotlinx.coroutines.core)
             }
         }
         val androidMain by getting {

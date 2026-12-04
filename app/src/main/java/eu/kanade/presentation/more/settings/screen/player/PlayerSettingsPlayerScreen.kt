@@ -203,6 +203,7 @@ object PlayerSettingsPlayerScreen : SearchableSettings {
     @Composable
     private fun getHosterGroup(playerPreferences: PlayerPreferences): Preference.PreferenceGroup {
         val context = LocalContext.current
+        val quickStream = playerPreferences.quickStream()
         val showFailure = playerPreferences.showFailedHosters()
         val showEmpty = playerPreferences.showEmptyHosters()
         val preferredQuality = playerPreferences.preferredQuality()
@@ -220,6 +221,11 @@ object PlayerSettingsPlayerScreen : SearchableSettings {
         return Preference.PreferenceGroup(
             title = stringResource(MR.strings.pref_hosters),
             preferenceItems = persistentListOf(
+                Preference.PreferenceItem.SwitchPreference(
+                    pref = quickStream,
+                    title = stringResource(MR.strings.pref_quick_stream),
+                    subtitle = stringResource(MR.strings.pref_quick_stream_summary),
+                ),
                 Preference.PreferenceItem.ListPreference(
                     pref = preferredQuality,
                     title = stringResource(MR.strings.pref_preferred_quality),

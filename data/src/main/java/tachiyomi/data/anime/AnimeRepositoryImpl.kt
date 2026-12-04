@@ -140,6 +140,60 @@ class AnimeRepositoryImpl(
         }
     }
 
+    override suspend fun insertNetworkAnime(animes: List<Anime>): List<Anime> {
+        if (animes.isEmpty()) return emptyList()
+        val result = ArrayList<Anime>(animes.size)
+        handler.await(inTransaction = true) {
+            for (anime in animes) {
+                val existing = animesQueries.getAnimeByUrlAndSource(
+                    anime.url,
+                    anime.source,
+                    AnimeMapper::mapAnime,
+                ).executeAsOneOrNull()
+                val resolved = when {
+                    existing == null -> {
+                        animesQueries.insert(
+                            source = anime.source,
+                            url = anime.url,
+                            artist = anime.artist,
+                            author = anime.author,
+                            description = anime.description,
+                            genre = anime.genre,
+                            title = anime.title,
+                            status = anime.status,
+                            thumbnailUrl = anime.thumbnailUrl,
+                            favorite = anime.favorite,
+                            lastUpdate = anime.lastUpdate,
+                            nextUpdate = anime.nextUpdate,
+                            calculateInterval = anime.fetchInterval.toLong(),
+                            initialized = anime.initialized,
+                            viewerFlags = anime.viewerFlags,
+                            episodeFlags = anime.episodeFlags,
+                            coverLastModified = anime.coverLastModified,
+                            dateAdded = anime.dateAdded,
+                            updateStrategy = anime.updateStrategy,
+                            version = anime.version,
+                            fetchType = anime.fetchType,
+                            parentId = anime.parentId,
+                            seasonFlags = anime.seasonFlags,
+                            seasonNumber = anime.seasonNumber,
+                            seasonOrder = anime.seasonOrder,
+                            backgroundUrl = anime.backgroundUrl,
+                            backgroundLastModified = anime.backgroundLastModified,
+                            castMembers = anime.cast?.let(tachiyomi.data.CreditListColumnAdapter::encode),
+                        )
+                        val insertedId = animesQueries.selectLastInsertedRowId().executeAsOne()
+                        anime.copy(id = insertedId)
+                    }
+                    !existing.favorite -> existing.copy(ogTitle = anime.title)
+                    else -> existing
+                }
+                result.add(resolved)
+            }
+        }
+        return result
+    }
+
     override suspend fun update(update: AnimeUpdate): Boolean {
         return try {
             partialUpdate(update)

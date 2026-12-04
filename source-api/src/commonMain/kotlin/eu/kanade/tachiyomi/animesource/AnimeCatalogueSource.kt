@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animesource
 
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import kotlinx.coroutines.CancellationException
 import rx.Observable
 import tachiyomi.core.common.util.lang.awaitSingle
 
@@ -112,6 +113,25 @@ interface AnimeCatalogueSource : AnimeSource {
         exceptionHandler: (Throwable) -> Unit,
         pushResults: suspend (relatedAnime: Pair<String, List<eu.kanade.tachiyomi.animesource.model.SAnime>>, completed: Boolean) -> Unit,
     ) {
+        if (supportsRelatedAnime) {
+            val relations = try {
+                getRelatedAnimeList(anime)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: UnsupportedOperationException) {
+                emptyList()
+            } catch (e: Exception) {
+                exceptionHandler(e)
+                emptyList()
+            }
+            val nonEmptyRelations = relations.filter { it.animes.isNotEmpty() }
+            if (nonEmptyRelations.isNotEmpty()) {
+                nonEmptyRelations.forEachIndexed { index, relation ->
+                    pushResults(Pair(relation.name, relation.animes), index == nonEmptyRelations.lastIndex)
+                }
+                return
+            }
+        }
         if (supportsRelatedAnimes) {
             getRelatedAnimeListByExtension(anime, pushResults)
         }
