@@ -25,7 +25,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,12 +43,10 @@ import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.components.WarningBanner
 import eu.kanade.tachiyomi.util.system.WebViewShield
 import eu.kanade.tachiyomi.util.system.WebViewUtil
-import eu.kanade.tachiyomi.util.system.getHtml
 import eu.kanade.tachiyomi.util.system.isDebugBuildType
 import eu.kanade.tachiyomi.util.system.isSlowConnection
 import eu.kanade.tachiyomi.util.system.setDefaultSettings
 import kotlinx.collections.immutable.persistentListOf
-import kotlinx.coroutines.launch
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.i18n.stringResource
@@ -71,11 +68,20 @@ fun WebViewScreenContent(
     val state = rememberWebViewState(url = url, additionalHttpHeaders = headers)
     val navigator = rememberWebViewNavigator()
     val uriHandler = LocalUriHandler.current
-    val scope = rememberCoroutineScope()
 
     var currentUrl by remember { mutableStateOf(url) }
     var showCloudflareHelp by remember { mutableStateOf(false) }
     var turboMode by remember { mutableStateOf(WebViewUtil.isSlowConnection(context)) }
+
+    // Non-User-Agent custom headers only: User-Agent is already applied on webView.settings,
+    // so skipping manual loadUrl() overrides when only User-Agent is present preserves
+    // Chromium's speculative navigation, connection reuse, and back-forward cache.
+    val customNavigationHeaders = remember(headers) {
+        headers.filterKeys { !it.equals("user-agent", ignoreCase = true) }
+    }
+    val explicitUserAgent = remember(headers) {
+        headers.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value
+    }
 
     // Lock-free references for WebViewClient callbacks executed on Chromium's IO thread
     val currentUrlRef = remember { AtomicReference(url) }
@@ -118,9 +124,8 @@ fun WebViewScreenContent(
                 if (!WebViewShield.isChallengeUrl(url)) {
                     view.evaluateJavascript(WebViewShield.ANTI_AD_REDIRECT_JS, null)
                 }
-                scope.launch {
-                    val html = view.getHtml()
-                    showCloudflareHelp = "window._cf_chl_opt" in html || "Ray ID is" in html
+                view.evaluateJavascript(WebViewShield.CLOUDFLARE_CHECK_JS) { result ->
+                    showCloudflareHelp = result == "true"
                 }
             }
 
@@ -158,14 +163,15 @@ fun WebViewScreenContent(
                     return true
                 }
 
-                // Attach custom source headers only for same-site requests, and return true to avoid double-loading
-                if (headers.isNotEmpty() && req.isForMainFrame) {
+                // Attach custom non-UA headers (e.g. Referer/Auth) only when actually needed;
+                // returning false otherwise lets Chromium reuse connections & speculative navigation.
+                if (customNavigationHeaders.isNotEmpty() && req.isForMainFrame) {
                     val targetHost = req.url?.host
                     val initialHost = android.net.Uri.parse(url).host
                     val isSameSite = targetHost != null && initialHost != null &&
                         WebViewShield.registrableDomain(targetHost) == WebViewShield.registrableDomain(initialHost)
                     if (isSameSite && view != null) {
-                        view.loadUrl(targetUrl, headers)
+                        view.loadUrl(targetUrl, customNavigationHeaders)
                         return true
                     }
                 }
@@ -341,7 +347,7 @@ fun WebViewScreenContent(
                     WebView.setWebContentsDebuggingEnabled(true)
                 }
 
-                headers["user-agent"]?.let {
+                explicitUserAgent?.let {
                     webView.settings.userAgentString = it
                 }
             },

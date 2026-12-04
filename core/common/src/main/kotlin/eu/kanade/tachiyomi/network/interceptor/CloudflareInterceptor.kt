@@ -20,6 +20,9 @@ import okhttp3.Response
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
 import java.io.IOException
+import android.os.SystemClock
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 
 class CloudflareInterceptor(
@@ -42,10 +45,8 @@ class CloudflareInterceptor(
     ): Response {
         try {
             response.close()
-            cookieManager.remove(request.url, COOKIE_NAMES, 0)
-            android.webkit.CookieManager.getInstance().flush()
-            val oldCookie = cookieManager.get(request.url)
-                .firstOrNull { it.name == "cf_clearance" }
+            val hostKey = request.url.host.lowercase(Locale.ENGLISH)
+            val beforeLockMs = SystemClock.elapsedRealtime()
 
             val originalUserAgent = request.header("User-Agent") ?: run {
                 try {
@@ -63,7 +64,26 @@ class CloudflareInterceptor(
                 }
                 .build()
 
-            resolveWithWebView(newRequest, oldCookie)
+            // Per-host single-flight coalescing: if 10 parallel requests hit Cloudflare 403
+            // simultaneously, only ONE WebView solves the challenge while the rest reuse the
+            // freshly minted cf_clearance cookie instead of spawning duplicate WebViews.
+            val hostLock = hostLocks.computeIfAbsent(hostKey) { Any() }
+            synchronized(hostLock) {
+                val solvedAt = lastSolvedAtMs[hostKey] ?: 0L
+                val existingClearance = cookieManager.get(request.url)
+                    .firstOrNull { it.name == "cf_clearance" }
+                val solvedWhileWaiting = existingClearance != null &&
+                    (solvedAt >= beforeLockMs || SystemClock.elapsedRealtime() - solvedAt < RECENT_CLEARANCE_MS)
+
+                if (!solvedWhileWaiting) {
+                    cookieManager.remove(request.url, COOKIE_NAMES, 0)
+                    android.webkit.CookieManager.getInstance().flush()
+                    val oldCookie = cookieManager.get(request.url)
+                        .firstOrNull { it.name == "cf_clearance" }
+                    resolveWithWebView(newRequest, oldCookie)
+                    lastSolvedAtMs[hostKey] = SystemClock.elapsedRealtime()
+                }
+            }
 
             return chain.proceed(newRequest)
         }
@@ -203,6 +223,12 @@ class CloudflareInterceptor(
                             turboMode = true,
                             isChallengeOnly = true,
                         )?.let { return it }
+                    }
+                    val currentCookie = cookieManager.get(origRequestUrl.toHttpUrl())
+                        .firstOrNull { it.name == "cf_clearance" }
+                    if (currentCookie != null && currentCookie != oldCookie) {
+                        cloudflareBypassed = true
+                        latch.countDown()
                     }
                     return super.shouldInterceptRequest(view, request)
                 }
@@ -396,7 +422,7 @@ class CloudflareInterceptor(
                     }
                 }
             }
-        }, 0L, 500L)
+        }, 0L, POLL_INTERVAL_MS)
 
         try {
             latch.awaitFor30Seconds()
@@ -433,6 +459,10 @@ class CloudflareInterceptor(
     }
 }
 
+private const val POLL_INTERVAL_MS = 250L
+private const val RECENT_CLEARANCE_MS = 10_000L
+private val hostLocks = ConcurrentHashMap<String, Any>()
+private val lastSolvedAtMs = ConcurrentHashMap<String, Long>()
 private val ERROR_CODES = listOf(403, 503)
 private val SERVER_CHECK = arrayOf("cloudflare-nginx", "cloudflare")
 private val COOKIE_NAMES = listOf("cf_clearance")

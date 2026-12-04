@@ -268,6 +268,10 @@ class AnimeScreenModel(
     private var fetchSuggestionsJob: kotlinx.coroutines.Job? = null
     private var fetchAllJob: kotlinx.coroutines.Job? = null
     private val suggestionsDispatcher = kotlinx.coroutines.Dispatchers.IO.limitedParallelism(3)
+    // Priority gate: defer non-critical secondary metadata (recommendations, cast, relations,
+    // airing time, filler list) until primary anime details & episode list finish loading so
+    // background API calls never starve critical content on slow/VPN networks.
+    private val criticalLoadCompleted = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     private val _openRelatedAnimeFlow = kotlinx.coroutines.flow.MutableSharedFlow<Long>(extraBufferCapacity = 1)
     val openRelatedAnimeFlow = _openRelatedAnimeFlow.asSharedFlow()
@@ -747,11 +751,15 @@ class AnimeScreenModel(
                     }
                     if (correctedAnime.cast.isNullOrEmpty()) {
                         screenModelScope.launchIO {
+                            criticalLoadCompleted.await()
                             fetchCastForAnime(correctedAnime)
                         }
                     }
-                    // If details were just loaded, retry suggestions
-                    if (successState?.suggestionSections.isNullOrEmpty() && anime.initialized) {
+                    // If details were just loaded, retry suggestions only after critical load completes
+                    if (criticalLoadCompleted.isCompleted &&
+                        successState?.suggestionSections.isNullOrEmpty() &&
+                        anime.initialized
+                    ) {
                         fetchSuggestions(anime)
                     }
                 }
@@ -782,17 +790,26 @@ class AnimeScreenModel(
                 val needRefreshInfo = !initialAnime.initialized
                 val needRefreshEpisode = initialEpisodes.isEmpty() || isLocal || isTelegram
 
-                if (needRefreshInfo || needRefreshEpisode) {
-                    if (isLocal && needRefreshInfo && needRefreshEpisode) {
-                        kotlinx.coroutines.coroutineScope {
-                            launch { fetchAnimeFromSource() }
-                            launch { fetchEpisodesFromSource() }
+                try {
+                    if (needRefreshInfo || needRefreshEpisode) {
+                        val canParallelize = needRefreshInfo &&
+                            needRefreshEpisode &&
+                            initialAnime.fetchType != FetchType.Seasons
+                        if (canParallelize) {
+                            kotlinx.coroutines.coroutineScope {
+                                launch { fetchAnimeFromSource() }
+                                launch { fetchEpisodesFromSource() }
+                            }
+                        } else {
+                            if (needRefreshInfo) fetchAnimeFromSource()
+                            if (needRefreshEpisode) fetchEpisodesFromSource()
                         }
-                    } else {
-                        if (needRefreshInfo) fetchAnimeFromSource()
-                        if (needRefreshEpisode) fetchEpisodesFromSource()
                     }
+                } finally {
+                    criticalLoadCompleted.complete(Unit)
                 }
+            } else {
+                criticalLoadCompleted.complete(Unit)
             }
             updateSuccessState { it.copySuccess(isRefreshingData = false) }
             successState?.anime?.let { currentAnime ->
@@ -2001,8 +2018,12 @@ class AnimeScreenModel(
                         trackItems = trackItems,
                     )
                 }
+                // Wait until primary details & episodes finish so tracker/cast/relations
+                // API calls never compete with extension requests on slow/VPN networks.
+                criticalLoadCompleted.await()
+
                 // Character data is independent of tracker airing data. Start it
-                // immediately so a slow tracker cannot block the first card render.
+                // immediately after critical load so a slow tracker cannot block cards.
                 screenModelScope.launchIO {
                     fetchCastForAnime(
                         anime = successState?.anime ?: anime,

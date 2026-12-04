@@ -136,6 +136,8 @@ class BrowseSourceScreenModel(
                 }
             } else {
                 screenModelScope.launchIO {
+                    // Yield briefly so Page 1 catalog request gets first network priority
+                    kotlinx.coroutines.delay(350L)
                     val initialFilters = source.getFilterList()
                     mutableState.update {
                         if (it.filters.isEmpty()) it.copy(filters = initialFilters) else it
@@ -214,9 +216,9 @@ class BrowseSourceScreenModel(
         .map { (listing, _) ->
             Pager(
                 PagingConfig(
-                    pageSize = 30,
-                    prefetchDistance = 10,
-                    initialLoadSize = 30,
+                    pageSize = 20,
+                    prefetchDistance = 4,
+                    initialLoadSize = 20,
                     enablePlaceholders = false,
                 ),
             ) {

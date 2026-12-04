@@ -278,6 +278,19 @@ object WebViewShield {
         "pixel.facebook.com",
         "analytics.tiktok.com",
         "ads-twitter.com",
+        "static.cloudflareinsights.com",
+        "cloudflareinsights.com",
+        "disqus.com",
+        "disquscdn.com",
+        "platform.twitter.com",
+        "platform.instagram.com",
+        "addthis.com",
+        "sharethis.com",
+        "addtoany.com",
+        "mc.yandex.ru",
+        "top-fwz1.mail.ru",
+        "counter.yadro.ru",
+        "subscribers.com",
         "static.ads-twitter.com",
         "bat.bing.com",
         "snap.licdn.com",
@@ -400,6 +413,14 @@ object WebViewShield {
         ".woff2", ".woff", ".ttf", ".otf", ".eot",
     )
 
+    private val TURBO_FONT_HOSTS: Set<String> = hashSetOf(
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+        "use.fontawesome.com",
+        "kit.fontawesome.com",
+        "use.typekit.net",
+    )
+
     private val HEAVY_NON_CHALLENGE_EXTENSIONS: List<String> = listOf(
         ".woff2", ".woff", ".ttf", ".otf", ".eot",
         ".mp4", ".webm", ".mkv", ".avi", ".mov", ".mp3", ".ogg", ".wav",
@@ -473,8 +494,14 @@ object WebViewShield {
             return null
         }
 
+        // 0. Drop speculative browser prefetch/prerender requests that waste slow-network bandwidth
+        val headers = request.requestHeaders
+        if (headers != null && isSpeculativePrefetch(headers)) {
+            return createBlockedResponse(pathLower)
+        }
+
         // 1. Exact/suffix domain match against ad, popunder, malvertising, and analytics blocklist
-        if (isBlockedHost(host)) {
+        if (isBlockedHost(host) || pathLower.endsWith(".map") || pathLower.startsWith("/cdn-cgi/rum")) {
             return createBlockedResponse(pathLower)
         }
 
@@ -502,9 +529,14 @@ object WebViewShield {
                 return createBlockedResponse(pathLower)
             }
 
-            // 5. Slow-internet Turbo Mode: skip third-party web fonts to cut latency and bandwidth
-            if (turboMode && isThirdParty && FONT_EXTENSIONS.any { pathLower.endsWith(it) }) {
-                return createBlockedResponse(pathLower)
+            // 5. Slow-internet Turbo Mode: skip third-party web fonts & decorative animated GIFs
+            // so First Contentful Paint renders immediately with crisp system fonts.
+            if (turboMode && isThirdParty) {
+                val isThirdPartyFont = matchesHostSet(host, TURBO_FONT_HOSTS) ||
+                    FONT_EXTENSIONS.any { pathLower.endsWith(it) }
+                if (isThirdPartyFont || pathLower.endsWith(".gif")) {
+                    return createBlockedResponse(pathLower)
+                }
             }
         }
 
@@ -596,6 +628,21 @@ object WebViewShield {
             lower.contains("update your browser") ||
             lower.contains("clean your device") ||
             lower.contains("leave this site")
+    }
+
+    private fun isSpeculativePrefetch(headers: Map<String, String>): Boolean {
+        for ((key, value) in headers) {
+            if (key.equals("Purpose", ignoreCase = true) ||
+                key.equals("Sec-Purpose", ignoreCase = true) ||
+                key.equals("X-Purpose", ignoreCase = true)
+            ) {
+                val v = value.lowercase(Locale.ENGLISH)
+                if (v.contains("prefetch") || v.contains("prerender") || v.contains("preview")) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private fun isSuspiciousAdSubresource(host: String, pathLower: String, urlLower: String): Boolean {
@@ -790,28 +837,78 @@ object WebViewShield {
                     (document.head || document.documentElement).appendChild(style);
                 }
 
-                // 6. Remove transparent full-viewport clickjack overlays
-                function scrubHijackOverlays() {
+                // 6. Zero-reflow hijack overlay inspection (only inspects single elements or newly added nodes)
+                function isTransparentHijackOverlay(el) {
+                    if (!el || el.nodeType !== 1 || el.id === 'hikaru-shield-css') return false;
+                    var tag = el.tagName;
+                    if (tag !== 'DIV' && tag !== 'A' && tag !== 'SECTION' && tag !== 'INS') return false;
+                    if (el.childElementCount > 4) return false;
+                    var textLen = (el.textContent || '').trim().length;
+                    if (textLen > 0) return false;
+                    if (el.querySelector('video, iframe, input, form, button')) return false;
+                    var cs = window.getComputedStyle(el);
+                    if (cs.position !== 'fixed' && cs.position !== 'absolute') return false;
+                    var z = parseInt(cs.zIndex, 10);
+                    if (isNaN(z) || z < 999) return false;
                     var vw = window.innerWidth || 360;
                     var vh = window.innerHeight || 640;
-                    var candidates = document.querySelectorAll('div, a, section');
-                    for (var i = 0; i < candidates.length; i++) {
-                        var el = candidates[i];
-                        if (el.id === 'hikaru-shield-css') continue;
-                        var cs = window.getComputedStyle(el);
-                        if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
-                        var z = parseInt(cs.zIndex, 10);
-                        if (isNaN(z) || z < 999) continue;
-                        var rect = el.getBoundingClientRect();
-                        if (rect.width < vw * 0.65 || rect.height < vh * 0.65) continue;
-                        if (el.querySelector('video, iframe, input, form, button')) continue;
-                        var opacity = parseFloat(cs.opacity);
-                        var bg = cs.backgroundColor || '';
-                        var isTransparent = opacity < 0.05 || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)';
-                        var textLen = (el.textContent || '').trim().length;
-                        if (isTransparent && textLen === 0) {
-                            el.remove();
+                    var rect = el.getBoundingClientRect();
+                    if (rect.width < vw * 0.65 || rect.height < vh * 0.65) return false;
+                    var opacity = parseFloat(cs.opacity);
+                    var bg = cs.backgroundColor || '';
+                    return opacity < 0.05 || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)';
+                }
+
+                // O(1) capture-phase tap guard: instantly destroys clickjack overlays on tap with 0 load-time cost
+                document.addEventListener('click', function(e) {
+                    try {
+                        var t = e.target;
+                        if (isTransparentHijackOverlay(t)) {
+                            e.preventDefault();
+                            e.stopImmediatePropagation();
+                            t.remove();
                         }
+                    } catch (err) {}
+                }, true);
+
+                var pendingNodes = [];
+                var idleScheduled = false;
+                function flushPendingNodes() {
+                    idleScheduled = false;
+                    var batch = pendingNodes;
+                    pendingNodes = [];
+                    var limit = Math.min(batch.length, 40);
+                    for (var i = 0; i < limit; i++) {
+                        var node = batch[i];
+                        if (node && node.isConnected && isTransparentHijackOverlay(node)) {
+                            node.remove();
+                        }
+                    }
+                }
+                function scheduleInspect(node) {
+                    if (!node || node.nodeType !== 1) return;
+                    if (node.tagName === 'META') {
+                        cleanMetaRefresh();
+                        return;
+                    }
+                    if (pendingNodes.length < 60) {
+                        pendingNodes.push(node);
+                    }
+                    if (!idleScheduled) {
+                        idleScheduled = true;
+                        if (window.requestIdleCallback) {
+                            window.requestIdleCallback(flushPendingNodes, { timeout: 500 });
+                        } else {
+                            setTimeout(flushPendingNodes, 200);
+                        }
+                    }
+                }
+
+                function inspectBodyChildren() {
+                    if (!document.body) return;
+                    var children = document.body.children;
+                    for (var i = 0; i < children.length; i++) {
+                        scheduleInspect(children[i]);
                     }
                 }
 
@@ -821,25 +918,32 @@ object WebViewShield {
                     document.addEventListener('DOMContentLoaded', function() {
                         cleanMetaRefresh();
                         injectCosmeticCss();
-                        scrubHijackOverlays();
+                        inspectBodyChildren();
                     }, { once: true });
                 } else {
-                    scrubHijackOverlays();
+                    inspectBodyChildren();
                 }
 
-                var scrubTimer = null;
-                var observer = new MutationObserver(function() {
-                    if (scrubTimer) return;
-                    scrubTimer = setTimeout(function() {
-                        scrubTimer = null;
-                        cleanMetaRefresh();
-                        scrubHijackOverlays();
-                    }, 350);
+                var observer = new MutationObserver(function(mutations) {
+                    for (var i = 0; i < mutations.length; i++) {
+                        var added = mutations[i].addedNodes;
+                        for (var j = 0; j < added.length; j++) {
+                            scheduleInspect(added[j]);
+                        }
+                    }
                 });
-                if (document.documentElement) {
-                    observer.observe(document.documentElement, { childList: true, subtree: true });
+                if (document.body || document.documentElement) {
+                    observer.observe(document.body || document.documentElement, { childList: true });
                 }
             } catch (e) {}
         })();
     """.trimIndent()
+
+    /**
+     * Sub-millisecond Cloudflare challenge detector that avoids serializing the entire DOM
+     * via `document.documentElement.outerHTML` on every `onPageFinished`.
+     */
+    const val CLOUDFLARE_CHECK_JS: String =
+        "(function(){try{return !!(window._cf_chl_opt||(document.body&&document.body.innerText&&" +
+            "document.body.innerText.indexOf('Ray ID is')!==-1));}catch(e){return false;}})()"
 }

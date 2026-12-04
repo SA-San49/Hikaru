@@ -10,7 +10,6 @@ import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
 import okhttp3.brotli.BrotliInterceptor
 import okhttp3.logging.HttpLoggingInterceptor
 import java.io.File
@@ -29,10 +28,64 @@ open /* SY <-- */ class NetworkHelper(
     /* SY --> */
     open /* SY <-- */val cookieJar = AndroidCookieJar()
 
+    private val sharedCache: Cache by lazy {
+        Cache(
+            directory = File(context.cacheDir, "network_cache"),
+            maxSize = NETWORK_CACHE_SIZE_BYTES,
+        )
+    }
+
+    private val sharedConnectionPool: ConnectionPool by lazy {
+        ConnectionPool(POOL_MAX_IDLE_CONNECTIONS, POOL_KEEP_ALIVE_MINUTES, TimeUnit.MINUTES)
+    }
+
+    private val sharedDispatcher: Dispatcher by lazy {
+        Dispatcher().apply {
+            maxRequests = DEFAULT_MAX_REQUESTS
+            maxRequestsPerHost = DEFAULT_MAX_REQUESTS_PER_HOST
+        }
+    }
+
+    /**
+     * Dedicated bounded dispatcher for cover/image fetching (Coil).
+     * Isolates image downloads from critical API/HTML/episode/hoster calls so thumbnail grids
+     * cannot starve extension navigation or video startup on slow/VPN networks, and lets
+     * top-row visible covers finish progressively instead of all competing at once.
+     */
+    val imageDispatcher: Dispatcher by lazy {
+        Dispatcher().apply {
+            maxRequests = IMAGE_MAX_REQUESTS
+            maxRequestsPerHost = IMAGE_MAX_REQUESTS_PER_HOST
+        }
+    }
+
+    private val sharedDns: CachingDns by lazy {
+        val bootstrapBuilder = OkHttpClient.Builder()
+            .cache(sharedCache)
+            .connectionPool(sharedConnectionPool)
+            .fastFallback(true)
+        applyDohProvider(bootstrapBuilder)
+        CachingDns(bootstrapBuilder.build().dns)
+    }
+
+    private val cloudflareInterceptor: CloudflareInterceptor by lazy {
+        CloudflareInterceptor(context, cookieJar, ::defaultUserAgentProvider)
+    }
+
     /* SY --> */
     open /* SY <-- */val client: OkHttpClient =
         // KMK -->
         clientWithTimeOut()
+
+    /**
+     * Dedicated Coil/image client sharing DNS cache, TLS/HTTP2 connection pool, and cookies
+     * with [client], but using [imageDispatcher] for priority isolation.
+     */
+    val imageClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .dispatcher(imageDispatcher)
+            .build()
+    }
 
     /**
      * Specialized client for high-performance downloading.
@@ -42,11 +95,11 @@ open /* SY <-- */ class NetworkHelper(
         client.newBuilder()
             .dispatcher(
                 Dispatcher().apply {
-                    maxRequests = 512 // Increased from 256
-                    maxRequestsPerHost = 64
+                    maxRequests = DOWNLOAD_MAX_REQUESTS
+                    maxRequestsPerHost = DOWNLOAD_MAX_REQUESTS_PER_HOST
                 },
             )
-            .connectionPool(ConnectionPool(256, 5, TimeUnit.MINUTES)) // More aggressive pooling
+            .connectionPool(ConnectionPool(DOWNLOAD_POOL_CONNECTIONS, POOL_KEEP_ALIVE_MINUTES, TimeUnit.MINUTES))
             .connectTimeout(DOWNLOAD_CONNECT_TIMEOUT_SECS, TimeUnit.SECONDS)
             .readTimeout(DOWNLOAD_READ_TIMEOUT_SECS, TimeUnit.SECONDS)
             .callTimeout(0, TimeUnit.SECONDS)
@@ -58,33 +111,24 @@ open /* SY <-- */ class NetworkHelper(
      * Timeout in unit of seconds.
      */
     fun clientWithTimeOut(
-        connectTimeout: Long = 30,
-        readTimeout: Long = 30,
-        callTimeout: Long = 120,
+        connectTimeout: Long = DEFAULT_CONNECT_TIMEOUT_SECS,
+        readTimeout: Long = DEFAULT_READ_TIMEOUT_SECS,
+        callTimeout: Long = DEFAULT_CALL_TIMEOUT_SECS,
         // KMK <--
     ): OkHttpClient = run {
         val builder = OkHttpClient.Builder()
             .fastFallback(true)
             .retryOnConnectionFailure(true)
-            .dispatcher(
-                Dispatcher().apply {
-                    maxRequests = 128
-                    maxRequestsPerHost = 32
-                },
-            )
-            .connectionPool(ConnectionPool(64, 5, TimeUnit.MINUTES))
+            .dns(sharedDns)
+            .dispatcher(sharedDispatcher)
+            .connectionPool(sharedConnectionPool)
             .cookieJar(cookieJar)
             // KMK -->
             .connectTimeout(connectTimeout, TimeUnit.SECONDS)
             .readTimeout(readTimeout, TimeUnit.SECONDS)
             .callTimeout(callTimeout, TimeUnit.SECONDS)
             // KMK <--
-            .cache(
-                Cache(
-                    directory = File(context.cacheDir, "network_cache"),
-                    maxSize = 25L * 1024 * 1024, // 25 MiB
-                ),
-            )
+            .cache(sharedCache)
             .addInterceptor(UncaughtExceptionInterceptor())
             .addInterceptor(UserAgentInterceptor(::defaultUserAgentProvider))
             .addNetworkInterceptor(IgnoreGzipInterceptor())
@@ -97,10 +141,11 @@ open /* SY <-- */ class NetworkHelper(
             builder.addNetworkInterceptor(httpLoggingInterceptor)
         }
 
-        builder.addInterceptor(
-            CloudflareInterceptor(context, cookieJar, ::defaultUserAgentProvider),
-        )
+        builder.addInterceptor(cloudflareInterceptor)
+        builder.build()
+    }
 
+    private fun applyDohProvider(builder: OkHttpClient.Builder) {
         when (preferences.dohProvider().get()) {
             PREF_DOH_CLOUDFLARE -> builder.dohCloudflare()
             PREF_DOH_GOOGLE -> builder.dohGoogle()
@@ -116,8 +161,6 @@ open /* SY <-- */ class NetworkHelper(
             PREF_DOH_SHECAN -> builder.dohShecan()
             PREF_DOH_LIBREDNS -> builder.dohLibreDNS()
         }
-
-        builder.build()
     }
 
     // KMK <--
@@ -149,6 +192,19 @@ open /* SY <-- */ class NetworkHelper(
     }
 
     companion object {
+        private const val NETWORK_CACHE_SIZE_BYTES = 25L * 1024L * 1024L // 25 MiB
+        private const val POOL_MAX_IDLE_CONNECTIONS = 64
+        private const val POOL_KEEP_ALIVE_MINUTES = 5L
+        private const val DEFAULT_MAX_REQUESTS = 128
+        private const val DEFAULT_MAX_REQUESTS_PER_HOST = 32
+        private const val IMAGE_MAX_REQUESTS = 16
+        private const val IMAGE_MAX_REQUESTS_PER_HOST = 4
+        private const val DOWNLOAD_MAX_REQUESTS = 512
+        private const val DOWNLOAD_MAX_REQUESTS_PER_HOST = 64
+        private const val DOWNLOAD_POOL_CONNECTIONS = 256
+        private const val DEFAULT_CONNECT_TIMEOUT_SECS = 30L
+        private const val DEFAULT_READ_TIMEOUT_SECS = 30L
+        private const val DEFAULT_CALL_TIMEOUT_SECS = 120L
         private const val DOWNLOAD_CONNECT_TIMEOUT_SECS = 30L
         private const val DOWNLOAD_READ_TIMEOUT_SECS = 60L
     }

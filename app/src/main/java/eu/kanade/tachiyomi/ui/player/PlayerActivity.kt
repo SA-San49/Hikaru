@@ -1683,6 +1683,15 @@ class PlayerActivity : BaseActivity() {
 
     private fun setHttpOptions(video: Video) {
         if (viewModel.isEpisodeOnline() != true) return
+        if (!isTelegramVideo(video) &&
+            (video.videoUrl.startsWith("http://") || video.videoUrl.startsWith("https://"))
+        ) {
+            // Reuse TCP/TLS connections across HLS segments and auto-reconnect on transient VPN drops
+            MPVLib.setOptionString(
+                "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,multiple_requests=1",
+            )
+        }
         val source = viewModel.currentSource.value as? AnimeHttpSource
 
         val rawHeaders = video.headers ?: source?.headers ?: return

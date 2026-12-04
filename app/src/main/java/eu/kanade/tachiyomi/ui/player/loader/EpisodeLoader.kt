@@ -12,6 +12,11 @@ import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.ui.player.controls.components.sheets.HosterState
 import eu.kanade.tachiyomi.util.subtitles.StremioSubtitleResolver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import tachiyomi.domain.anime.model.Anime
 import tachiyomi.domain.anime.model.toSAnime
 import tachiyomi.domain.episode.model.Episode
@@ -217,14 +222,30 @@ class EpisodeLoader {
             return sortedVideos.resolveSubtitles()
         }
 
+        private const val VIDEO_RESOLVE_CONCURRENCY = 4
+
         private suspend fun List<Video>.resolveSubtitles(): List<Video> {
-            return this.map { video ->
-                if (video.subtitleTracks.isEmpty()) return@map video
-
-                val resolvedTracks = video.subtitleTracks.flatMap { StremioSubtitleResolver.resolve(it) }
-                if (resolvedTracks == video.subtitleTracks) return@map video
-
-                video.copy(subtitleTracks = resolvedTracks)
+            if (none { it.subtitleTracks.isNotEmpty() }) return this
+            val semaphore = Semaphore(VIDEO_RESOLVE_CONCURRENCY)
+            return coroutineScope {
+                map { video ->
+                    if (video.subtitleTracks.isEmpty()) {
+                        async { video }
+                    } else {
+                        async {
+                            semaphore.withPermit {
+                                val resolvedTracks = video.subtitleTracks.flatMap {
+                                    StremioSubtitleResolver.resolve(it)
+                                }
+                                if (resolvedTracks == video.subtitleTracks) {
+                                    video
+                                } else {
+                                    video.copy(subtitleTracks = resolvedTracks)
+                                }
+                            }
+                        }
+                    }
+                }.awaitAll()
             }
         }
 
@@ -241,11 +262,21 @@ class EpisodeLoader {
 
         // TODO(1.6): Remove after ext lib bump
         private suspend fun List<Video>.parseVideoUrls(source: AnimeHttpSource): List<Video> {
-            return this.map { video ->
-                if (video.videoUrl != "null") return@map video
-
-                val newVideoUrl = source.getVideoUrl(video)
-                video.copy(videoUrl = newVideoUrl)
+            if (none { it.videoUrl == "null" }) return this
+            val semaphore = Semaphore(VIDEO_RESOLVE_CONCURRENCY)
+            return coroutineScope {
+                map { video ->
+                    if (video.videoUrl != "null") {
+                        async { video }
+                    } else {
+                        async {
+                            semaphore.withPermit {
+                                val newVideoUrl = source.getVideoUrl(video)
+                                video.copy(videoUrl = newVideoUrl)
+                            }
+                        }
+                    }
+                }.awaitAll()
             }
         }
 
