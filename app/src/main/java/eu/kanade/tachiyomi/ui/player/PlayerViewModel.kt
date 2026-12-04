@@ -109,6 +109,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -263,6 +267,10 @@ class PlayerViewModel @JvmOverloads constructor(
     val selectedHosterVideoIndex = _selectedHosterVideoIndex.asStateFlow()
     private val _currentVideo = MutableStateFlow<Video?>(null)
     val currentVideo = _currentVideo.asStateFlow()
+
+    fun updateVideo(video: Video) {
+        _currentVideo.update { video }
+    }
 
     private val _chapters = MutableStateFlow<List<IndexedSegment>>(emptyList())
     val chapters = _chapters.asStateFlow()
@@ -2028,6 +2036,7 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     private var getHosterVideoLinksJob: Job? = null
+    private var quickStreamFallbackJob: Job? = null
 
     fun cancelHosterVideoLinksJob() {
         getHosterVideoLinksJob?.cancel()
@@ -2048,22 +2057,11 @@ class PlayerViewModel @JvmOverloads constructor(
         }
 
         getHosterVideoLinksJob?.cancel()
+        quickStreamFallbackJob?.cancel()
         getHosterVideoLinksJob = viewModelScope.launchIO {
-            _hosterState.update { _ ->
-                hosterList.map { hoster ->
-                    if (hoster.videoList == null) {
-                        HosterState.Loading(hoster.hosterName)
-                    } else {
-                        val videoList = hoster.videoList!!
-                        HosterState.Ready(
-                            hoster.hosterName,
-                            videoList,
-                            List(videoList.size) { Video.State.QUEUE },
-                        )
-                    }
-                }
-            }
-
+            val quickStreamEnabled = playerPreferences.quickStream().get() &&
+                hosterIndex == -1 &&
+                hosterList.size > 1
             val preloadedVideo = pendingPreloadedVideo
             pendingPreloadedVideo = null
             val defaultSelector = if (hosterIndex == -1) {
@@ -2072,40 +2070,165 @@ class PlayerViewModel @JvmOverloads constructor(
                 ""
             }
 
+            // Priority-order hosters so the target/selected/primary hoster gets immediate bandwidth.
+            // In QuickStream mode, the extension-selected server (index 0 after sortHosters()) is
+            // strictly #1, while all other servers stay Idle and load only if the prioritized server fails.
+            val prioritizedIndices = hosterList.indices.sortedBy { idx ->
+                when {
+                    idx == hosterIndex -> 0
+                    quickStreamEnabled && idx == 0 -> 1
+                    defaultSelector.isNotBlank() &&
+                        hosterList[idx].hosterName.isNotBlank() &&
+                        defaultSelector.contains(hosterList[idx].hosterName, ignoreCase = true) -> {
+                        if (quickStreamEnabled) 2 else 1
+                    }
+                    idx == 0 -> 2
+                    else -> 3 + idx
+                }
+            }
+            val firstPriorityIdx = prioritizedIndices.firstOrNull() ?: 0
+
+            _hosterState.update { _ ->
+                hosterList.mapIndexed { idx, hoster ->
+                    when {
+                        hoster.videoList != null -> {
+                            val videoList = hoster.videoList!!
+                            HosterState.Ready(
+                                hoster.hosterName,
+                                videoList,
+                                List(videoList.size) { Video.State.QUEUE },
+                            )
+                        }
+                        quickStreamEnabled && idx != firstPriorityIdx -> HosterState.Idle(hoster.hosterName)
+                        else -> HosterState.Loading(hoster.hosterName)
+                    }
+                }
+            }
+
             try {
+                if (quickStreamEnabled) {
+                    // QuickStream: load ONLY the prioritized server first; cascade to fallback
+                    // servers strictly one-by-one only if the prioritized server fails.
+                    for (hosterIdx in prioritizedIndices) {
+                        if (hasFoundPreferredVideo.get()) break
+                        val hoster = hosterList[hosterIdx]
+                        val currentState = _hosterState.value.getOrNull(hosterIdx)
+                        if (currentState !is HosterState.Ready) {
+                            _hosterState.updateAt(hosterIdx, HosterState.Loading(hoster.hosterName))
+                        }
+                        val loadedState = EpisodeLoader.loadHosterVideos(source, hoster)
+                        _hosterState.updateAt(hosterIdx, loadedState)
+
+                        if (loadedState !is HosterState.Ready || loadedState.videoList.isEmpty()) {
+                            continue
+                        }
+
+                        val candidateIndices = buildList {
+                            if (preloadedVideo != null) {
+                                DefaultStreamSelector.findVideoInHosters(listOf(loadedState), preloadedVideo)
+                                    ?.let { (_, vIdx) -> add(vIdx) }
+                            }
+                            if (defaultSelector.isNotBlank()) {
+                                DefaultStreamSelector.findRankedInHosters(defaultSelector, listOf(loadedState))
+                                    .forEach { (_, vIdx) -> add(vIdx) }
+                            }
+                            loadedState.videoList.forEachIndexed { vIdx, video ->
+                                if (video.preferred) add(vIdx)
+                            }
+                            loadedState.videoList.indices.forEach { add(it) }
+                        }.distinct()
+
+                        for (vIdx in candidateIndices) {
+                            if (hasFoundPreferredVideo.get()) break
+                            val video = loadedState.videoList.getOrNull(vIdx) ?: continue
+                            if (tryAcquireAndLoadVideo(source, video, hosterIdx, vIdx, hasFoundPreferredVideo)) {
+                                break
+                            }
+                        }
+                    }
+
+                    if (!hasFoundPreferredVideo.get()) {
+                        updateIsLoadingEpisode(false)
+                        isLoading.value = false
+                        setIsStopped(true)
+                        throw ExceptionWithStringResource("No available videos", MR.strings.no_available_videos)
+                    }
+                    return@launchIO
+                }
+                val hosterSemaphore = Semaphore(HOSTER_FETCH_CONCURRENCY)
+                val backgroundHosterMutex = Mutex()
+                val primaryHosterFailed = AtomicBoolean(false)
+
                 coroutineScope {
-                    hosterList.mapIndexed { hosterIdx, hoster ->
+                    prioritizedIndices.map { hosterIdx ->
+                        val hoster = hosterList[hosterIdx]
                         async {
-                            val hosterState = EpisodeLoader.loadHosterVideos(source, hoster)
+                            val hosterState = if (hasFoundPreferredVideo.get()) {
+                                // Playback already started: serialize remaining background hoster fetches
+                                // so the Qualities sheet populates without starving MPV's video stream.
+                                backgroundHosterMutex.withLock {
+                                    kotlinx.coroutines.delay(BACKGROUND_HOSTER_YIELD_MS)
+                                    EpisodeLoader.loadHosterVideos(source, hoster)
+                                }
+                            } else {
+                                hosterSemaphore.withPermit {
+                                    EpisodeLoader.loadHosterVideos(source, hoster)
+                                }
+                            }
 
                             _hosterState.updateAt(hosterIdx, hosterState)
 
-                            if (hosterState is HosterState.Ready) {
-                                if (hosterIdx == hosterIndex && videoIndex >= 0) {
-                                    hosterState.videoList.getOrNull(videoIndex)?.let { video ->
-                                        if (tryAcquireAndLoadVideo(source, video, hosterIndex, videoIndex, hasFoundPreferredVideo)) {
-                                            return@async
-                                        }
-                                    }
-                                } else if (hosterIndex == -1 && !hasFoundPreferredVideo.get()) {
-                                    if (source is ExternalCatalogueSource && hosterIdx == 0) {
-                                        val prefIndex = hosterState.videoList.indexOfFirst { it.preferred }
-                                        val chosenIdx = if (prefIndex != -1) prefIndex else 0
-                                        hosterState.videoList.getOrNull(chosenIdx)?.let { video ->
-                                            tryAcquireAndLoadVideo(source, video, 0, chosenIdx, hasFoundPreferredVideo)
-                                        }
-                                    } else if (defaultSelector.isNotBlank()) {
-                                        val ranked = DefaultStreamSelector.findRankedInHosters(defaultSelector, listOf(hosterState))
-                                        ranked.firstOrNull()?.let { (_, vIdx) ->
-                                            hosterState.videoList.getOrNull(vIdx)?.let { video ->
-                                                tryAcquireAndLoadVideo(source, video, hosterIdx, vIdx, hasFoundPreferredVideo)
+                            if (hosterState !is HosterState.Ready || hosterState.videoList.isEmpty()) {
+                                if (hosterIdx == 0) {
+                                    primaryHosterFailed.set(true)
+                                    // If another hoster already finished while hoster 0 failed, start it immediately
+                                    if (hosterIndex == -1 && defaultSelector.isBlank() && !hasFoundPreferredVideo.get()) {
+                                        val (readyHIdx, readyVIdx) = HosterLoader.selectBestVideo(_hosterState.value)
+                                        if (readyHIdx != -1) {
+                                            val readyState = _hosterState.value.getOrNull(readyHIdx) as? HosterState.Ready
+                                            readyState?.videoList?.getOrNull(readyVIdx)?.let { fallbackVideo ->
+                                                tryAcquireAndLoadVideo(
+                                                    source,
+                                                    fallbackVideo,
+                                                    readyHIdx,
+                                                    readyVIdx,
+                                                    hasFoundPreferredVideo,
+                                                )
                                             }
                                         }
-                                    } else if (hosterIdx == 0) {
-                                        val prefIndex = hosterState.videoList.indexOfFirst { it.preferred }
-                                        val chosenIdx = if (prefIndex != -1) prefIndex else 0
-                                        hosterState.videoList.getOrNull(chosenIdx)?.let { video ->
-                                            tryAcquireAndLoadVideo(source, video, 0, chosenIdx, hasFoundPreferredVideo)
+                                    }
+                                }
+                                return@async
+                            }
+
+                            if (hosterIdx == hosterIndex && videoIndex >= 0) {
+                                hosterState.videoList.getOrNull(videoIndex)?.let { video ->
+                                    if (tryAcquireAndLoadVideo(source, video, hosterIndex, videoIndex, hasFoundPreferredVideo)) {
+                                        return@async
+                                    }
+                                }
+                            } else if (hosterIndex == -1 && !hasFoundPreferredVideo.get()) {
+                                if (source is ExternalCatalogueSource && hosterIdx == 0) {
+                                    val prefIndex = hosterState.videoList.indexOfFirst { it.preferred }
+                                    val chosenIdx = if (prefIndex != -1) prefIndex else 0
+                                    hosterState.videoList.getOrNull(chosenIdx)?.let { video ->
+                                        tryAcquireAndLoadVideo(source, video, 0, chosenIdx, hasFoundPreferredVideo)
+                                    }
+                                } else if (defaultSelector.isNotBlank()) {
+                                    val ranked = DefaultStreamSelector.findRankedInHosters(defaultSelector, listOf(hosterState))
+                                    ranked.firstOrNull()?.let { (_, vIdx) ->
+                                        hosterState.videoList.getOrNull(vIdx)?.let { video ->
+                                            tryAcquireAndLoadVideo(source, video, hosterIdx, vIdx, hasFoundPreferredVideo)
+                                        }
+                                    }
+                                } else if (hosterIdx == 0 || primaryHosterFailed.get()) {
+                                    val prefIndex = hosterState.videoList.indexOfFirst { it.preferred }
+                                    val chosenIdx = if (prefIndex != -1) prefIndex else 0
+                                    hosterState.videoList.getOrNull(chosenIdx)?.let { video ->
+                                        if (!tryAcquireAndLoadVideo(source, video, hosterIdx, chosenIdx, hasFoundPreferredVideo) &&
+                                            hosterIdx == 0
+                                        ) {
+                                            primaryHosterFailed.set(true)
                                         }
                                     }
                                 }
@@ -2248,12 +2371,9 @@ class PlayerViewModel @JvmOverloads constructor(
             selectedHosterState.getChangedAt(videoIndex, video, Video.State.LOAD_VIDEO),
         )
 
-        // Pause until everything has loaded
+        // Pause until the stream is ready
         updatePausedState()
         pause()
-        if (source !is ExternalCatalogueSource && !directVideoMode) {
-            kotlinx.coroutines.delay(500)
-        }
 
         val resolvedVideo = if (selectedHosterState.videoState[videoIndex] != Video.State.READY) {
             HosterLoader.getResolvedVideo(source, video)
@@ -2270,7 +2390,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
                 val (newHosterIdx, newVideoIdx) = HosterLoader.selectBestVideo(hosterState.value)
                 if (newHosterIdx == -1) {
-                    if (_hosterState.value.any { it is HosterState.Loading }) {
+                    if (_hosterState.value.any { it is HosterState.Loading || it is HosterState.Idle }) {
                         _selectedHosterVideoIndex.update { _ -> Pair(-1, -1) }
                         return false
                     } else {
@@ -2300,11 +2420,16 @@ class PlayerViewModel @JvmOverloads constructor(
 
         qualityIndex = Pair(hosterIndex, videoIndex)
 
-        viewModelScope.launchIO {
-            loadThumbnails(resolvedVideo, source)
-        }
-
         activity.setVideo(resolvedVideo)
+
+        viewModelScope.launchIO {
+            // Defer seekbar sprite downloads so MPV's initial HLS/MP4 fetch gets 100% bandwidth
+            kotlinx.coroutines.delay(THUMBNAIL_DEFER_MS)
+            val activeVideo = currentVideo.value
+            if (activeVideo === resolvedVideo || selectedHosterVideoIndex.value == Pair(hosterIndex, videoIndex)) {
+                loadThumbnails(activeVideo ?: resolvedVideo, source)
+            }
+        }
         return true
     }
 
@@ -2323,7 +2448,57 @@ class PlayerViewModel @JvmOverloads constructor(
     fun loadBestVideo(): Boolean {
         val source = currentSource.value ?: return false
         val (hosterIdx, videoIdx) = HosterLoader.selectBestVideo(hosterState.value)
-        if (hosterIdx == -1) return false
+        if (hosterIdx == -1) {
+            // In QuickStream mode, fallback servers remain Idle until needed: cascade on failure.
+            val idleIndices = hosterState.value.withIndex()
+                .filter { it.value is HosterState.Idle }
+                .map { it.index }
+            if (idleIndices.isEmpty()) return false
+            val targetEpisodeId = currentEpisode.value?.id
+            quickStreamFallbackJob?.cancel()
+            quickStreamFallbackJob = viewModelScope.launchIO {
+                try {
+                    for (idleIdx in idleIndices) {
+                        if (currentEpisode.value?.id != targetEpisodeId) return@launchIO
+                        val hoster = hosterList.value.getOrNull(idleIdx) ?: continue
+                        _hosterState.updateAt(idleIdx, HosterState.Loading(hoster.hosterName))
+                        val loaded = EpisodeLoader.loadHosterVideos(source, hoster)
+                        if (currentEpisode.value?.id != targetEpisodeId) return@launchIO
+                        _hosterState.updateAt(idleIdx, loaded)
+                        if (loaded !is HosterState.Ready || loaded.videoList.isEmpty()) continue
+
+                        val prefIdx = loaded.videoList.indexOfFirst { it.preferred }
+                        val orderedVideoIndices = buildList {
+                            if (prefIdx != -1) add(prefIdx)
+                            loaded.videoList.indices.forEach { if (it != prefIdx) add(it) }
+                        }
+                        for (vIdx in orderedVideoIndices) {
+                            if (currentEpisode.value?.id != targetEpisodeId) return@launchIO
+                            val candidate = loaded.videoList.getOrNull(vIdx) ?: continue
+                            if (loadVideo(source, candidate, idleIdx, vIdx)) {
+                                return@launchIO
+                            }
+                        }
+                    }
+                    if (currentEpisode.value?.id == targetEpisodeId) {
+                        activity.runOnUiThread { activity.toast(MR.strings.no_available_videos) }
+                        updateIsLoadingEpisode(false)
+                        isLoading.value = false
+                        setIsStopped(true)
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    logcat(LogPriority.ERROR, e) { "Error loading QuickStream fallback video" }
+                    if (currentEpisode.value?.id == targetEpisodeId) {
+                        activity.runOnUiThread { activity.toast(MR.strings.no_available_videos) }
+                        updateIsLoadingEpisode(false)
+                        isLoading.value = false
+                        setIsStopped(true)
+                    }
+                }
+            }
+            return true
+        }
         val newVideo = (hosterState.value[hosterIdx] as HosterState.Ready).videoList[videoIdx]
         viewModelScope.launchIO {
             try {
@@ -2638,8 +2813,14 @@ class PlayerViewModel @JvmOverloads constructor(
                 if (defaultSelector.isNotBlank()) {
                     _nextEpisodeState.value = PreloadState.PreloadingBuffer
                     logcat { "Preload: Resolving saved default stream for episode=$nextEpisodeId" }
+                    val quickStream = playerPreferences.quickStream().get()
                     try {
-                        resolvedVideo = HosterLoader.resolveDefaultStream(source, hosterList, defaultSelector)
+                        resolvedVideo = HosterLoader.resolveDefaultStream(
+                            source,
+                            hosterList,
+                            defaultSelector,
+                            quickStream = quickStream,
+                        )
                     } catch (e: Exception) {
                         logcat(LogPriority.WARN, e) { "Preload: Default stream resolution failed" }
                     }
@@ -2649,7 +2830,11 @@ class PlayerViewModel @JvmOverloads constructor(
                     _nextEpisodeState.value = PreloadState.PreloadingBuffer
                     logcat { "Preload: Resolving best video for episode=$nextEpisodeId" }
                     try {
-                        resolvedVideo = HosterLoader.getBestVideo(source, hosterList)
+                        resolvedVideo = HosterLoader.getBestVideo(
+                            source,
+                            hosterList,
+                            quickStream = playerPreferences.quickStream().get(),
+                        )
                         if (resolvedVideo != null) {
                             logcat { "Preload: Successfully resolved video: ${resolvedVideo.videoUrl.take(50)}..." }
                             if (enableBuffering && resolvedVideo.videoUrl.isNotBlank()) {
@@ -3189,3 +3374,7 @@ fun CustomButton.executeLongPress() {
 fun Float.normalize(inMin: Float, inMax: Float, outMin: Float, outMax: Float): Float {
     return (this - inMin) * (outMax - outMin) / (inMax - inMin) + outMin
 }
+
+private const val HOSTER_FETCH_CONCURRENCY = 3
+private const val BACKGROUND_HOSTER_YIELD_MS = 250L
+private const val THUMBNAIL_DEFER_MS = 3_000L

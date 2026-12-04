@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animesource
 
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import kotlinx.coroutines.CancellationException
 import rx.Observable
 import tachiyomi.core.common.util.lang.awaitSingle
 
@@ -15,7 +16,8 @@ interface AnimeCatalogueSource : AnimeSource {
     /**
      * Whether the source has support for latest updates.
      */
-    val supportsLatest: Boolean
+    // ANZ -->
+    override val supportsLatest: Boolean
 
     /**
      * Get a page with a list of anime.
@@ -24,7 +26,7 @@ interface AnimeCatalogueSource : AnimeSource {
      * @param page the page number to retrieve.
      */
     @Suppress("DEPRECATION")
-    suspend fun getPopularAnime(page: Int): AnimesPage {
+    override suspend fun getPopularAnime(page: Int): AnimesPage {
         return fetchPopularAnime(page).awaitSingle()
     }
 
@@ -37,7 +39,7 @@ interface AnimeCatalogueSource : AnimeSource {
      * @param filters the list of filters to apply.
      */
     @Suppress("DEPRECATION")
-    suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
         return fetchSearchAnime(page, query, filters).awaitSingle()
     }
 
@@ -48,14 +50,15 @@ interface AnimeCatalogueSource : AnimeSource {
      * @param page the page number to retrieve.
      */
     @Suppress("DEPRECATION")
-    suspend fun getLatestUpdates(page: Int): AnimesPage {
+    override suspend fun getLatestUpdates(page: Int): AnimesPage {
         return fetchLatestUpdates(page).awaitSingle()
     }
 
     /**
      * Returns the list of filters for the source.
      */
-    fun getFilterList(): AnimeFilterList
+    override fun getFilterList(): AnimeFilterList
+    // ANZ <--
 
     // Should be replaced as soon as Anime Extension reach 1.5
     @Deprecated(
@@ -88,6 +91,15 @@ interface AnimeCatalogueSource : AnimeSource {
     val supportsRelatedAnimes: Boolean get() = false
 
     /**
+     * Whether the source supports related anime (Aniyomi naming).
+     */
+    override val supportsRelatedAnime: Boolean get() = supportsRelatedAnimes
+
+    override suspend fun getRelatedAnimeList(
+        anime: eu.kanade.tachiyomi.animesource.model.SAnime,
+    ): List<eu.kanade.tachiyomi.animesource.model.AnimeRelation> = emptyList()
+
+    /**
      * Get all the available related animes for an anime.
      * Normally it's not needed to override this method.
      *
@@ -101,6 +113,25 @@ interface AnimeCatalogueSource : AnimeSource {
         exceptionHandler: (Throwable) -> Unit,
         pushResults: suspend (relatedAnime: Pair<String, List<eu.kanade.tachiyomi.animesource.model.SAnime>>, completed: Boolean) -> Unit,
     ) {
+        if (supportsRelatedAnime) {
+            val relations = try {
+                getRelatedAnimeList(anime)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: UnsupportedOperationException) {
+                emptyList()
+            } catch (e: Exception) {
+                exceptionHandler(e)
+                emptyList()
+            }
+            val nonEmptyRelations = relations.filter { it.animes.isNotEmpty() }
+            if (nonEmptyRelations.isNotEmpty()) {
+                nonEmptyRelations.forEachIndexed { index, relation ->
+                    pushResults(Pair(relation.name, relation.animes), index == nonEmptyRelations.lastIndex)
+                }
+                return
+            }
+        }
         if (supportsRelatedAnimes) {
             getRelatedAnimeListByExtension(anime, pushResults)
         }

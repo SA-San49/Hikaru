@@ -63,8 +63,8 @@ import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.NetworkPreferences
 import eu.kanade.tachiyomi.ui.base.delegate.SecureActivityDelegate
 import eu.kanade.tachiyomi.util.system.DeviceUtil
-import eu.kanade.tachiyomi.util.system.GLUtil
 import eu.kanade.tachiyomi.util.system.WebViewUtil
+import eu.kanade.tachiyomi.util.system.GLUtil
 import eu.kanade.tachiyomi.util.system.animatorDurationScale
 import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.isDebugBuildType
@@ -202,12 +202,14 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             Security.insertProviderAt(Conscrypt.newProvider(), 1)
         }
 
-        // Defer WebView initialization to background for low-end stability
+        // Defer WebView initialization & Chromium provider warm-up to background
+        // so opening WebView or hitting Cloudflare avoids a 2-4s cold-start stall.
         ProcessLifecycleOwner.get().lifecycleScope.launch(Dispatchers.IO) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val process = getProcessName()
                 if (packageName != process) WebView.setDataDirectorySuffix(process)
             }
+            WebViewUtil.warmUp(this@App)
         }
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(this)
@@ -281,7 +283,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             val isLowRamDevice = DeviceUtil.isLowRamDevice(this@App)
             val processorCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
             val isLowCoreDevice = processorCount <= 2
-            val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().client }
+            val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().imageClient }
             components {
                 add(OkHttpNetworkFetcherFactory(callFactoryLazy::value))
                 add(LocalVideoThumbnailFetcher.Factory(this@App, isLowRamDevice || isLowCoreDevice))

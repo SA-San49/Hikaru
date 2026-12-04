@@ -1,6 +1,10 @@
 package exh.source
 
+import eu.kanade.tachiyomi.animesource.model.AnimeRelation
 import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.HttpServer
+import eu.kanade.tachiyomi.animesource.model.SAnimeEpisodeUpdate
+import eu.kanade.tachiyomi.animesource.model.SAnimeSeasonUpdate
 import eu.kanade.tachiyomi.source.model.AnimesPage
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.SAnime
@@ -319,6 +323,37 @@ class EnhancedHttpSource(
      */
     override fun prepareNewEpisode(episode: SEpisode, anime: SAnime) =
         source().prepareNewEpisode(episode, anime)
+
+    override fun getHomeUrl(): String = source().getHomeUrl()
+
+    override fun createHttpServer(): HttpServer? = source().createHttpServer()
+
+    override suspend fun getAnimeEpisodeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeEpisodeUpdate = source().getAnimeEpisodeUpdate(anime, episodes, fetchDetails, fetchEpisodes)
+
+    override suspend fun getAnimeSeasonUpdate(
+        anime: SAnime,
+        seasons: List<SAnime>,
+        fetchDetails: Boolean,
+        fetchSeasons: Boolean,
+    ): SAnimeSeasonUpdate = source().getAnimeSeasonUpdate(anime, seasons, fetchDetails, fetchSeasons)
+
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> = source().getSeasonList(anime)
+
+    override suspend fun getHosterList(anime: SAnime, episode: SEpisode): List<Hoster> =
+        source().getHosterList(anime, episode)
+
+    override suspend fun getVideoList(hoster: Hoster): List<Video> = source().getVideoList(hoster)
+
+    override val supportsRelatedAnime: Boolean
+        get() = source().supportsRelatedAnime
+
+    override suspend fun getRelatedAnimeList(anime: SAnime): List<AnimeRelation> =
+        source().getRelatedAnimeList(anime)
 
     /**
      * Returns the list of filters for the source.

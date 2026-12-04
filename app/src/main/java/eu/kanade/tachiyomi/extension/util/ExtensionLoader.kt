@@ -18,9 +18,13 @@ import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.util.lang.Hash
 import eu.kanade.tachiyomi.util.storage.copyAndSetReadOnlyTo
 import eu.kanade.tachiyomi.util.system.ChildFirstPathClassLoader
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.injectLazy
@@ -45,8 +49,16 @@ object ExtensionLoader {
     private const val METADATA_HAS_README = "tachiyomi.animeextension.hasReadme"
     private const val METADATA_HAS_CHANGELOG = "tachiyomi.animeextension.hasChangelog"
     private const val METADATA_TORRENT = "tachiyomi.animeextension.torrent"
+
+    private const val METADATA_NAME = "aniyomix.name"
+    private const val METADATA_EXTENSION_LIB = "aniyomix.extensionLib"
+    private const val METADATA_CONTENT_WARNING = "aniyomix.contentWarning"
+    private const val METADATA_IS_TORRENT = "aniyomix.torrent"
+
     const val LIB_VERSION_MIN = 12
-    const val LIB_VERSION_MAX = 16
+    const val LIB_VERSION_MAX = 17
+
+    private const val MAX_CONCURRENT_LOADS = 4
 
     @Suppress("DEPRECATION")
     private val PACKAGE_FLAGS = PackageManager.GET_CONFIGURATIONS or
@@ -118,7 +130,7 @@ object ExtensionLoader {
      *
      * @param context The application context.
      */
-    suspend fun loadExtensions(context: Context): List<LoadResult> {
+    suspend fun loadExtensions(context: Context): List<LoadResult> = withContext(Dispatchers.IO) {
         val pkgManager = context.packageManager
 
         val installedPkgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -150,25 +162,35 @@ object ExtensionLoader {
             }
             ?.filter { isPackageAnExtension(it) }
             ?.map { ExtensionInfo(packageInfo = it, isShared = false) }
-            ?: emptySequence()
+            ?.toList()
+            .orEmpty()
 
-        val extPkgs = (sharedExtPkgs + privateExtPkgs)
+        val privateExtPkgsByName = privateExtPkgs
+            .groupBy { it.packageInfo.packageName }
+            .mapNotNull { (packageName, infos) -> infos.singleOrNull()?.let { packageName to it } }
+            .toMap()
+
+        val extPkgs = (sharedExtPkgs + privateExtPkgs.asSequence())
             // Remove duplicates. Shared takes priority than private by default
             .distinctBy { it.packageInfo.packageName }
             // Compare version number
             .mapNotNull { sharedPkg ->
-                val privatePkg = privateExtPkgs
-                    .singleOrNull { it.packageInfo.packageName == sharedPkg.packageInfo.packageName }
+                val privatePkg = privateExtPkgsByName[sharedPkg.packageInfo.packageName]
                 selectExtensionPackage(sharedPkg, privatePkg)
             }
             .toList()
 
-        if (extPkgs.isEmpty()) return emptyList()
+        if (extPkgs.isEmpty()) return@withContext emptyList()
 
-        // Load each extension concurrently and wait for completion
-        return kotlinx.coroutines.coroutineScope {
+        // Bound concurrent extension DEX/icon loading to avoid startup GC spikes
+        val loadSemaphore = Semaphore(MAX_CONCURRENT_LOADS)
+        coroutineScope {
             val deferred = extPkgs.map {
-                async { loadExtension(context, it) }
+                async {
+                    loadSemaphore.withPermit {
+                        loadExtension(context, it)
+                    }
+                }
             }
             deferred.awaitAll()
         }
@@ -178,13 +200,13 @@ object ExtensionLoader {
      * Attempts to load an extension from the given package name. It checks if the extension
      * contains the required feature flag before trying to load it.
      */
-    suspend fun loadExtensionFromPkgName(context: Context, pkgName: String): LoadResult {
+    suspend fun loadExtensionFromPkgName(context: Context, pkgName: String): LoadResult = withContext(Dispatchers.IO) {
         val extensionPackage = getExtensionInfoFromPkgName(context, pkgName)
         if (extensionPackage == null) {
             logcat(LogPriority.ERROR) { "Extension package is not found ($pkgName)" }
-            return LoadResult.Error
+            return@withContext LoadResult.Error
         }
-        return loadExtension(context, extensionPackage)
+        loadExtension(context, extensionPackage)
     }
 
     fun getExtensionPackageInfoFromPkgName(context: Context, pkgName: String): PackageInfo? {
@@ -242,7 +264,9 @@ object ExtensionLoader {
         val appInfo = pkgInfo.applicationInfo!!
         val pkgName = pkgInfo.packageName
 
-        val extName = pkgManager.getApplicationLabel(appInfo).toString().substringAfter("Aniyomi: ")
+        val extName = appInfo.metaData?.getString(METADATA_NAME)
+            ?: appInfo.metaData?.getString("tachiyomix.name")
+            ?: pkgManager.getApplicationLabel(appInfo).toString().substringAfter("Aniyomi: ")
         val versionName = pkgInfo.versionName
         val versionCode = PackageInfoCompat.getLongVersionCode(pkgInfo)
 
@@ -251,9 +275,21 @@ object ExtensionLoader {
             return LoadResult.Error
         }
 
-        // Validate lib version
-        val libVersion = versionName.substringBeforeLast('.').toDoubleOrNull()
-        if (libVersion == null || libVersion < LIB_VERSION_MIN || libVersion > LIB_VERSION_MAX) {
+        // Validate lib version (supports extensions-lib 17 aniyomix.extensionLib & tachiyomix.extensionLib)
+        val libVersion = (
+            appInfo.metaData?.getInt(METADATA_EXTENSION_LIB)?.takeUnless { it == 0 }?.toDouble()
+                ?: appInfo.metaData?.getInt("tachiyomix.extensionLib")?.takeUnless { it == 0 }?.toDouble()
+                ?: (appInfo.metaData?.get(METADATA_EXTENSION_LIB) ?: appInfo.metaData?.get("tachiyomix.extensionLib"))?.let {
+                    when (it) {
+                        is Int -> if (it != 0) it.toDouble() else null
+                        is Float -> it.toDouble()
+                        is Double -> it
+                        is String -> it.toDoubleOrNull()
+                        else -> null
+                    }
+                }
+            ) ?: versionName.substringBeforeLast('.').toDoubleOrNull()
+        if (libVersion == null || libVersion < LIB_VERSION_MIN || libVersion >= LIB_VERSION_MAX + 1.0) {
             logcat(LogPriority.WARN) {
                 "Lib version is $libVersion, while only versions " +
                     "$LIB_VERSION_MIN to $LIB_VERSION_MAX are allowed"
@@ -278,23 +314,25 @@ object ExtensionLoader {
             return LoadResult.Untrusted(extension)
         }
 
-        val isNsfw = when (val v = appInfo.metaData?.get(METADATA_NSFW)) {
-            is Int -> v == 1
-            is Boolean -> v
-            is String -> v.toBoolean() || v == "1"
-            else -> false
-        }
+        val isNsfw = (appInfo.metaData?.getInt(METADATA_CONTENT_WARNING) ?: appInfo.metaData?.getInt("tachiyomix.contentWarning") ?: 0) > 0 ||
+            when (val v = appInfo.metaData?.get(METADATA_NSFW)) {
+                is Int -> v == 1
+                is Boolean -> v
+                is String -> v.toBoolean() || v == "1"
+                else -> false
+            }
         if (!loadNsfwSource && isNsfw) {
             logcat(LogPriority.WARN) { "NSFW extension $pkgName not allowed" }
             return LoadResult.Error
         }
 
-        val isTorrent = when (val v = appInfo.metaData?.get(METADATA_TORRENT)) {
-            is Int -> v == 1
-            is Boolean -> v
-            is String -> v.toBoolean() || v == "1"
-            else -> false
-        }
+        val isTorrent = appInfo.metaData?.getBoolean(METADATA_IS_TORRENT) == true ||
+            when (val v = appInfo.metaData?.get(METADATA_TORRENT)) {
+                is Int -> v == 1
+                is Boolean -> v
+                is String -> v.toBoolean() || v == "1"
+                else -> false
+            }
 
         val classLoader = try {
             ChildFirstPathClassLoader(appInfo.sourceDir, null, context.classLoader)

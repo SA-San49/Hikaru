@@ -9,6 +9,7 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import eu.kanade.tachiyomi.network.AndroidCookieJar
+import eu.kanade.tachiyomi.util.system.WebViewShield
 import eu.kanade.tachiyomi.util.system.isOutdated
 import eu.kanade.tachiyomi.util.system.toast
 import okhttp3.Cookie
@@ -19,7 +20,11 @@ import okhttp3.Response
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
 import java.io.IOException
+import android.os.SystemClock
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CloudflareInterceptor(
     private val context: Context,
@@ -41,10 +46,8 @@ class CloudflareInterceptor(
     ): Response {
         try {
             response.close()
-            cookieManager.remove(request.url, COOKIE_NAMES, 0)
-            android.webkit.CookieManager.getInstance().flush()
-            val oldCookie = cookieManager.get(request.url)
-                .firstOrNull { it.name == "cf_clearance" }
+            val hostKey = request.url.host.lowercase(Locale.ENGLISH)
+            val beforeLockMs = SystemClock.elapsedRealtime()
 
             val originalUserAgent = request.header("User-Agent") ?: run {
                 try {
@@ -62,7 +65,30 @@ class CloudflareInterceptor(
                 }
                 .build()
 
-            resolveWithWebView(newRequest, oldCookie)
+            // Per-host single-flight coalescing: if 10 parallel requests hit Cloudflare 403
+            // simultaneously, only ONE WebView solves the challenge while the rest reuse the
+            // freshly minted cf_clearance cookie instead of spawning duplicate WebViews.
+            if (hostLocks.size > MAX_HOST_TRACKING_ENTRIES) {
+                lastSolvedAtMs.clear()
+                hostLocks.clear()
+            }
+            val hostLock = hostLocks.computeIfAbsent(hostKey) { Any() }
+            synchronized(hostLock) {
+                val solvedAt = lastSolvedAtMs[hostKey] ?: 0L
+                val existingClearance = cookieManager.get(request.url)
+                    .firstOrNull { it.name == "cf_clearance" }
+                val solvedWhileWaiting = existingClearance != null &&
+                    (solvedAt >= beforeLockMs || SystemClock.elapsedRealtime() - solvedAt < RECENT_CLEARANCE_MS)
+
+                if (!solvedWhileWaiting) {
+                    cookieManager.remove(request.url, COOKIE_NAMES, 0)
+                    android.webkit.CookieManager.getInstance().flush()
+                    val oldCookie = cookieManager.get(request.url)
+                        .firstOrNull { it.name == "cf_clearance" }
+                    resolveWithWebView(newRequest, oldCookie)
+                    lastSolvedAtMs[hostKey] = SystemClock.elapsedRealtime()
+                }
+            }
 
             return chain.proceed(newRequest)
         }
@@ -77,14 +103,14 @@ class CloudflareInterceptor(
 
     private fun cleanUserAgent(userAgent: String): String {
         return userAgent
-            .replace(Regex("\\s+Aniyomi/\\S+", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s+Hikaru/\\S+", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s+Tachiyomi/\\S+", RegexOption.IGNORE_CASE), "")
+            .replace(UA_ANIYOMI_REGEX, "")
+            .replace(UA_HIKARU_REGEX, "")
+            .replace(UA_TACHIYOMI_REGEX, "")
             .trim()
     }
 
     private fun addClientHints(builder: Request.Builder, userAgent: String) {
-        val chromeVersionMatch = Regex("Chrome/(\\d+)").find(userAgent)
+        val chromeVersionMatch = CHROME_VERSION_REGEX.find(userAgent)
         val chromeVersion = chromeVersionMatch?.groupValues?.get(1) ?: "131"
 
         val androidVersion = android.os.Build.VERSION.RELEASE.takeWhile { it.isDigit() }.ifEmpty { "13" }
@@ -104,9 +130,10 @@ class CloudflareInterceptor(
         var attachedToWindow = false
         var parentView: android.view.ViewGroup? = null
 
-        var challengeFound = false
-        var cloudflareBypassed = false
-        var isWebViewOutdated = false
+        val challengeFound = AtomicBoolean(false)
+        val cloudflareBypassed = AtomicBoolean(false)
+        val isWebViewOutdated = AtomicBoolean(false)
+        val hasFinishedInitialLoad = AtomicBoolean(false)
 
         val origRequestUrl = originalRequest.url.toString()
         // A WebView can only load a page with GET. Loading the URL of a POST/PUT/PATCH request (e.g. the
@@ -135,6 +162,8 @@ class CloudflareInterceptor(
                 alpha = 0.01f
                 setBackgroundColor(0)
 
+                // Cloudflare Turnstile iframes legitimately need 3P cookies on this ephemeral challenge WebView
+                android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 requestFocus()
                 onResume()
                 resumeTimers()
@@ -151,7 +180,83 @@ class CloudflareInterceptor(
                 }
             }
 
+            createdWebView.webChromeClient = object : android.webkit.WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: android.os.Message?,
+                ): Boolean = false
+
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsConfirm(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsBeforeUnload(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+            }
+
             createdWebView.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): android.webkit.WebResourceResponse? {
+                    if (request != null) {
+                        WebViewShield.shouldBlockRequest(
+                            request = request,
+                            pageUrl = challengeUrl,
+                            turboMode = true,
+                            isChallengeOnly = true,
+                        )?.let { return it }
+                    }
+                    val currentCookie = cookieManager.get(origRequestUrl.toHttpUrl())
+                        .firstOrNull { it.name == "cf_clearance" }
+                    if (currentCookie != null && currentCookie != oldCookie) {
+                        cloudflareBypassed.set(true)
+                        latch.countDown()
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    if (request != null && WebViewShield.shouldBlockNavigation(
+                            request = request,
+                            currentPageUrl = challengeUrl,
+                            initialUrl = challengeUrl,
+                            hasFinishedInitialLoad = hasFinishedInitialLoad.get(),
+                            isChallengeOnly = true,
+                        )
+                    ) {
+                        return true
+                    }
+                    return super.shouldOverrideUrlLoading(view, request)
+                }
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     view.evaluateJavascript(
@@ -176,6 +281,7 @@ class CloudflareInterceptor(
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
+                    hasFinishedInitialLoad.set(true)
                     fun isCloudFlareBypassed(): Boolean {
                         return cookieManager.get(origRequestUrl.toHttpUrl())
                             .firstOrNull { it.name == "cf_clearance" }
@@ -183,11 +289,12 @@ class CloudflareInterceptor(
                     }
 
                     if (isCloudFlareBypassed()) {
-                        cloudflareBypassed = true
+                        cloudflareBypassed.set(true)
                         latch.countDown()
+                        return
                     }
 
-                    if (url == challengeUrl && !challengeFound) {
+                    if (url == challengeUrl && !challengeFound.get()) {
                         // The first request didn't return the challenge, abort.
                         latch.countDown()
                     }
@@ -270,7 +377,7 @@ class CloudflareInterceptor(
                     if (request.isForMainFrame) {
                         if (error.errorCode in ERROR_CODES) {
                             // Found the Cloudflare challenge page.
-                            challengeFound = true
+                            challengeFound.set(true)
                         } else {
                             // Unlock thread, the challenge wasn't found.
                             latch.countDown()
@@ -288,7 +395,7 @@ class CloudflareInterceptor(
                 val currentCookie = cookieManager.get(origRequestUrl.toHttpUrl())
                     .firstOrNull { it.name == "cf_clearance" }
                 if (currentCookie != null && currentCookie != oldCookie) {
-                    cloudflareBypassed = true
+                    cloudflareBypassed.set(true)
                     latch.countDown()
                     pollTimer.cancel()
                     return
@@ -318,7 +425,7 @@ class CloudflareInterceptor(
                             val current = cookieManager.get(origRequestUrl.toHttpUrl())
                                 .firstOrNull { it.name == "cf_clearance" }
                             if (current != null) {
-                                cloudflareBypassed = true
+                                cloudflareBypassed.set(true)
                                 latch.countDown()
                                 pollTimer.cancel()
                             }
@@ -326,7 +433,7 @@ class CloudflareInterceptor(
                     }
                 }
             }
-        }, 0L, 1000L)
+        }, 0L, POLL_INTERVAL_MS)
 
         try {
             latch.awaitFor30Seconds()
@@ -335,8 +442,8 @@ class CloudflareInterceptor(
         }
 
         executor.execute {
-            if (!cloudflareBypassed) {
-                isWebViewOutdated = webview?.isOutdated() == true
+            if (!cloudflareBypassed.get()) {
+                isWebViewOutdated.set(webview?.isOutdated() == true)
             }
 
             webview?.run {
@@ -352,9 +459,9 @@ class CloudflareInterceptor(
         }
 
         // Throw exception if we failed to bypass Cloudflare
-        if (!cloudflareBypassed) {
+        if (!cloudflareBypassed.get()) {
             // Prompt user to update WebView if it seems too outdated
-            if (isWebViewOutdated) {
+            if (isWebViewOutdated.get()) {
                 context.toast(MR.strings.information_webview_outdated, Toast.LENGTH_LONG)
             }
 
@@ -363,6 +470,15 @@ class CloudflareInterceptor(
     }
 }
 
+private const val POLL_INTERVAL_MS = 250L
+private const val RECENT_CLEARANCE_MS = 10_000L
+private const val MAX_HOST_TRACKING_ENTRIES = 256
+private val UA_ANIYOMI_REGEX = Regex("\\s+Aniyomi/\\S+", RegexOption.IGNORE_CASE)
+private val UA_HIKARU_REGEX = Regex("\\s+Hikaru/\\S+", RegexOption.IGNORE_CASE)
+private val UA_TACHIYOMI_REGEX = Regex("\\s+Tachiyomi/\\S+", RegexOption.IGNORE_CASE)
+private val CHROME_VERSION_REGEX = Regex("Chrome/(\\d+)")
+private val hostLocks = ConcurrentHashMap<String, Any>()
+private val lastSolvedAtMs = ConcurrentHashMap<String, Long>()
 private val ERROR_CODES = listOf(403, 503)
 private val SERVER_CHECK = arrayOf("cloudflare-nginx", "cloudflare")
 private val COOKIE_NAMES = listOf("cf_clearance")

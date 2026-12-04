@@ -31,6 +31,18 @@ class NetworkToLocalAnime(
     } else {
         manga
     }
+
+    suspend fun awaitBatch(animes: List<Anime>): List<Anime> {
+        if (animes.isEmpty()) return emptyList()
+        val needsLookup = animes.filter { it.id <= 0 }
+        if (needsLookup.isEmpty()) return animes
+        val hydrated = animeRepository.insertNetworkAnime(needsLookup)
+        if (needsLookup.size == animes.size) return hydrated
+        var hydratedIdx = 0
+        return animes.map { anime ->
+            if (anime.id <= 0) hydrated[hydratedIdx++] else anime
+        }
+    }
     // KMK <--
 
     private suspend fun getManga(url: String, sourceId: Long): Anime? {

@@ -19,6 +19,7 @@ import eu.kanade.domain.anime.interactor.SetAnimeViewerFlags
 import eu.kanade.domain.anime.interactor.UpdateAnime
 import eu.kanade.domain.anime.model.downloadedFilter
 import eu.kanade.domain.anime.model.episodesFiltered
+import eu.kanade.domain.episode.model.toSEpisode
 import tachiyomi.domain.anime.model.toSAnime
 import tachiyomi.domain.anime.model.toDomainAnime
 import eu.kanade.domain.episode.interactor.SetSeenStatus
@@ -268,6 +269,10 @@ class AnimeScreenModel(
     private var fetchSuggestionsJob: kotlinx.coroutines.Job? = null
     private var fetchAllJob: kotlinx.coroutines.Job? = null
     private val suggestionsDispatcher = kotlinx.coroutines.Dispatchers.IO.limitedParallelism(3)
+    // Priority gate: defer non-critical secondary metadata (recommendations, cast, relations,
+    // airing time, filler list) until primary anime details & episode list finish loading so
+    // background API calls never starve critical content on slow/VPN networks.
+    private val criticalLoadCompleted = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     private val _openRelatedAnimeFlow = kotlinx.coroutines.flow.MutableSharedFlow<Long>(extraBufferCapacity = 1)
     val openRelatedAnimeFlow = _openRelatedAnimeFlow.asSharedFlow()
@@ -747,11 +752,15 @@ class AnimeScreenModel(
                     }
                     if (correctedAnime.cast.isNullOrEmpty()) {
                         screenModelScope.launchIO {
+                            criticalLoadCompleted.await()
                             fetchCastForAnime(correctedAnime)
                         }
                     }
-                    // If details were just loaded, retry suggestions
-                    if (successState?.suggestionSections.isNullOrEmpty() && anime.initialized) {
+                    // If details were just loaded, retry suggestions only after critical load completes
+                    if (criticalLoadCompleted.isCompleted &&
+                        successState?.suggestionSections.isNullOrEmpty() &&
+                        anime.initialized
+                    ) {
                         fetchSuggestions(anime)
                     }
                 }
@@ -782,17 +791,24 @@ class AnimeScreenModel(
                 val needRefreshInfo = !initialAnime.initialized
                 val needRefreshEpisode = initialEpisodes.isEmpty() || isLocal || isTelegram
 
-                if (needRefreshInfo || needRefreshEpisode) {
-                    if (isLocal && needRefreshInfo && needRefreshEpisode) {
-                        kotlinx.coroutines.coroutineScope {
-                            launch { fetchAnimeFromSource() }
-                            launch { fetchEpisodesFromSource() }
+                try {
+                    if (needRefreshInfo || needRefreshEpisode) {
+                        if (needRefreshInfo && needRefreshEpisode && initialAnime.initialized) {
+                            fetchAnimeAndContentFromSource(
+                                fetchDetails = true,
+                                fetchContent = true,
+                                manualFetch = false,
+                            )
+                        } else {
+                            if (needRefreshInfo) fetchAnimeFromSource()
+                            if (needRefreshEpisode) fetchEpisodesFromSource()
                         }
-                    } else {
-                        if (needRefreshInfo) fetchAnimeFromSource()
-                        if (needRefreshEpisode) fetchEpisodesFromSource()
                     }
+                } finally {
+                    criticalLoadCompleted.complete(Unit)
                 }
+            } else {
+                criticalLoadCompleted.complete(Unit)
             }
             updateSuccessState { it.copySuccess(isRefreshingData = false) }
             successState?.anime?.let { currentAnime ->
@@ -819,12 +835,12 @@ class AnimeScreenModel(
                     downloadCache.invalidateCache()
                 }
             }
-            val canFetchConcurrently = current != null && current.fetchType != FetchType.Seasons
-            if (canFetchConcurrently && (current.initialized || isLocal)) {
-                kotlinx.coroutines.coroutineScope {
-                    launch { fetchAnimeFromSource(manualFetch) }
-                    launch { fetchEpisodesFromSource(manualFetch) }
-                }
+            if (current != null && (current.initialized || isLocal)) {
+                fetchAnimeAndContentFromSource(
+                    fetchDetails = true,
+                    fetchContent = true,
+                    manualFetch = manualFetch,
+                )
             } else {
                 fetchAnimeFromSource(manualFetch)
                 fetchEpisodesFromSource(manualFetch)
@@ -834,11 +850,92 @@ class AnimeScreenModel(
         }
     }
 
+    private suspend fun fetchAnimeAndContentFromSource(
+        fetchDetails: Boolean,
+        fetchContent: Boolean,
+        manualFetch: Boolean = false,
+    ) {
+        val state = successState ?: return
+        try {
+            withIOContext {
+                if (state.anime.fetchType == FetchType.Seasons) {
+                    val existingSeasons = state.seasons.map { it.anime.toSAnime() }
+                    val update = state.source.getAnimeSeasonUpdate(
+                        anime = state.anime.toSAnime(),
+                        seasons = existingSeasons,
+                        fetchDetails = fetchDetails,
+                        fetchSeasons = fetchContent,
+                    )
+                    if (fetchDetails) {
+                        updateAnime.awaitUpdateFromSource(state.anime, update.anime, manualFetch)
+                    }
+                    if (fetchContent) {
+                        val latestAnime = animeRepository.getAnimeById(animeId)
+                        syncSeasonsWithSource.await(update.seasons, latestAnime, state.source, manualFetch)
+                    }
+                } else {
+                    val existingEpisodes = state.episodes.map { it.episode.toSEpisode() }
+                    val update = state.source.getAnimeEpisodeUpdate(
+                        anime = state.anime.toSAnime(),
+                        episodes = existingEpisodes,
+                        fetchDetails = fetchDetails,
+                        fetchEpisodes = fetchContent,
+                    )
+                    if (fetchDetails) {
+                        updateAnime.awaitUpdateFromSource(state.anime, update.anime, manualFetch)
+                    }
+                    if (fetchContent) {
+                        val latestAnime = animeRepository.getAnimeById(animeId)
+                        if (latestAnime.fetchType == FetchType.Seasons) {
+                            fetchSeasonsFromSource(manualFetch)
+                        } else {
+                            val newEpisodes = syncEpisodesWithSource.await(
+                                update.episodes,
+                                latestAnime,
+                                state.source,
+                                manualFetch,
+                            )
+                            if (manualFetch) downloadNewEpisodes(newEpisodes)
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is HttpException && e.code == 103) return
+            val message = when (e) {
+                is NoSeasonsException, is NoResultsException -> context.stringResource(MR.strings.no_episodes_error)
+                else -> {
+                    logcat(LogPriority.ERROR, e)
+                    with(context) { e.formattedMessage }
+                }
+            }
+            screenModelScope.launch { snackbarHostState.showSnackbar(message = message) }
+            val newAnime = animeRepository.getAnimeById(animeId)
+            updateSuccessState { it.copySuccess(anime = newAnime, isRefreshingData = false) }
+        }
+    }
+
     private suspend fun fetchAnimeFromSource(manualFetch: Boolean = false) {
         val state = successState ?: return
         try {
             withIOContext {
-                val networkAnime = state.source.getAnimeDetails(state.anime.toSAnime())
+                val networkAnime = if (state.anime.fetchType == FetchType.Seasons) {
+                    state.source.getAnimeSeasonUpdate(
+                        anime = state.anime.toSAnime(),
+                        seasons = emptyList(),
+                        fetchDetails = true,
+                        fetchSeasons = false,
+                    ).anime
+                } else {
+                    state.source.getAnimeEpisodeUpdate(
+                        anime = state.anime.toSAnime(),
+                        episodes = emptyList(),
+                        fetchDetails = true,
+                        fetchEpisodes = false,
+                    ).anime
+                }
                 updateAnime.awaitUpdateFromSource(state.anime, networkAnime, manualFetch)
             }
         } catch (e: Throwable) {
@@ -1257,7 +1354,12 @@ class AnimeScreenModel(
             val fetchWindow = fetchInterval.getWindow(java.time.ZonedDateTime.now())
             try {
                 val source = sourceManager.getOrStub(anime.source)
-                val episodes = source.getEpisodeList(anime.toSAnime())
+                val episodes = source.getAnimeEpisodeUpdate(
+                    anime = anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                ).episodes
                 syncEpisodesWithSource.await(episodes, anime, source, false, fetchWindow)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -1378,7 +1480,12 @@ class AnimeScreenModel(
         val state = successState ?: return
         try {
             withIOContext {
-                val seasons = state.source.getSeasonList(state.anime.toSAnime())
+                val seasons = state.source.getAnimeSeasonUpdate(
+                    anime = state.anime.toSAnime(),
+                    seasons = state.seasons.map { it.anime.toSAnime() },
+                    fetchDetails = false,
+                    fetchSeasons = true,
+                ).seasons
 
                 val newSeasons = syncSeasonsWithSource.await(
                     seasons,
@@ -1414,7 +1521,12 @@ class AnimeScreenModel(
 
         try {
             withIOContext {
-                val episodes = state.source.getEpisodeList(state.anime.toSAnime())
+                val episodes = state.source.getAnimeEpisodeUpdate(
+                    anime = state.anime.toSAnime(),
+                    episodes = state.episodes.map { it.episode.toSEpisode() },
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                ).episodes
                 val newEpisodes = syncEpisodesWithSource.await(episodes, state.anime, state.source, manualFetch)
                 if (manualFetch) downloadNewEpisodes(newEpisodes)
             }
@@ -1457,7 +1569,12 @@ class AnimeScreenModel(
         if (episodes.isEmpty()) {
             val source = sourceManager.getOrStub(season.anime.source)
             try {
-                val fetched = source.getEpisodeList(season.anime.toSAnime())
+                val fetched = source.getAnimeEpisodeUpdate(
+                    anime = season.anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                ).episodes
                 syncEpisodesWithSource.await(fetched, season.anime, source, false)
                 episodes = getAnimeAndEpisodesAndSeasons.awaitEpisodes(season.anime.id)
             } catch (e: Exception) {
@@ -2001,8 +2118,12 @@ class AnimeScreenModel(
                         trackItems = trackItems,
                     )
                 }
+                // Wait until primary details & episodes finish so tracker/cast/relations
+                // API calls never compete with extension requests on slow/VPN networks.
+                criticalLoadCompleted.await()
+
                 // Character data is independent of tracker airing data. Start it
-                // immediately so a slow tracker cannot block the first card render.
+                // immediately after critical load so a slow tracker cannot block cards.
                 screenModelScope.launchIO {
                     fetchCastForAnime(
                         anime = successState?.anime ?: anime,

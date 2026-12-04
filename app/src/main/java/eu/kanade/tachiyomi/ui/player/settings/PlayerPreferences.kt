@@ -46,6 +46,8 @@ class PlayerPreferences(
 
     // Hoster
 
+    fun quickStream() = preferenceStore.getBoolean("pref_quick_stream", false)
+
     fun showFailedHosters() = preferenceStore.getBoolean("pref_show_failed_hosters", false)
     fun showEmptyHosters() = preferenceStore.getBoolean("pref_show_empty_hosters", false)
 

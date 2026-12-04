@@ -14,11 +14,13 @@ import coil3.request.Options
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.coil.AnimeCoverFetcher.Companion.USE_CUSTOM_COVER_KEY
+import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.online.HttpSource
 import logcat.LogPriority
 import okhttp3.CacheControl
 import okhttp3.Call
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okio.FileSystem
@@ -34,6 +36,7 @@ import tachiyomi.domain.source.service.SourceManager
 import uy.kohesive.injekt.injectLazy
 import java.io.File
 import java.io.IOException
+import java.util.WeakHashMap
 
 /**
  * A [Fetcher] that fetches cover image for [Anime] object.
@@ -172,8 +175,24 @@ class AnimeCoverFetcher(
         }
     }
 
+    private val networkHelper: NetworkHelper by injectLazy()
+
+    private fun resolveImageCallFactory(): Call.Factory {
+        val sourceClient = sourceLazy.value?.client ?: return callFactoryLazy.value
+        if (sourceClient === networkHelper.client) {
+            return networkHelper.imageClient
+        }
+        return synchronized(isolatedSourceClients) {
+            isolatedSourceClients.getOrPut(sourceClient) {
+                sourceClient.newBuilder()
+                    .dispatcher(networkHelper.imageDispatcher)
+                    .build()
+            }
+        }
+    }
+
     private suspend fun executeNetworkRequest(): Response {
-        val client = sourceLazy.value?.client ?: callFactoryLazy.value
+        val client = resolveImageCallFactory()
         val response = client.newCall(newRequest()).await()
         if (!response.isSuccessful && response.code != HTTP_NOT_MODIFIED) {
             response.close()
@@ -351,5 +370,8 @@ class AnimeCoverFetcher(
         private val CACHE_CONTROL_NO_NETWORK_NO_CACHE = CacheControl.Builder().noCache().onlyIfCached().build()
 
         private const val HTTP_NOT_MODIFIED = 304
+
+        private val isolatedSourceClients: MutableMap<OkHttpClient, OkHttpClient> =
+            WeakHashMap()
     }
 }

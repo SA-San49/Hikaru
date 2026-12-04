@@ -36,6 +36,8 @@ interface AnimeRepository {
 
     suspend fun insert(anime: Anime): Long?
 
+    suspend fun insertNetworkAnime(animes: List<Anime>): List<Anime>
+
     suspend fun update(update: AnimeUpdate): Boolean
 
     suspend fun updateAll(animeUpdates: List<AnimeUpdate>): Boolean

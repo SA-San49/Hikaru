@@ -482,24 +482,46 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
      */
     private suspend fun updateAnime(anime: Anime, fetchWindow: Pair<Long, Long>): List<Episode> {
         val source = sourceManager.getOrStub(anime.source)
+        val shouldUpdateMetadata = libraryPreferences.autoUpdateMetadata.get()
 
-        // Update anime metadata if needed
-        if (libraryPreferences.autoUpdateMetadata.get()) {
-            val networkAnime = source.getAnimeDetails(anime.toSAnime())
-            updateAnime.awaitUpdateFromSource(anime, networkAnime, manualFetch = false, coverCache)
-        }
-
-        val dbAnime = getAnime.await(anime.id)?.takeIf { it.favorite } ?: return emptyList()
-
-        if (dbAnime.fetchType == FetchType.Seasons) {
-            val seasons = source.getSeasonList(dbAnime.toSAnime())
-            syncSeasonsWithSource.await(seasons, dbAnime, source, false, fetchWindow)
+        if (anime.fetchType == FetchType.Seasons) {
+            val update = source.getAnimeSeasonUpdate(
+                anime = anime.toSAnime(),
+                seasons = emptyList(),
+                fetchDetails = shouldUpdateMetadata,
+                fetchSeasons = true,
+            )
+            if (shouldUpdateMetadata) {
+                updateAnime.awaitUpdateFromSource(anime, update.anime, manualFetch = false, coverCache)
+            }
+            val dbAnime = getAnime.await(anime.id)?.takeIf { it.favorite } ?: return emptyList()
+            syncSeasonsWithSource.await(update.seasons, dbAnime, source, false, fetchWindow)
             return emptyList()
         }
 
-        val episodes = source.getEpisodeList(anime.toSAnime())
+        val update = source.getAnimeEpisodeUpdate(
+            anime = anime.toSAnime(),
+            episodes = emptyList(),
+            fetchDetails = shouldUpdateMetadata,
+            fetchEpisodes = true,
+        )
+        if (shouldUpdateMetadata) {
+            updateAnime.awaitUpdateFromSource(anime, update.anime, manualFetch = false, coverCache)
+        }
 
-        return syncEpisodesWithSource.await(episodes, dbAnime, source, false, fetchWindow)
+        val dbAnime = getAnime.await(anime.id)?.takeIf { it.favorite } ?: return emptyList()
+        if (dbAnime.fetchType == FetchType.Seasons) {
+            val seasonUpdate = source.getAnimeSeasonUpdate(
+                anime = dbAnime.toSAnime(),
+                seasons = emptyList(),
+                fetchDetails = false,
+                fetchSeasons = true,
+            )
+            syncSeasonsWithSource.await(seasonUpdate.seasons, dbAnime, source, false, fetchWindow)
+            return emptyList()
+        }
+
+        return syncEpisodesWithSource.await(update.episodes, dbAnime, source, false, fetchWindow)
     }
 
     private suspend fun withUpdateNotification(

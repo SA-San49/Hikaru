@@ -569,6 +569,8 @@ class Downloader(
         val videoFilename = DiskUtil.buildValidFilename(download.episode.name)
 
         notifier.onProgressChange(download)
+        var httpServer: eu.kanade.tachiyomi.animesource.model.HttpServer? = null
+        var originalHttpServerVideo: Video? = null
         try {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             
@@ -594,7 +596,7 @@ class Downloader(
 
             download.status = Download.State.DOWNLOADING
             notifyProgress(download)
-            val video = retry {
+            var video = retry {
                 download.video ?: run {
                     val hosters = EpisodeLoader.getHosters(download.episode, download.anime, download.source as AnimeSource)
                     val defaultSelector = eu.kanade.tachiyomi.ui.player.utils.DefaultStreamPreferenceStore(
@@ -607,6 +609,20 @@ class Downloader(
                     } ?: HosterLoader.getBestVideo(download.source as AnimeSource, hosters)
                 } ?: throw Exception(context.stringResource(MR.strings.video_list_empty_error))
             }.also { download.video = it }
+
+            val usesExtensionHttpServer = video.usesHttpServer()
+            if (usesExtensionHttpServer) {
+                originalHttpServerVideo = video
+                val httpSource = download.source as? eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+                httpServer = httpSource?.createHttpServer()
+                httpServer?.start()
+                val port = httpServer?.listeningPort ?: 0
+                if (port <= 0) {
+                    throw IOException("Failed to start extension HTTP server")
+                }
+                video = video.copyHttpServer(port)
+                download.video = video
+            }
             
             // Pro-Active: Set engine type early for UI and logic
             if (download.engineType.isBlank()) {
@@ -623,9 +639,13 @@ class Downloader(
                 logcat(LogPriority.WARN, e) { "Subtitles failed but continuing download: ${e.message}" }
             }
 
-            if (download.changeDownloader) {
+            if (download.changeDownloader && !usesExtensionHttpServer) {
                 val success = externalDownload(download, animeDir, episodeDirname)
                 if (success) return else throw Exception("Could not open external downloader")
+            } else if (download.changeDownloader && usesExtensionHttpServer) {
+                logcat(LogPriority.WARN) {
+                    "Extension HTTP server stream cannot be handed off to an external downloader; using internal downloader"
+                }
             }
 
             val videoFile = when (download.engineType) {
@@ -643,6 +663,14 @@ class Downloader(
                 download.status = Download.State.ERROR
                 notifyProgress(download)
                 notifier.onError(e.message)
+            }
+        } finally {
+            if (originalHttpServerVideo != null) {
+                download.video = originalHttpServerVideo
+            }
+            try {
+                httpServer?.stop()
+            } catch (_: Exception) {
             }
         }
     }

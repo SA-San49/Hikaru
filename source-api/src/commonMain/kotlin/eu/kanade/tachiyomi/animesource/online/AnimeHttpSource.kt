@@ -1,11 +1,15 @@
 package eu.kanade.tachiyomi.animesource.online
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.HttpServer
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.ThumbnailInfo
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
@@ -21,8 +25,6 @@ import okhttp3.Request
 import okhttp3.Response
 import rx.Observable
 import tachiyomi.core.common.util.lang.awaitSingle
-import android.graphics.Bitmap
-import eu.kanade.tachiyomi.animesource.model.ThumbnailInfo
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
@@ -44,6 +46,20 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * Base url of the website without the trailing slash, like: http://mysite.com
      */
     abstract val baseUrl: String
+
+    /**
+     * Returns the base (home) URL of the website as a string.
+     *
+     * This is typically the root address that serves as the main entry point
+     * to the site's content.
+     *
+     * This method is used in the browse screen to determine the URL
+     * opened when tapping "Open in WebView".
+     *
+     * @since extensions-lib 17
+     * @return The website's home page URL. Defaults to [baseUrl].
+     */
+    open fun getHomeUrl(): String = baseUrl
 
     /**
      * Version id used to generate the source id. If the site completely changes and urls are
@@ -445,6 +461,17 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     }
 
     /**
+     * Enable the use of a local http server.
+     *
+     * Return an instance of HttpServer. The app will handle starting and closing of the server.
+     *
+     * @since extensions-lib 17
+     */
+    open fun createHttpServer(): HttpServer? {
+        return null
+    }
+
+    /**
      * Get the list of videos a episode has. Videos should be returned
      * in the expected order; the index is ignored.
      *
@@ -556,8 +583,17 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         return null
     }
 
+    /**
+     * Fetch and decode an image tile used by the thumbnail preview.
+     *
+     * Extensions may override this when tile requests require custom headers,
+     * authentication, or a non-standard response format.
+     */
     open suspend fun getImageTile(url: String): Bitmap? {
-        return null
+        return client.newCall(GET(url, headers)).execute().use { response ->
+            if (!response.isSuccessful) return@use null
+            response.body.byteStream().use { BitmapFactory.decodeStream(it) }
+        }
     }
 
     /**
@@ -582,11 +618,12 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     ): Long {
         val headers = Headers.Builder().addAll(video.headers ?: headers).add("Range", "bytes=0-1").build()
         val request = GET(video.videoUrl!!, headers)
-        val response = client.newCall(request).execute()
         // parse the response headers to get the size of the video, in particular the content-range header
-        val contentRange = response.header("Content-Range")
+        val contentRange = client.newCall(request).execute().use { response ->
+            response.header("Content-Range")
+        }
         if (contentRange != null) {
-            return contentRange.split("/")[1].toLong()
+            contentRange.split("/").getOrNull(1)?.toLongOrNull()?.let { return it }
         }
         if (tries > 0) {
             return getVideoSize(video, tries - 1)

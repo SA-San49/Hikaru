@@ -13,6 +13,7 @@ kotlin {
                 api(libs.injekt)
                 api(libs.rxjava)
                 api(libs.jsoup)
+                api(aniyomilibs.nanohttpd)
 
                 // SY -->
                 api(kotlinx.reflect)
@@ -20,6 +21,8 @@ kotlin {
 
                 implementation(project.dependencies.platform(compose.bom))
                 implementation(compose.runtime)
+                implementation(project.dependencies.platform(kotlinx.coroutines.bom))
+                implementation(kotlinx.coroutines.core)
             }
         }
         val androidMain by getting {

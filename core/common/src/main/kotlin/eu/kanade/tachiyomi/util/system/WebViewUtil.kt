@@ -3,12 +3,16 @@ package eu.kanade.tachiyomi.util.system
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import android.webkit.WebView
 import kotlinx.coroutines.suspendCancellableCoroutine
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 object WebViewUtil {
@@ -53,6 +57,27 @@ object WebViewUtil {
 
         return context.packageManager.hasSystemFeature(PackageManager.FEATURE_WEBVIEW)
     }
+
+    private val warmedUp = AtomicBoolean(false)
+
+    /**
+     * Pre-warms Chromium WebView provider & cookie storage asynchronously after app startup,
+     * eliminating the 2-4s cold-start stall on first WebView or Cloudflare open.
+     * Skips known buggy ROMs (MIUI / Android 12 Samsung) per Chromium issue 1279562.
+     */
+    fun warmUp(context: Context) {
+        if (!warmedUp.compareAndSet(false, true)) return
+        if (DeviceUtil.isMiui || (Build.VERSION.SDK_INT == Build.VERSION_CODES.S && DeviceUtil.isSamsung)) {
+            return
+        }
+        try {
+            if (!supportsWebView(context)) return
+            WebSettings.getDefaultUserAgent(context)
+            CookieManager.getInstance()
+        } catch (_: Exception) {
+            // Safe to ignore if WebView provider is mid-update
+        }
+    }
 }
 
 fun WebView.isOutdated(): Boolean {
@@ -61,6 +86,26 @@ fun WebView.isOutdated(): Boolean {
 
 suspend fun WebView.getHtml(): String = suspendCancellableCoroutine {
     evaluateJavascript("document.documentElement.outerHTML") { html -> it.resume(html) }
+}
+
+private const val SLOW_DOWNLINK_KBPS = 2500
+private const val MODERATE_METERED_DOWNLINK_KBPS = 5000
+
+fun WebViewUtil.isSlowConnection(context: Context): Boolean {
+    return try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        val isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        val downstreamKbps = caps.linkDownstreamBandwidthKbps
+        val isLowBandwidth = downstreamKbps in 1..SLOW_DOWNLINK_KBPS
+        val isSlowMetered = isMetered && downstreamKbps in 1..MODERATE_METERED_DOWNLINK_KBPS
+        val isThrottledVpn = isVpn && (downstreamKbps <= 0 || downstreamKbps <= MODERATE_METERED_DOWNLINK_KBPS)
+        isLowBandwidth || isSlowMetered || isThrottledVpn
+    } catch (_: Exception) {
+        false
+    }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -72,6 +117,20 @@ fun WebView.setDefaultSettings() {
         useWideViewPort = true
         loadWithOverviewMode = true
         cacheMode = WebSettings.LOAD_DEFAULT
+        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+
+        // Anti-popup & slow-internet media savings
+        javaScriptCanOpenWindowsAutomatically = false
+        setSupportMultipleWindows(true)
+        mediaPlaybackRequiresUserGesture = true
+
+        // Faster rendering & lower navigation overhead on slow internet
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            offscreenPreRaster = true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            safeBrowsingEnabled = true
+        }
 
         // Allow zooming
         setSupportZoom(true)
@@ -81,7 +140,7 @@ fun WebView.setDefaultSettings() {
 
     val cookieManager = CookieManager.getInstance()
     cookieManager.setAcceptCookie(true)
-    cookieManager.acceptThirdPartyCookies(this)
+    cookieManager.setAcceptThirdPartyCookies(this, false)
 }
 
 private fun WebView.getWebViewMajorVersion(): Int {

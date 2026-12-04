@@ -309,3 +309,15 @@
 # ZXing QR Code generation (Telegram QR login)
 -keep class com.google.zxing.** { *; }
 -dontwarn com.google.zxing.**
+
+# Extensions-lib 17 ABI: keep Hoster/Video constructors, copy overloads, and NanoHTTPD (HttpServer)
+-keepclassmembers class eu.kanade.tachiyomi.animesource.model.Hoster {
+    <init>(...);
+    *** copy*(...);
+}
+-keepclassmembers class eu.kanade.tachiyomi.animesource.model.Video {
+    <init>(...);
+    *** copy*(...);
+}
+-keep class fi.iki.elonen.** { public protected *; }
+-dontwarn fi.iki.elonen.**
