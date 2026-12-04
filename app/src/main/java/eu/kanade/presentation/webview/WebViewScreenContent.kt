@@ -2,7 +2,11 @@ package eu.kanade.presentation.webview
 
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
+import android.os.Message
+import android.webkit.CookieManager
+import android.webkit.JsResult
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -26,8 +30,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
+import com.kevinnzou.web.AccompanistWebChromeClient
 import com.kevinnzou.web.AccompanistWebViewClient
 import com.kevinnzou.web.LoadingState
 import com.kevinnzou.web.WebView
@@ -36,14 +42,19 @@ import com.kevinnzou.web.rememberWebViewState
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.components.WarningBanner
+import eu.kanade.tachiyomi.util.system.WebViewShield
+import eu.kanade.tachiyomi.util.system.WebViewUtil
 import eu.kanade.tachiyomi.util.system.getHtml
 import eu.kanade.tachiyomi.util.system.isDebugBuildType
+import eu.kanade.tachiyomi.util.system.isSlowConnection
 import eu.kanade.tachiyomi.util.system.setDefaultSettings
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.launch
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.i18n.stringResource
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @Composable
 fun WebViewScreenContent(
@@ -56,6 +67,7 @@ fun WebViewScreenContent(
     headers: Map<String, String> = emptyMap(),
     onUrlChange: (String) -> Unit = {},
 ) {
+    val context = LocalContext.current
     val state = rememberWebViewState(url = url, additionalHttpHeaders = headers)
     val navigator = rememberWebViewNavigator()
     val uriHandler = LocalUriHandler.current
@@ -63,20 +75,49 @@ fun WebViewScreenContent(
 
     var currentUrl by remember { mutableStateOf(url) }
     var showCloudflareHelp by remember { mutableStateOf(false) }
+    var turboMode by remember { mutableStateOf(WebViewUtil.isSlowConnection(context)) }
+
+    // Lock-free references for WebViewClient callbacks executed on Chromium's IO thread
+    val currentUrlRef = remember { AtomicReference(url) }
+    val hasFinishedInitialLoadRef = remember { AtomicBoolean(false) }
+    val turboModeRef = remember { AtomicBoolean(turboMode) }
 
     val webClient = remember {
         object : AccompanistWebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): WebResourceResponse? {
+                if (request != null) {
+                    WebViewShield.shouldBlockRequest(
+                        request = request,
+                        pageUrl = currentUrlRef.get(),
+                        turboMode = turboModeRef.get(),
+                        isChallengeOnly = false,
+                    )?.let { return it }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 url?.let {
                     currentUrl = it
+                    currentUrlRef.set(it)
                     onUrlChange(it)
+                    if (!WebViewShield.isChallengeUrl(it)) {
+                        view.evaluateJavascript(WebViewShield.ANTI_AD_REDIRECT_JS, null)
+                    }
                 }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
-                android.webkit.CookieManager.getInstance().flush()
+                hasFinishedInitialLoadRef.set(true)
+                CookieManager.getInstance().flush()
+                if (!WebViewShield.isChallengeUrl(url)) {
+                    view.evaluateJavascript(WebViewShield.ANTI_AD_REDIRECT_JS, null)
+                }
                 scope.launch {
                     val html = view.getHtml()
                     showCloudflareHelp = "window._cf_chl_opt" in html || "Ray ID is" in html
@@ -91,6 +132,7 @@ fun WebViewScreenContent(
                 super.doUpdateVisitedHistory(view, url, isReload)
                 url?.let {
                     currentUrl = it
+                    currentUrlRef.set(it)
                     onUrlChange(it)
                 }
             }
@@ -99,21 +141,85 @@ fun WebViewScreenContent(
                 view: WebView?,
                 request: WebResourceRequest?,
             ): Boolean {
-                request?.let {
-                    // Don't attempt to open blobs as webpages
-                    if (it.url.toString().startsWith("blob:http")) {
-                        return false
-                    }
+                val req = request ?: return super.shouldOverrideUrlLoading(view, request)
+                val targetUrl = req.url?.toString().orEmpty()
 
-                    // Ignore intents urls
-                    if (it.url.toString().startsWith("intent://")) {
+                if (targetUrl.startsWith("blob:http", ignoreCase = true)) {
+                    return false
+                }
+
+                if (WebViewShield.shouldBlockNavigation(
+                        request = req,
+                        currentPageUrl = currentUrlRef.get(),
+                        initialUrl = url,
+                        hasFinishedInitialLoad = hasFinishedInitialLoadRef.get(),
+                    )
+                ) {
+                    return true
+                }
+
+                // Attach custom source headers only for same-site requests, and return true to avoid double-loading
+                if (headers.isNotEmpty() && req.isForMainFrame) {
+                    val targetHost = req.url?.host
+                    val initialHost = android.net.Uri.parse(url).host
+                    val isSameSite = targetHost != null && initialHost != null &&
+                        WebViewShield.registrableDomain(targetHost) == WebViewShield.registrableDomain(initialHost)
+                    if (isSameSite && view != null) {
+                        view.loadUrl(targetUrl, headers)
                         return true
                     }
-
-                    // Continue with request, but with custom headers
-                    view?.loadUrl(it.url.toString(), headers)
                 }
-                return super.shouldOverrideUrlLoading(view, request)
+
+                return false
+            }
+        }
+    }
+
+    val webChromeClient = remember {
+        object : AccompanistWebChromeClient() {
+            // Strictly block all window.open / target="_blank" popups and popunders
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?,
+            ): Boolean = false
+
+            // Block exit-trap beforeunload dialogs
+            override fun onJsBeforeUnload(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: JsResult?,
+            ): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsAlert(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: JsResult?,
+            ): Boolean {
+                if (WebViewShield.isScamDialogMessage(message)) {
+                    result?.cancel()
+                    return true
+                }
+                return super.onJsAlert(view, url, message, result)
+            }
+
+            override fun onJsConfirm(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: JsResult?,
+            ): Boolean {
+                if (WebViewShield.isScamDialogMessage(message)) {
+                    result?.cancel()
+                    return true
+                }
+                return super.onJsConfirm(view, url, message, result)
             }
         }
     }
@@ -153,6 +259,15 @@ fun WebViewScreenContent(
                                     AppBar.OverflowAction(
                                         title = stringResource(MR.strings.action_webview_refresh),
                                         onClick = { navigator.reload() },
+                                    ),
+                                    AppBar.OverflowAction(
+                                        title = if (turboMode) "Turbo Mode: ON" else "Turbo Mode: OFF",
+                                        onClick = {
+                                            val next = !turboMode
+                                            turboMode = next
+                                            turboModeRef.set(next)
+                                            navigator.reload()
+                                        },
                                     ),
                                     AppBar.OverflowAction(
                                         title = stringResource(MR.strings.action_share),
@@ -231,6 +346,7 @@ fun WebViewScreenContent(
                 }
             },
             client = webClient,
+            chromeClient = webChromeClient,
         )
     }
 }

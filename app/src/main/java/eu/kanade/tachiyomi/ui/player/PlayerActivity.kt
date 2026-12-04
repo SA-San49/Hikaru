@@ -71,6 +71,7 @@ import eu.kanade.presentation.theme.TachiyomiTheme
 import eu.kanade.tachiyomi.animesource.model.ChapterType
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SerializableHoster.Companion.serialize
+import eu.kanade.tachiyomi.animesource.model.HttpServer
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.PlayerData
@@ -157,6 +158,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     private var mediaSession: MediaSession? = null
+    private var httpServer: HttpServer? = null
     private val gesturePreferences: GesturePreferences by lazy { viewModel.gesturePreferences }
     private val playerPreferences: PlayerPreferences by lazy { viewModel.playerPreferences }
     private val audioPreferences: AudioPreferences = Injekt.get()
@@ -471,6 +473,11 @@ class PlayerActivity : BaseActivity() {
         player.initialized = false
         player.destroy()
         castManager.cleanup()
+        try {
+            httpServer?.stop()
+        } catch (_: Exception) {
+        }
+        httpServer = null
 
         eu.kanade.tachiyomi.data.telegram.Td.onPlaybackStopped()
         // AM (DISCORD) -->
@@ -1539,7 +1546,30 @@ class PlayerActivity : BaseActivity() {
                 TorrentServerService.wait(10)
                 torrentLinkHandler(video.videoUrl, video.quality)
             }
+        } else if (video.usesHttpServer()) {
+            launchIO {
+                try {
+                    httpServer?.stop()
+                    httpServer = (viewModel.currentSource.value as? AnimeHttpSource)?.createHttpServer()
+                    httpServer?.start()
+                    val port = httpServer?.listeningPort ?: 0
+                    if (port <= 0) {
+                        logcat(LogPriority.ERROR) { "Failed to start extension HttpServer (invalid port: $port)" }
+                        return@launchIO
+                    }
+                    val rewrittenVideo = video.copyHttpServer(port)
+                    viewModel.updateVideo(rewrittenVideo)
+                    MPVLib.command(arrayOf("loadfile", parseVideoUrl(rewrittenVideo.videoUrl)))
+                } catch (e: Exception) {
+                    logcat(LogPriority.ERROR, e) { "Failed to start extension HttpServer" }
+                }
+            }
         } else {
+            try {
+                httpServer?.stop()
+            } catch (_: Exception) {
+            }
+            httpServer = null
             MPVLib.command(arrayOf("loadfile", parseVideoUrl(video.videoUrl)))
         }
         updateDiscordRPC(exitingPlayer = false)

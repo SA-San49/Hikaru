@@ -569,6 +569,7 @@ class Downloader(
         val videoFilename = DiskUtil.buildValidFilename(download.episode.name)
 
         notifier.onProgressChange(download)
+        var httpServer: eu.kanade.tachiyomi.animesource.model.HttpServer? = null
         try {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             
@@ -594,7 +595,7 @@ class Downloader(
 
             download.status = Download.State.DOWNLOADING
             notifyProgress(download)
-            val video = retry {
+            var video = retry {
                 download.video ?: run {
                     val hosters = EpisodeLoader.getHosters(download.episode, download.anime, download.source as AnimeSource)
                     val defaultSelector = eu.kanade.tachiyomi.ui.player.utils.DefaultStreamPreferenceStore(
@@ -607,6 +608,18 @@ class Downloader(
                     } ?: HosterLoader.getBestVideo(download.source as AnimeSource, hosters)
                 } ?: throw Exception(context.stringResource(MR.strings.video_list_empty_error))
             }.also { download.video = it }
+
+            if (video.usesHttpServer()) {
+                val httpSource = download.source as? eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+                httpServer = httpSource?.createHttpServer()
+                httpServer?.start()
+                val port = httpServer?.listeningPort ?: 0
+                if (port <= 0) {
+                    throw IOException("Failed to start extension HTTP server")
+                }
+                video = video.copyHttpServer(port)
+                download.video = video
+            }
             
             // Pro-Active: Set engine type early for UI and logic
             if (download.engineType.isBlank()) {
@@ -643,6 +656,11 @@ class Downloader(
                 download.status = Download.State.ERROR
                 notifyProgress(download)
                 notifier.onError(e.message)
+            }
+        } finally {
+            try {
+                httpServer?.stop()
+            } catch (_: Exception) {
             }
         }
     }

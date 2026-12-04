@@ -9,6 +9,7 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import eu.kanade.tachiyomi.network.AndroidCookieJar
+import eu.kanade.tachiyomi.util.system.WebViewShield
 import eu.kanade.tachiyomi.util.system.isOutdated
 import eu.kanade.tachiyomi.util.system.toast
 import okhttp3.Cookie
@@ -151,7 +152,76 @@ class CloudflareInterceptor(
                 }
             }
 
+            createdWebView.webChromeClient = object : android.webkit.WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: android.os.Message?,
+                ): Boolean = false
+
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsConfirm(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsBeforeUnload(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+            }
+
             createdWebView.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): android.webkit.WebResourceResponse? {
+                    if (request != null) {
+                        WebViewShield.shouldBlockRequest(
+                            request = request,
+                            pageUrl = challengeUrl,
+                            turboMode = true,
+                            isChallengeOnly = true,
+                        )?.let { return it }
+                    }
+                    return super.shouldInterceptRequest(view, request)
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    if (request != null && WebViewShield.shouldBlockNavigation(
+                            request = request,
+                            currentPageUrl = challengeUrl,
+                            initialUrl = challengeUrl,
+                            hasFinishedInitialLoad = false,
+                        )
+                    ) {
+                        return true
+                    }
+                    return super.shouldOverrideUrlLoading(view, request)
+                }
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     view.evaluateJavascript(
@@ -326,7 +396,7 @@ class CloudflareInterceptor(
                     }
                 }
             }
-        }, 0L, 1000L)
+        }, 0L, 500L)
 
         try {
             latch.awaitFor30Seconds()

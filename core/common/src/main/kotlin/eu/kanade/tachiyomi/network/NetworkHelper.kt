@@ -82,7 +82,7 @@ open /* SY <-- */ class NetworkHelper(
             .cache(
                 Cache(
                     directory = File(context.cacheDir, "network_cache"),
-                    maxSize = 5L * 1024 * 1024, // 5 MiB
+                    maxSize = 25L * 1024 * 1024, // 25 MiB
                 ),
             )
             .addInterceptor(UncaughtExceptionInterceptor())

@@ -3,6 +3,9 @@ package eu.kanade.tachiyomi.util.system
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -63,6 +66,21 @@ suspend fun WebView.getHtml(): String = suspendCancellableCoroutine {
     evaluateJavascript("document.documentElement.outerHTML") { html -> it.resume(html) }
 }
 
+private const val SLOW_DOWNLINK_KBPS = 1500
+
+fun WebViewUtil.isSlowConnection(context: Context): Boolean {
+    return try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        val isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val downstreamKbps = caps.linkDownstreamBandwidthKbps
+        isMetered && downstreamKbps in 1..SLOW_DOWNLINK_KBPS
+    } catch (_: Exception) {
+        false
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 fun WebView.setDefaultSettings() {
     with(settings) {
@@ -72,6 +90,20 @@ fun WebView.setDefaultSettings() {
         useWideViewPort = true
         loadWithOverviewMode = true
         cacheMode = WebSettings.LOAD_DEFAULT
+        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+
+        // Anti-popup & slow-internet media savings
+        javaScriptCanOpenWindowsAutomatically = false
+        setSupportMultipleWindows(true)
+        mediaPlaybackRequiresUserGesture = true
+
+        // Faster rendering & lower navigation overhead on slow internet
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            offscreenPreRaster = true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            safeBrowsingEnabled = false
+        }
 
         // Allow zooming
         setSupportZoom(true)
@@ -81,7 +113,7 @@ fun WebView.setDefaultSettings() {
 
     val cookieManager = CookieManager.getInstance()
     cookieManager.setAcceptCookie(true)
-    cookieManager.acceptThirdPartyCookies(this)
+    cookieManager.setAcceptThirdPartyCookies(this, true)
 }
 
 private fun WebView.getWebViewMajorVersion(): Int {

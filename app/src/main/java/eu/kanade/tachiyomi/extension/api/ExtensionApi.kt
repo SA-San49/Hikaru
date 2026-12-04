@@ -121,7 +121,7 @@ internal class ExtensionApi {
         return this
             .filter {
                 val libVersion = it.extractLibVersion()
-                libVersion >= ExtensionLoader.LIB_VERSION_MIN && libVersion <= ExtensionLoader.LIB_VERSION_MAX
+                libVersion >= ExtensionLoader.LIB_VERSION_MIN && libVersion < ExtensionLoader.LIB_VERSION_MAX + 1.0
             }
             .map {
                 Extension.Available(
@@ -151,7 +151,7 @@ internal class ExtensionApi {
     }
 
     private fun ExtensionJsonObject.extractLibVersion(): Double {
-        return version.substringBeforeLast('.').toDouble()
+        return version.substringBeforeLast('.').toDoubleOrNull() ?: 0.0
     }
 }
 
