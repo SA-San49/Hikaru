@@ -681,101 +681,108 @@ class AiringScheduleScreenModel(
     fun resetFilters() {
         schedulePrefs.showOnlyLibrary().set(false)
         schedulePrefs.showAdultContent().set(false)
-        mutableState.update { it.copy(hideAired = false, selectedFormats = emptySet()) }
+        mutableState.update {
+            it.copy(
+                onlyLibrary = false,
+                hideAired = false,
+                showAdult = false,
+                selectedFormats = emptySet(),
+            )
+        }
         applyWeeklyFilters()
         applyMonthlyFilters()
     }
 
     fun toggleNotifyOnce(entry: AiringScheduleEntry) {
-        val id = entry.mediaId.toString()
-        val onceSet = schedulePrefs.notifyOnceMediaIds().get().toMutableSet()
-        val seriesSet = schedulePrefs.notifySeriesMediaIds().get().toMutableSet()
-        val enabled: Boolean
-        if (id in seriesSet) {
-            seriesSet.remove(id)
-            onceSet.remove(id)
-            enabled = false
-        } else if (id in onceSet) {
-            onceSet.remove(id)
-            enabled = false
-        } else {
-            onceSet.add(id)
-            enabled = true
-        }
-        schedulePrefs.notifyOnceMediaIds().set(onceSet)
-        schedulePrefs.notifySeriesMediaIds().set(seriesSet)
-        screenModelScope.launch {
-            if (enabled) {
-                ScheduleNotifications.scheduleForEpisode(application, entry)
-            } else {
-                ScheduleNotifications.cancelForSeries(application, entry.mediaId)
-            }
-        }
+        val mediaId = entry.mediaId
         val title = entry.displayTitle(schedulePrefs.titleLanguage().get())
-        application.toast(
-            if (enabled) {
-                "Alert set for $title Ep ${entry.episode}"
+        if (ScheduleNotifications.isOnce(mediaId) && !ScheduleNotifications.isSeries(mediaId)) {
+            ScheduleNotifications.setOnce(mediaId, false)
+            ScheduleNotifications.cancelAllForMedia(application, mediaId)
+            application.toast("Alert cancelled for $title")
+            applyWeeklyFilters()
+            applyMonthlyFilters()
+            return
+        }
+        val wasSeries = ScheduleNotifications.isSeries(mediaId)
+        screenModelScope.launch {
+            val target = resolveNextAlertTarget(entry)
+            if (wasSeries) {
+                ScheduleNotifications.setSeries(mediaId, false)
+                if (ScheduleNotifications.seriesMediaIds().isEmpty()) {
+                    AiringAlertSyncWorker.cancelAll(application)
+                }
+            }
+            ScheduleNotifications.cancelAllForMedia(application, mediaId)
+            if (target != null && ScheduleNotifications.ensureScheduled(application, target)) {
+                ScheduleNotifications.setOnce(mediaId, true)
+                application.toast(
+                    if (wasSeries) {
+                        "Stopped alerts for every episode. You'll still be notified for episode ${target.episode}"
+                    } else {
+                        "You'll be notified when episode ${target.episode} of $title airs"
+                    },
+                )
             } else {
-                "Alert turned off for $title"
-            },
-        )
+                ScheduleNotifications.setOnce(mediaId, false)
+                application.toast(
+                    if (wasSeries) "Alerts turned off for $title" else "No upcoming episode of $title to notify about",
+                )
+            }
+            applyWeeklyFilters()
+            applyMonthlyFilters()
+        }
     }
 
     fun toggleNotifySeries(entry: AiringScheduleEntry) {
-        val id = entry.mediaId.toString()
-        val seriesSet = schedulePrefs.notifySeriesMediaIds().get().toMutableSet()
-        val onceSet = schedulePrefs.notifyOnceMediaIds().get().toMutableSet()
-        val enabled = if (id in seriesSet) {
-            seriesSet.remove(id)
-            false
-        } else {
-            seriesSet.add(id)
-            onceSet.remove(id)
-            true
-        }
-        schedulePrefs.notifySeriesMediaIds().set(seriesSet)
-        schedulePrefs.notifyOnceMediaIds().set(onceSet)
-        screenModelScope.launch {
-            if (enabled) {
-                val delayMinutes = ScheduleNotifications.currentDelayMinutes()
-                val upcoming = (allWeeklyEntries + sharedMonthlyCache.values.flatMap { it.entries })
-                    .filter { it.mediaId == entry.mediaId && ScheduleNotifications.isUpcoming(it, delayMinutes) }
-                val target = upcoming.minByOrNull { it.airingAt }
-                if (target != null) {
-                    ScheduleNotifications.scheduleForEpisode(application, target)
-                } else {
-                    val fetched = withIOContext { AniListNextEpisodeLookup.fetchNext(entry.mediaId) }
-                    if (fetched != null) {
-                        ScheduleNotifications.scheduleForEpisode(application, fetched)
-                    }
-                }
-                AiringAlertSyncWorker.ensureScheduled(application)
-            } else {
-                ScheduleNotifications.cancelForSeries(application, entry.mediaId)
-                if (seriesSet.isEmpty()) {
-                    AiringAlertSyncWorker.cancel(application)
-                }
-            }
-        }
+        val mediaId = entry.mediaId
         val title = entry.displayTitle(schedulePrefs.titleLanguage().get())
-        application.toast(
-            if (enabled) {
-                "Notify every episode ON for $title"
-            } else {
-                "Notify every episode OFF for $title"
-            },
-        )
+        if (ScheduleNotifications.isSeries(mediaId)) {
+            ScheduleNotifications.endSeries(application, mediaId)
+            ScheduleNotifications.setOnce(mediaId, false)
+            application.toast("Stopped alerts for every episode of $title")
+            applyWeeklyFilters()
+            applyMonthlyFilters()
+            return
+        }
+        ScheduleNotifications.setOnce(mediaId, false)
+        ScheduleNotifications.setSeries(mediaId, true)
+        val delay = ScheduleNotifications.currentDelayMinutes()
+        val combined = (allWeeklyEntries + sharedMonthlyCache.values.flatMap { it.entries })
+            .distinctBy { it.scheduleId }
+        combined
+            .filter { it.mediaId == mediaId && ScheduleNotifications.isUpcoming(it, delay) }
+            .forEach { ScheduleNotifications.ensureScheduled(application, it) }
+        AiringAlertSyncWorker.ensurePeriodic(application)
+        AiringAlertSyncWorker.enqueueNow(application)
+        application.toast("You'll be notified for every new episode of $title until it finishes airing")
+        applyWeeklyFilters()
+        applyMonthlyFilters()
+    }
+
+    private suspend fun resolveNextAlertTarget(entry: AiringScheduleEntry): AiringScheduleEntry? {
+        val delay = ScheduleNotifications.currentDelayMinutes()
+        if (ScheduleNotifications.isUpcoming(entry, delay)) return entry
+        val combined = allWeeklyEntries + sharedMonthlyCache.values.flatMap { it.entries }
+        combined
+            .filter { it.mediaId == entry.mediaId && ScheduleNotifications.isUpcoming(it, delay) }
+            .minByOrNull { it.airingAt }
+            ?.let { return it }
+        if (entry.mediaId <= 0) return null
+        return withIOContext {
+            runCatching {
+                AniListNextEpisodeLookup().fetch(listOf(entry.mediaId))[entry.mediaId]?.nextEpisode
+            }.getOrNull()
+        }?.takeIf { ScheduleNotifications.isUpcoming(it, delay) }
     }
 
     private fun rescheduleSeriesAlarms() {
-        val seriesIds = schedulePrefs.notifySeriesMediaIds().get()
+        val seriesIds = ScheduleNotifications.seriesMediaIds()
         if (seriesIds.isEmpty()) return
-        val delayMinutes = ScheduleNotifications.currentDelayMinutes()
-        screenModelScope.launch {
-            allWeeklyEntries
-                .filter { it.mediaId.toString() in seriesIds && ScheduleNotifications.isUpcoming(it, delayMinutes) }
-                .forEach { ScheduleNotifications.ensureScheduled(application, it) }
-        }
+        val delay = ScheduleNotifications.currentDelayMinutes()
+        allWeeklyEntries
+            .filter { it.mediaId in seriesIds && ScheduleNotifications.isUpcoming(it, delay) }
+            .forEach { ScheduleNotifications.ensureScheduled(application, it) }
     }
 
     fun selectDay(day: DayOfWeek) {
