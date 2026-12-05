@@ -13,7 +13,6 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import mihon.feature.airingschedule.AiringScheduleEntry
 import mihon.feature.airingschedule.SchedulePreferences
-import mihon.feature.airingschedule.UploadDelayTracker
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
@@ -34,7 +33,6 @@ import uy.kohesive.injekt.api.get
 object ScheduleNotifications {
 
     private val schedulePreferences: SchedulePreferences by lazy { Injekt.get() }
-    private val uploadDelayTracker: UploadDelayTracker by lazy { Injekt.get() }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -86,23 +84,10 @@ object ScheduleNotifications {
     // region Timing
 
     /** Upload delay (minutes) currently applied to the Schedule card countdown, or null for none. */
-    fun currentDelayMinutes(): Long? {
-        val enabled = schedulePreferences.uploadDelayEnabled().get()
-        if (!enabled) return null
-        val custom = if (schedulePreferences.uploadDelayRefreshInterval().get() ==
-            SchedulePreferences.UploadDelayInterval.CUSTOM
-        ) {
-            SchedulePreferences.parseCustomDelayMinutes(schedulePreferences.customUploadDelayMinutes().get())
-        } else {
-            null
-        }
-        return AiringAlertPolicy.effectiveDelayMinutes(
-            uploadDelayEnabled = true,
-            customDelayMinutes = custom,
-            favoriteSourceIds = schedulePreferences.favoriteSourceIds().get(),
-            learnedDelays = uploadDelayTracker.getDelays(),
+    fun currentDelayMinutes(): Long? =
+        AiringAlertPolicy.effectiveDelayMinutes(
+            customDelayMinutes = schedulePreferences.effectiveCustomDelayMinutes(),
         )
-    }
 
     /** Epoch second at which the alert for [entry] fires (when its local countdown hits zero). */
     fun notifyAtSeconds(entry: AiringScheduleEntry, delayMinutes: Long? = currentDelayMinutes()): Long =

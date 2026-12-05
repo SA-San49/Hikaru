@@ -22,7 +22,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import eu.kanade.presentation.components.AdaptiveSheet
+import mihon.feature.airingschedule.SchedulePreferences
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 
@@ -42,10 +44,10 @@ private fun formatLabel(raw: String): String = when (raw) {
 @Composable
 fun ScheduleFilterSheet(
     onDismissRequest: () -> Unit,
-    viewMode: mihon.feature.airingschedule.SchedulePreferences.ViewMode = mihon.feature.airingschedule.SchedulePreferences.ViewMode.WEEKLY,
-    onToggleViewMode: (mihon.feature.airingschedule.SchedulePreferences.ViewMode) -> Unit = {},
-    onlyFavorites: Boolean,
-    onToggleOnlyFavorites: (Boolean) -> Unit,
+    viewMode: SchedulePreferences.ViewMode = SchedulePreferences.ViewMode.WEEKLY,
+    onToggleViewMode: (SchedulePreferences.ViewMode) -> Unit = {},
+    onlyLibrary: Boolean,
+    onToggleOnlyLibrary: (Boolean) -> Unit,
     hideAired: Boolean,
     onToggleHideAired: (Boolean) -> Unit,
     showAdult: Boolean,
@@ -77,44 +79,45 @@ fun ScheduleFilterSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
-            // View Mode selection
-            Text(
-                text = "View Mode",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
+            SectionOverline("LAYOUT")
             Spacer(modifier = Modifier.height(8.dp))
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 FilterChip(
-                    selected = viewMode == mihon.feature.airingschedule.SchedulePreferences.ViewMode.WEEKLY,
-                    onClick = { onToggleViewMode(mihon.feature.airingschedule.SchedulePreferences.ViewMode.WEEKLY) },
-                    label = { Text("Weekly (7-Day)") },
+                    selected = viewMode == SchedulePreferences.ViewMode.WEEKLY,
+                    onClick = { onToggleViewMode(SchedulePreferences.ViewMode.WEEKLY) },
+                    label = { Text(text = "Weekly") },
+                    modifier = Modifier.weight(1f),
                 )
                 FilterChip(
-                    selected = viewMode == mihon.feature.airingschedule.SchedulePreferences.ViewMode.MONTHLY,
-                    onClick = { onToggleViewMode(mihon.feature.airingschedule.SchedulePreferences.ViewMode.MONTHLY) },
-                    label = { Text("Monthly (Calendar)") },
+                    selected = viewMode == SchedulePreferences.ViewMode.MONTHLY,
+                    onClick = { onToggleViewMode(SchedulePreferences.ViewMode.MONTHLY) },
+                    label = { Text(text = "Monthly Calendar") },
+                    modifier = Modifier.weight(1f),
                 )
             }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
-            // In-Library / Favorite sources filter
-            FilterSwitchRow(
-                title = "In Library only",
-                subtitle = "Only show anime added to your library",
-                checked = onlyFavorites,
-                onCheckedChange = onToggleOnlyFavorites,
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 14.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
             )
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+            SectionOverline("VISIBILITY")
+            Spacer(modifier = Modifier.height(10.dp))
 
-            // Hide already aired
+            FilterSwitchRow(
+                title = "In Library only",
+                subtitle = "Only show scheduled anime that are already added to your library",
+                checked = onlyLibrary,
+                onCheckedChange = onToggleOnlyLibrary,
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
             FilterSwitchRow(
                 title = stringResource(MR.strings.pref_schedule_filter_hide_aired),
                 subtitle = "Only display upcoming episodes that haven't aired yet",
@@ -122,25 +125,23 @@ fun ScheduleFilterSheet(
                 onCheckedChange = onToggleHideAired,
             )
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-            // 18+ Adult content
             FilterSwitchRow(
-                title = stringResource(MR.strings.pref_schedule_display_group) + " 18+",
-                subtitle = "Include adult and 18+ titles in the schedule",
+                title = "Show 18+ anime",
+                subtitle = "Include adult and 18+ titles in weekly and monthly schedules",
                 checked = showAdult,
                 onCheckedChange = onToggleShowAdult,
             )
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
-            // Formats
-            Text(
-                text = stringResource(MR.strings.pref_schedule_filter_formats),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 14.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
             )
+
+            SectionOverline(stringResource(MR.strings.pref_schedule_filter_formats).uppercase())
             Spacer(modifier = Modifier.height(8.dp))
+
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -159,6 +160,19 @@ fun ScheduleFilterSheet(
             Spacer(modifier = Modifier.height(24.dp))
         }
     }
+}
+
+@Composable
+private fun SectionOverline(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall.copy(
+            letterSpacing = 1.sp,
+            fontSize = 11.sp,
+        ),
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.primary,
+    )
 }
 
 @Composable
