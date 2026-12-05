@@ -33,7 +33,6 @@ fun CalendarDay(
     modifier: Modifier = Modifier,
 ) {
     val today = remember { LocalDate.now() }
-
     Box(
         modifier = modifier
             .then(
@@ -71,6 +70,7 @@ fun CalendarDay(
             },
             fontWeight = if (isSelected || today == date) FontWeight.Bold else FontWeight.SemiBold,
         )
+
         if (events > 0) {
             Text(
                 text = events.toString(),
@@ -82,6 +82,7 @@ fun CalendarDay(
                     .offset(x = 11.dp, y = (-9).dp),
             )
         }
+
         Row(Modifier.offset(y = 11.dp)) {
             val size = events.coerceAtMost(MAX_EVENTS)
             for (index in 0 until size) {
@@ -97,11 +98,9 @@ fun CalendarDay(
 
 private fun Modifier.circleLayout() = layout { measurable, constraints ->
     val placeable = measurable.measure(constraints)
-
     val currentHeight = placeable.height
     val currentWidth = placeable.width
     val newDiameter = maxOf(currentHeight, currentWidth)
-
     layout(newDiameter, newDiameter) {
         placeable.placeRelative(
             x = (newDiameter - currentWidth) / 2,

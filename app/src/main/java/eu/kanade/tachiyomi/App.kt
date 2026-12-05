@@ -45,6 +45,8 @@ import eu.kanade.domain.ui.model.setAppCompatDelegateThemeMode
 import eu.kanade.tachiyomi.core.security.PrivacyPreferences
 import eu.kanade.tachiyomi.crash.CrashActivity
 import eu.kanade.tachiyomi.crash.GlobalExceptionHandler
+import eu.kanade.tachiyomi.data.coil.AdaptivePosterFetcher
+import eu.kanade.tachiyomi.data.coil.AdaptivePosterKeyer
 import eu.kanade.tachiyomi.data.coil.AnimeCoverFetcher
 import eu.kanade.tachiyomi.data.coil.AnimeCoverKeyer
 import eu.kanade.tachiyomi.data.coil.AnimeKeyer
@@ -155,6 +157,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             // Re-arm Schedule tab alerts (force-stop/updates wipe AlarmManager) and keep followed
             // series syncing their next episode even if the Schedule tab is never opened.
             runCatching { mihon.feature.airingschedule.notification.ScheduleNotifications.restore(this@App) }
+            runCatching { mihon.feature.airingschedule.ScheduleDataRefreshWorker.ensureScheduled(this@App) }
 
             // Eagerly initialize expensive singletons on background thread
             Injekt.get<Database>()
@@ -283,6 +286,8 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             val isLowCoreDevice = processorCount <= 2
             val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().client }
             components {
+                add(AdaptivePosterFetcher.Factory(this@App, callFactoryLazy, isLowRamDevice || isLowCoreDevice))
+                add(AdaptivePosterKeyer())
                 add(OkHttpNetworkFetcherFactory(callFactoryLazy::value))
                 add(LocalVideoThumbnailFetcher.Factory(this@App, isLowRamDevice || isLowCoreDevice))
                 add(TachiyomiImageDecoder.Factory())

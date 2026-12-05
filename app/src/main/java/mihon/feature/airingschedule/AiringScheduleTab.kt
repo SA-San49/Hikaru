@@ -15,12 +15,12 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.ViewWeek
-import mihon.feature.airingschedule.components.calendar.ScheduleMonthView
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -45,38 +45,39 @@ import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
 import cafe.adriel.voyager.core.model.rememberScreenModel
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
+import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
 import cafe.adriel.voyager.navigator.tab.TabOptions
+import eu.kanade.domain.ui.UiPreferences
+import eu.kanade.domain.ui.model.NavItem
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.ui.anime.AnimeScreen
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.GlobalSearchScreen
+import eu.kanade.tachiyomi.ui.more.MoreTab
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import mihon.feature.airingschedule.components.BellNotifyState
 import mihon.feature.airingschedule.components.ScheduleAnimeCard
 import mihon.feature.airingschedule.components.ScheduleFilterSheet
+import mihon.feature.airingschedule.components.calendar.ScheduleMonthView
+import mihon.feature.airingschedule.match.ScheduleLibraryMatch
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
-import eu.kanade.domain.ui.UiPreferences
-import eu.kanade.domain.ui.model.NavItem
-import eu.kanade.tachiyomi.ui.more.MoreTab
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 import tachiyomi.presentation.core.i18n.stringResource
-import tachiyomi.presentation.core.util.collectAsState as collectAsStatePref
 import tachiyomi.presentation.core.screens.EmptyScreen
 import tachiyomi.presentation.core.screens.LoadingScreen
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
+import tachiyomi.presentation.core.util.collectAsState as collectAsStatePref
 
 private val orderedDays = listOf(
     DayOfWeek.MONDAY,
@@ -117,7 +118,6 @@ data object AiringScheduleTab : Tab {
         val state by screenModel.state.collectAsState()
         val scope = rememberCoroutineScope()
 
-        // Tap: manual pick -> library match -> Global Search (the pick there becomes the manual pick).
         val onEntryClick: (AiringScheduleEntry, String) -> Unit = { entry, title ->
             scope.launch {
                 when (val action = screenModel.resolveTap(entry, title)) {
@@ -133,6 +133,7 @@ data object AiringScheduleTab : Tab {
             val action = screenModel.repickAction(entry, title)
             navigator.push(GlobalSearchScreen(searchQuery = action.query, scheduleBinding = action.binding))
         }
+
         var showFilterSheet by remember { mutableStateOf(false) }
 
         val todayIndex = orderedDays.indexOf(state.selectedDay).coerceAtLeast(0)
@@ -169,34 +170,42 @@ data object AiringScheduleTab : Tab {
                                     text = weekRange,
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                                )
                             }
                         }
                     },
                     actions = {
                         IconButton(onClick = { screenModel.toggleViewMode() }) {
                             Icon(
-                                imageVector = if (state.viewMode == mihon.feature.airingschedule.SchedulePreferences.ViewMode.WEEKLY) {
+                                imageVector = if (state.viewMode == SchedulePreferences.ViewMode.WEEKLY) {
                                     Icons.Outlined.CalendarMonth
                                 } else {
                                     Icons.Outlined.ViewWeek
                                 },
-                                contentDescription = if (state.viewMode == mihon.feature.airingschedule.SchedulePreferences.ViewMode.WEEKLY) {
+                                contentDescription = if (state.viewMode == SchedulePreferences.ViewMode.WEEKLY) {
                                     "Switch to monthly calendar view"
                                 } else {
                                     "Switch to weekly schedule view"
                                 },
-                                tint = if (state.viewMode == mihon.feature.airingschedule.SchedulePreferences.ViewMode.MONTHLY) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                tint = if (state.viewMode == SchedulePreferences.ViewMode.MONTHLY) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
                             )
                         }
                         IconButton(onClick = { showFilterSheet = true }) {
                             Icon(
                                 imageVector = Icons.Outlined.FilterList,
                                 contentDescription = stringResource(MR.strings.action_filter_schedule),
-                                tint = if (state.hasActiveFilters) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                tint = if (state.hasActiveFilters) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
                             )
                         }
-                        IconButton(onClick = { screenModel.loadSchedule(forceRefresh = true) }) {
+                        IconButton(onClick = { screenModel.refreshCurrentView() }) {
                             Icon(Icons.Outlined.Refresh, contentDescription = stringResource(MR.strings.cd_refresh_schedule))
                         }
                     },
@@ -207,27 +216,39 @@ data object AiringScheduleTab : Tab {
             },
         ) { paddingValues ->
             when {
-                state.isLoading && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() -> LoadingScreen(modifier = Modifier.padding(paddingValues))
-                state.error != null && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() -> ScheduleErrorContent(
-                    error = state.error!!,
-                    onRetry = { screenModel.loadSchedule(forceRefresh = true) },
-                    modifier = Modifier.padding(paddingValues),
-                )
-                state.viewMode == mihon.feature.airingschedule.SchedulePreferences.ViewMode.MONTHLY -> {
+                state.viewMode == SchedulePreferences.ViewMode.MONTHLY -> {
                     ScheduleMonthView(
-                        entries = state.allFilteredEntries,
+                        selectedYearMonth = state.selectedYearMonth,
+                        onSelectYearMonth = { screenModel.selectMonth(it) },
+                        entries = state.monthlyEntries,
+                        isLoading = state.isMonthlyLoading,
+                        error = state.monthlyError,
+                        onRetry = {
+                            screenModel.loadMonthSchedule(
+                                yearMonth = state.selectedYearMonth,
+                                forceRefresh = true,
+                            )
+                        },
                         titleLanguage = state.titleLanguage,
-                        sourceDelays = state.sourceDelays,
-                        manualDelayMinutes = state.manualDelayMinutes,
-                        favoriteSourceIds = state.favoriteSourceIds,
+                        customDelayMinutes = state.customDelayMinutes,
+                        adaptivePosterResolution = state.adaptivePosterResolution,
                         libraryMatches = state.libraryMatches,
-                        pinnedSources = state.pinnedSourceIds,
                         onceMediaIds = state.notifyOnceMediaIds,
                         seriesMediaIds = state.notifySeriesMediaIds,
                         onToggleAlert = { entry -> screenModel.toggleNotifyOnce(entry) },
                         onLongClickAlert = { entry -> screenModel.toggleNotifySeries(entry) },
                         onEntryClick = onEntryClick,
                         onEntryLongClick = onEntryLongClick,
+                        modifier = Modifier.padding(paddingValues),
+                    )
+                }
+                state.isLoading && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() -> {
+                    LoadingScreen(modifier = Modifier.padding(paddingValues))
+                }
+                state.error != null && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() -> {
+                    ScheduleErrorContent(
+                        error = state.error!!,
+                        onRetry = { screenModel.loadSchedule(forceRefresh = true) },
                         modifier = Modifier.padding(paddingValues),
                     )
                 }
@@ -247,10 +268,8 @@ data object AiringScheduleTab : Tab {
                         ScheduleDayContent(
                             entries = entries,
                             titleLanguage = state.titleLanguage,
-                            sourceDelays = state.sourceDelays,
-                            manualDelayMinutes = state.manualDelayMinutes,
-                            favoriteSourceIds = state.favoriteSourceIds,
-                            pinnedSourceIds = state.pinnedSourceIds,
+                            customDelayMinutes = state.customDelayMinutes,
+                            adaptivePosterResolution = state.adaptivePosterResolution,
                             libraryMatches = state.libraryMatches,
                             onEntryClick = onEntryClick,
                             onEntryLongClick = onEntryLongClick,
@@ -269,8 +288,8 @@ data object AiringScheduleTab : Tab {
                 onDismissRequest = { showFilterSheet = false },
                 viewMode = state.viewMode,
                 onToggleViewMode = screenModel::setViewMode,
-                onlyFavorites = state.onlyFavorites,
-                onToggleOnlyFavorites = screenModel::setFilterOnlyFavorites,
+                onlyLibrary = state.onlyLibrary,
+                onToggleOnlyLibrary = screenModel::setFilterOnlyLibrary,
                 hideAired = state.hideAired,
                 onToggleHideAired = screenModel::setFilterHideAired,
                 showAdult = state.showAdult,
@@ -352,11 +371,9 @@ private fun ScheduleDayTabRow(
 private fun ScheduleDayContent(
     entries: List<AiringScheduleEntry>,
     titleLanguage: SchedulePreferences.TitleLanguage,
-    sourceDelays: Map<String, Long>,
-    manualDelayMinutes: Long?,
-    favoriteSourceIds: Set<String>,
-    pinnedSourceIds: Set<String>,
-    libraryMatches: Map<Int, mihon.feature.airingschedule.match.ScheduleLibraryMatch>,
+    customDelayMinutes: Long?,
+    adaptivePosterResolution: Boolean,
+    libraryMatches: Map<Int, ScheduleLibraryMatch>,
     onEntryClick: (AiringScheduleEntry, String) -> Unit,
     onEntryLongClick: (AiringScheduleEntry, String) -> Unit,
     notifyOnceMediaIds: Set<String>,
@@ -365,10 +382,9 @@ private fun ScheduleDayContent(
     onToggleNotifySeries: (AiringScheduleEntry) -> Unit,
 ) {
     if (entries.isEmpty()) {
-        EmptyScreen(stringRes = tachiyomi.i18n.MR.strings.information_no_airing_today)
+        EmptyScreen(stringRes = MR.strings.information_no_airing_today)
         return
     }
-
     var currentEpochSecond by remember { mutableStateOf(Instant.now().epochSecond) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -376,7 +392,6 @@ private fun ScheduleDayContent(
             currentEpochSecond = Instant.now().epochSecond
         }
     }
-
     val listState = rememberLazyListState()
     LazyColumn(
         state = listState,
@@ -390,15 +405,12 @@ private fun ScheduleDayContent(
                 mediaKey in notifyOnceMediaIds -> BellNotifyState.ONCE
                 else -> BellNotifyState.NONE
             }
-            // Resolved once per library/manual-pick change in the screen model; O(1) here.
             val isInLibrary = libraryMatches[entry.mediaId]?.inLibrary == true
             ScheduleAnimeCard(
                 entry = entry,
                 titleLanguage = titleLanguage,
-                sourceDelays = sourceDelays,
-                manualDelayMinutes = manualDelayMinutes,
-                favoriteSourceIds = favoriteSourceIds,
-                pinnedSourceIds = pinnedSourceIds,
+                customDelayMinutes = customDelayMinutes,
+                adaptivePosterResolution = adaptivePosterResolution,
                 isInLibrary = isInLibrary,
                 notifyState = notifyState,
                 currentTimeEpochSecond = currentEpochSecond,

@@ -7,24 +7,28 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import eu.kanade.domain.extension.interactor.GetExtensionsByType
 import eu.kanade.presentation.more.settings.Preference
+import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableMap
+import kotlinx.coroutines.launch
+import mihon.feature.airingschedule.AiringScheduleRepository
 import mihon.feature.airingschedule.ScheduleDataRefreshWorker
 import mihon.feature.airingschedule.SchedulePreferences
-import mihon.feature.airingschedule.ScheduleRefreshWorker
-import mihon.feature.airingschedule.UploadDelayTracker
 import mihon.feature.airingschedule.notification.ScheduleNotifications
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.temporal.TemporalAdjusters
 
 object SettingsScheduleScreen : SearchableSettings {
 
@@ -35,58 +39,53 @@ object SettingsScheduleScreen : SearchableSettings {
     @Composable
     override fun getPreferences(): List<Preference> {
         val context = LocalContext.current
+        val scope = rememberCoroutineScope()
         val schedulePreferences = remember { Injekt.get<SchedulePreferences>() }
-        val getExtensionsByType = remember { Injekt.get<GetExtensionsByType>() }
-        val extensionsState by getExtensionsByType.subscribe().collectAsState(initial = null)
 
         val autoRefreshEnabledPref = schedulePreferences.scheduleAutoRefreshEnabled()
-        val autoRefreshEnabled by autoRefreshEnabledPref.changes().collectAsState(initial = autoRefreshEnabledPref.get())
+        val autoRefreshEnabled by autoRefreshEnabledPref.changes().collectAsState(
+            initial = autoRefreshEnabledPref.get(),
+        )
         val autoRefreshFrequencyPref = schedulePreferences.scheduleAutoRefreshFrequency()
-        val autoRefreshFrequency by autoRefreshFrequencyPref.changes().collectAsState(initial = autoRefreshFrequencyPref.get())
+        val autoRefreshFrequency by autoRefreshFrequencyPref.changes().collectAsState(
+            initial = autoRefreshFrequencyPref.get(),
+        )
+        val lastAutoRefreshPref = schedulePreferences.scheduleLastAutoRefresh()
+        val lastAutoRefresh by lastAutoRefreshPref.changes().collectAsState(
+            initial = lastAutoRefreshPref.get(),
+        )
 
-        val uploadDelayEnabledPref = schedulePreferences.uploadDelayEnabled()
-        val uploadDelayEnabled by uploadDelayEnabledPref.changes().collectAsState(initial = uploadDelayEnabledPref.get())
-        val uploadDelayIntervalPref = schedulePreferences.uploadDelayRefreshInterval()
-        val uploadDelayInterval by uploadDelayIntervalPref.changes().collectAsState(initial = uploadDelayIntervalPref.get())
+        val primarySourcePref = schedulePreferences.primarySource()
+        val primarySource by primarySourcePref.changes().collectAsState(
+            initial = primarySourcePref.get(),
+        )
+        val lastActiveSourcePref = schedulePreferences.lastActiveScheduleSource()
+        val lastActiveSource by lastActiveSourcePref.changes().collectAsState(
+            initial = lastActiveSourcePref.get(),
+        )
+        val lastSourceStatusPref = schedulePreferences.lastScheduleSourceStatus()
+        val lastSourceStatus by lastSourceStatusPref.changes().collectAsState(
+            initial = lastSourceStatusPref.get(),
+        )
+        val lastSourceCheckedAtPref = schedulePreferences.lastScheduleSourceCheckedAt()
+        val lastSourceCheckedAt by lastSourceCheckedAtPref.changes().collectAsState(
+            initial = lastSourceCheckedAtPref.get(),
+        )
+
         val customUploadDelayPref = schedulePreferences.customUploadDelayMinutes()
-        val customUploadDelay by customUploadDelayPref.changes().collectAsState(initial = customUploadDelayPref.get())
-        val favoriteSourceIdsPref = schedulePreferences.favoriteSourceIds()
-        val favoriteSourceIds by favoriteSourceIdsPref.changes().collectAsState(initial = favoriteSourceIdsPref.get())
-        val syncStatusPref = schedulePreferences.sourceFeedSyncStatus()
-        val syncStatus by syncStatusPref.changes().collectAsState(initial = syncStatusPref.get())
-        val lastSyncPref = schedulePreferences.lastSourceFeedSyncTime()
-        val lastSync by lastSyncPref.changes().collectAsState(initial = lastSyncPref.get())
-        val learnedDelays = remember(syncStatus) { Injekt.get<UploadDelayTracker>().getDelays() }
+        val customUploadDelay by customUploadDelayPref.changes().collectAsState(
+            initial = customUploadDelayPref.get(),
+        )
 
-        LaunchedEffect(autoRefreshEnabled, autoRefreshFrequency) {
-            if (autoRefreshEnabled) {
-                ScheduleDataRefreshWorker.schedule(context, autoRefreshFrequency)
-            } else {
-                ScheduleDataRefreshWorker.cancel(context)
-            }
+        var exactAlarmsAllowed by remember {
+            mutableStateOf(ScheduleNotifications.canScheduleExactAlarms(context))
         }
+        var isTestingSource by remember { mutableStateOf(false) }
 
-        LaunchedEffect(uploadDelayEnabled, uploadDelayInterval) {
-            if (uploadDelayEnabled) {
-                ScheduleRefreshWorker.schedule(context, uploadDelayInterval)
-            } else {
-                ScheduleRefreshWorker.cancel(context)
-            }
-        }
-
-        var exactAlarmsAllowed by remember { mutableStateOf(ScheduleNotifications.canScheduleExactAlarms(context)) }
+        // Ensure periodic background auto-refresh stays registered without resetting its timer.
         LaunchedEffect(Unit) {
             exactAlarmsAllowed = ScheduleNotifications.canScheduleExactAlarms(context)
-        }
-
-        val installedSourceOptions = remember(extensionsState) {
-            extensionsState?.installed
-                ?.flatMap { ext -> ext.sources.map { src -> src.id.toString() to "${ext.name} › ${src.name}" } }
-                ?.distinctBy { it.first }
-                ?.sortedBy { it.second }
-                ?.toMap()
-                ?.toImmutableMap()
-                ?: emptyMap<String, String>().toImmutableMap()
+            ScheduleDataRefreshWorker.ensureScheduled(context)
         }
 
         val titleLanguageOptions = mapOf(
@@ -101,16 +100,6 @@ object SettingsScheduleScreen : SearchableSettings {
             SchedulePreferences.ScheduleSource.LIVECHART to "LiveChart",
         ).toImmutableMap()
 
-        val intervalOptions = mapOf(
-            SchedulePreferences.UploadDelayInterval.THIRTY_MIN to "Every 30 minutes",
-            SchedulePreferences.UploadDelayInterval.ONE_HOUR to "Every 1 hour",
-            SchedulePreferences.UploadDelayInterval.TWO_HOURS to "Every 2 hours",
-            SchedulePreferences.UploadDelayInterval.SIX_HOURS to "Every 6 hours",
-            SchedulePreferences.UploadDelayInterval.TWELVE_HOURS to "Every 12 hours",
-            SchedulePreferences.UploadDelayInterval.CUSTOM to "Custom delay (set your own minutes)",
-            SchedulePreferences.UploadDelayInterval.NEVER to "Never (manual only)",
-        ).toImmutableMap()
-
         val autoRefreshFrequencyOptions = mapOf(
             SchedulePreferences.AutoRefreshFrequency.EVERY_1_DAY to "Every 1 day",
             SchedulePreferences.AutoRefreshFrequency.EVERY_2_DAYS to "Every 2 days",
@@ -121,21 +110,69 @@ object SettingsScheduleScreen : SearchableSettings {
             SchedulePreferences.AutoRefreshFrequency.EVERY_7_DAYS to "Every 7 days",
         ).toImmutableMap()
 
+        val parsedDelayMinutes = SchedulePreferences.parseCustomDelayMinutes(customUploadDelay)
+        val customDelaySubtitle = if (parsedDelayMinutes == 0L) {
+            "Currently: Official air time (0 min). Enter positive minutes for later uploads or negative for earlier."
+        } else {
+            val sign = if (parsedDelayMinutes > 0) "+" else ""
+            "Currently: ${sign}${parsedDelayMinutes} min • Shifts schedule times, countdowns, and episode alerts."
+        }
+
         return listOf(
             Preference.PreferenceGroup(
                 title = stringResource(MR.strings.pref_schedule_auto_refresh_group),
                 preferenceItems = persistentListOf(
                     Preference.PreferenceItem.SwitchPreference(
-                        pref = schedulePreferences.scheduleAutoRefreshEnabled(),
+                        pref = autoRefreshEnabledPref,
                         title = "Auto-refresh schedule",
                         subtitle = "Automatically refresh the weekly airing schedule in the background",
+                        onValueChanged = { enabled ->
+                            if (enabled) {
+                                ScheduleDataRefreshWorker.schedule(
+                                    context = context,
+                                    frequency = autoRefreshFrequency,
+                                    replaceExisting = true,
+                                )
+                                if (lastAutoRefresh <= 0L) {
+                                    ScheduleDataRefreshWorker.refreshNow(context)
+                                }
+                            } else {
+                                ScheduleDataRefreshWorker.cancel(context)
+                            }
+                            true
+                        },
                     ),
                     Preference.PreferenceItem.ListPreference(
-                        pref = schedulePreferences.scheduleAutoRefreshFrequency(),
+                        pref = autoRefreshFrequencyPref,
                         title = "Refresh frequency",
-                        subtitle = "How often to refresh the schedule (1–7 days). Default: every 7 days",
+                        subtitle = "%s • How often to refresh the schedule in the background",
                         entries = autoRefreshFrequencyOptions,
                         enabled = autoRefreshEnabled,
+                        onValueChanged = { newFrequency ->
+                            if (autoRefreshEnabled) {
+                                ScheduleDataRefreshWorker.schedule(
+                                    context = context,
+                                    frequency = newFrequency,
+                                    replaceExisting = true,
+                                )
+                            }
+                            true
+                        },
+                    ),
+                    Preference.PreferenceItem.TextPreference(
+                        title = "Refresh schedule now",
+                        subtitle = "Fetch the latest weekly schedule in the background immediately",
+                        onClick = {
+                            ScheduleDataRefreshWorker.refreshNow(context)
+                            context.toast("Refreshing schedule in background…")
+                        },
+                    ),
+                    Preference.PreferenceItem.InfoPreference(
+                        title = autoRefreshSummary(
+                            enabled = autoRefreshEnabled,
+                            frequencyLabel = autoRefreshFrequencyOptions[autoRefreshFrequency] ?: "Every 7 days",
+                            lastRefresh = lastAutoRefresh,
+                        ),
                     ),
                 ),
             ),
@@ -143,54 +180,76 @@ object SettingsScheduleScreen : SearchableSettings {
                 title = stringResource(MR.strings.pref_schedule_sources_title),
                 preferenceItems = persistentListOf(
                     Preference.PreferenceItem.ListPreference(
-                        pref = schedulePreferences.primarySource(),
+                        pref = primarySourcePref,
                         title = "Primary schedule source",
-                        subtitle = "Choose which service is tried first. The other service remains an automatic fallback. Default: AniList",
+                        subtitle = "%s • The other service acts as an automatic fallback",
                         entries = primarySourceOptions,
+                        onValueChanged = { newSource ->
+                            schedulePreferences.lastActiveScheduleSource().set(newSource.name)
+                            schedulePreferences.lastScheduleSourceStatus().set("Switched — refreshing…")
+                            ScheduleDataRefreshWorker.refreshNow(context)
+                            true
+                        },
                     ),
-                    Preference.PreferenceItem.MultiSelectListPreference(
-                        pref = schedulePreferences.favoriteSourceIds(),
-                        title = stringResource(MR.strings.pref_schedule_favorite_sources),
-                        subtitle = stringResource(MR.strings.pref_schedule_favorite_sources_summary),
-                        entries = installedSourceOptions,
+                    Preference.PreferenceItem.TextPreference(
+                        title = if (isTestingSource) "Checking primary source…" else "Test primary schedule source",
+                        subtitle = "Verify whether ${SchedulePreferences.sourceLabel(primarySource)} is reachable right now",
+                        enabled = !isTestingSource,
+                        onClick = {
+                            isTestingSource = true
+                            scope.launch {
+                                val zone = ZoneId.systemDefault()
+                                val weekStart = ZonedDateTime.now(zone)
+                                    .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+                                    .toLocalDate()
+                                    .atStartOfDay(zone)
+                                val weekEnd = weekStart.plusDays(7)
+                                val probe = AiringScheduleRepository().testSource(
+                                    source = primarySource,
+                                    rangeStart = weekStart.toEpochSecond(),
+                                    rangeEnd = weekEnd.toEpochSecond(),
+                                )
+                                val label = SchedulePreferences.sourceLabel(primarySource)
+                                probe.onSuccess { count ->
+                                    schedulePreferences.lastActiveScheduleSource().set(primarySource.name)
+                                    schedulePreferences.lastScheduleSourceWorking().set(true)
+                                    schedulePreferences.lastScheduleSourceCheckedAt().set(System.currentTimeMillis())
+                                    schedulePreferences.lastScheduleSourceStatus()
+                                        .set("Working ($count episodes loaded)")
+                                    context.toast("$label is working ($count episodes)")
+                                }.onFailure { err ->
+                                    schedulePreferences.recordFetchFailure(primarySource, err.message)
+                                    context.toast("$label failed: ${err.message ?: "Unavailable"}")
+                                }
+                                isTestingSource = false
+                            }
+                        },
+                    ),
+                    Preference.PreferenceItem.InfoPreference(
+                        title = primarySourceSummary(
+                            selectedPrimary = primarySource,
+                            lastActiveSourceName = lastActiveSource,
+                            status = lastSourceStatus,
+                            checkedAt = lastSourceCheckedAt,
+                        ),
                     ),
                     Preference.PreferenceItem.SwitchPreference(
-                        pref = schedulePreferences.showOnlyFavoriteSources(),
+                        pref = schedulePreferences.showOnlyLibrary(),
                         title = "In Library only",
-                        subtitle = "When on, only shows scheduled anime that are already added to your library (matching your favorite sources if selected).",
+                        subtitle = "Only show scheduled anime that are already added to your library",
                     ),
                 ),
             ),
             Preference.PreferenceGroup(
                 title = stringResource(MR.strings.pref_schedule_upload_delay_group),
                 preferenceItems = persistentListOf(
-                    Preference.PreferenceItem.SwitchPreference(
-                        pref = schedulePreferences.uploadDelayEnabled(),
-                        title = "Auto-sync source upload time",
-                        subtitle = "For anime already in your library from a favorite/pinned source, checks that source's real episode list against AniList's air time to learn its upload delay. Priority: 1st pinned source → 2nd → etc.",
-                    ),
-                    Preference.PreferenceItem.ListPreference(
-                        pref = schedulePreferences.uploadDelayRefreshInterval(),
-                        title = "Refresh interval",
-                        subtitle = "How often to re-check and continuously refine the learned upload delay per source using a running average",
-                        entries = intervalOptions,
-                        enabled = uploadDelayEnabled,
-                    ),
                     Preference.PreferenceItem.EditTextPreference(
-                        pref = schedulePreferences.customUploadDelayMinutes(),
+                        pref = customUploadDelayPref,
                         title = "Custom delay (minutes)",
-                        subtitle = "Only used when Refresh interval is set to Custom. A fixed number of minutes added to the official air time — shifts the expected upload time and countdown shown for every episode, in place of the auto-learned delay. Negative values mean early.",
-                        enabled = uploadDelayEnabled && uploadDelayInterval == SchedulePreferences.UploadDelayInterval.CUSTOM,
-                        onValueChanged = { it.trim().toLongOrNull()?.let { minutes -> minutes in -24 * 60..24 * 60 } ?: false },
-                    ),
-                    Preference.PreferenceItem.InfoPreference(
-                        title = currentSyncSummary(
-                            enabled = uploadDelayEnabled,
-                            selectedSources = favoriteSourceIds.size,
-                            status = syncStatus,
-                            lastSync = lastSync,
-                            learnedDelays = learnedDelays,
-                        ),
+                        subtitle = customDelaySubtitle,
+                        onValueChanged = { raw ->
+                            raw.trim().toLongOrNull()?.let { minutes -> minutes in -24 * 60..24 * 60 } ?: false
+                        },
                     ),
                 ),
             ),
@@ -199,9 +258,9 @@ object SettingsScheduleScreen : SearchableSettings {
                 preferenceItems = persistentListOf(
                     Preference.PreferenceItem.InfoPreference(
                         title = if (exactAlarmsAllowed) {
-                            "Exact alarm permission is granted — the notification bell will fire at the precise air time, even in the background with battery optimization enabled."
+                            "Exact alarm permission is granted — episode alerts will fire on time, even in the background."
                         } else {
-                            "Exact alarm permission is not granted. On Android 13+, the notification bell may fire late without it. Tap Settings → Apps → Hikaru → Alarms & reminders to allow it, or tap below."
+                            "Exact alarm permission is not granted. On Android 13+, episode alerts may be delayed without it."
                         },
                     ),
                     Preference.PreferenceItem.TextPreference(
@@ -217,46 +276,66 @@ object SettingsScheduleScreen : SearchableSettings {
                     Preference.PreferenceItem.ListPreference(
                         pref = schedulePreferences.titleLanguage(),
                         title = "Preferred title language",
-                        subtitle = "Language used to display anime titles in the schedule",
+                        subtitle = "%s",
                         entries = titleLanguageOptions,
                     ),
                     Preference.PreferenceItem.SwitchPreference(
                         pref = schedulePreferences.showAdultContent(),
                         title = "Show 18+ anime",
-                        subtitle = "Include adult-only anime in the airing schedule",
-                        ),
+                        subtitle = "Include adult-only (18+) anime in both weekly and monthly schedules",
                     ),
+                    Preference.PreferenceItem.SwitchPreference(
+                        pref = schedulePreferences.adaptivePosterResolution(),
+                        title = "Adaptive Poster Resolution",
+                        subtitle = "Resamples schedule posters with Lanczos filtering to match " +
+                            "their on-screen card size cleanly and caches the result",
+                    ),
+                ),
             ),
             Preference.PreferenceGroup(
                 title = stringResource(MR.strings.pref_schedule_about_title),
                 preferenceItems = persistentListOf(
                     Preference.PreferenceItem.InfoPreference(
-                        title = "The airing schedule uses your selected primary source and automatically falls back to the other source. Upload delay tracking monitors when episodes appear on your pinned sources vs the official air time — uses priority order (1st pinned source takes precedence). Tap the search or bookmark icon on any anime to find it in your sources.",
+                        title = "Displays anime airing times from your selected schedule source with automatic fallback. " +
+                            "Tap any episode to open it or search your installed sources.",
                     ),
                 ),
             ),
         )
     }
 
-    private fun currentSyncSummary(
+    private fun autoRefreshSummary(
         enabled: Boolean,
-        selectedSources: Int,
-        status: String,
-        lastSync: Long,
-        learnedDelays: Map<String, Long>,
+        frequencyLabel: String,
+        lastRefresh: Long,
     ): String {
-        if (!enabled) return "Source feed monitoring is off. Enable Auto-sync to learn upload times."
-        if (selectedSources == 0) return "Source feed monitoring is waiting: select at least one favorite source above."
-        val lastSyncText = if (lastSync > 0L) {
-            Instant.ofEpochMilli(lastSync)
-                .atZone(ZoneId.systemDefault())
-                .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
+        val lastText = formatTimestamp(lastRefresh)
+        return if (enabled) {
+            "Auto-refresh: Active ($frequencyLabel) • Last refreshed: $lastText"
         } else {
-            "not yet"
+            "Auto-refresh: Off • Last refreshed: $lastText"
         }
-        val delayText = learnedDelays.values.maxOrNull()?.let { "${it} min maximum learned delay" }
-            ?: "no delay learned yet"
-        return "Live monitor: ${status.ifBlank { "waiting for first background sync" }}. " +
-            "Last sync: $lastSyncText. Currently applying $delayText to schedule times."
+    }
+
+    private fun primarySourceSummary(
+        selectedPrimary: SchedulePreferences.ScheduleSource,
+        lastActiveSourceName: String,
+        status: String,
+        checkedAt: Long,
+    ): String {
+        val activeSource = runCatching {
+            SchedulePreferences.ScheduleSource.valueOf(lastActiveSourceName)
+        }.getOrDefault(selectedPrimary)
+        val activeLabel = SchedulePreferences.sourceLabel(activeSource)
+        val statusText = status.ifBlank { "Not checked yet — tap Test primary schedule source" }
+        val checkedText = if (checkedAt > 0L) " • Checked: ${formatTimestamp(checkedAt)}" else ""
+        return "Active source: $activeLabel • $statusText$checkedText"
+    }
+
+    private fun formatTimestamp(epochMillis: Long): String {
+        if (epochMillis <= 0L) return "never"
+        return Instant.ofEpochMilli(epochMillis)
+            .atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
     }
 }

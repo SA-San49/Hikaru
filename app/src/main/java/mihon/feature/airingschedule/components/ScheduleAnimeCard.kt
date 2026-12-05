@@ -3,6 +3,7 @@ package mihon.feature.airingschedule.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,14 +15,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -29,38 +29,38 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
-import kotlinx.coroutines.delay
+import coil3.request.ImageRequest
+import coil3.size.Precision
+import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
 import mihon.feature.airingschedule.AiringScheduleEntry
 import mihon.feature.airingschedule.SchedulePreferences
-import mihon.feature.airingschedule.UploadDelayTracker
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private val timeFormatter12h = DateTimeFormatter.ofPattern("h:mm a")
+private val ScoreGold = Color(0xFFFFC107)
 
 @Composable
 fun ScheduleAnimeCard(
     entry: AiringScheduleEntry,
     titleLanguage: SchedulePreferences.TitleLanguage,
-    sourceDelays: Map<String, Long>,
-    manualDelayMinutes: Long?,
-    favoriteSourceIds: Set<String>,
-    pinnedSourceIds: Set<String>,
+    customDelayMinutes: Long?,
     isInLibrary: Boolean,
+    adaptivePosterResolution: Boolean = true,
     notifyState: BellNotifyState,
     onSearchClick: (String) -> Unit,
     onAddToLibraryClick: (String) -> Unit,
@@ -72,32 +72,24 @@ fun ScheduleAnimeCard(
 ) {
     val zone = ZoneId.systemDefault()
     val displayTitle = remember(entry, titleLanguage) { entry.displayTitle(titleLanguage) }
-    val hasAired = entry.hasAired()
-
     val officialAirTime = remember(entry.airingAt, zone) {
         Instant.ofEpochSecond(entry.airingAt)
             .atZone(zone)
             .format(timeFormatter12h)
     }
 
-    // A user-supplied custom delay (Refresh interval → Custom) overrides the auto-learned
-    // per-source delay when computing the expected upload time and countdown.
-    val effectiveDelay: Long? = remember(manualDelayMinutes, sourceDelays, favoriteSourceIds) {
-        manualDelayMinutes
-            ?: favoriteSourceIds.mapNotNull { sourceDelays[it] }.maxOrNull()
+    val effectiveDelay: Long? = remember(customDelayMinutes) {
+        customDelayMinutes?.takeIf { it != 0L }
     }
-
-    val adjustedAiringAt = effectiveDelay?.let { UploadDelayTracker.adjustedAirTime(entry.airingAt, it) }
-        ?: entry.airingAt
-
+    val adjustedAiringAt = effectiveDelay?.let {
+        SchedulePreferences.adjustedAirTime(entry.airingAt, it)
+    } ?: entry.airingAt
     val isAdjustedAired = adjustedAiringAt <= currentTimeEpochSecond
-
     val expectedUploadTime: String? = effectiveDelay?.let {
         remember(adjustedAiringAt, zone) {
             Instant.ofEpochSecond(adjustedAiringAt).atZone(zone).format(timeFormatter12h)
         }
     }
-
     val countdown = remember(adjustedAiringAt, currentTimeEpochSecond) {
         formatCountdown(adjustedAiringAt, currentTimeEpochSecond)
     }
@@ -125,6 +117,7 @@ fun ScheduleAnimeCard(
                 coverUrl = entry.coverImageUrl,
                 title = displayTitle,
                 isAdult = entry.isAdult,
+                adaptivePosterResolution = adaptivePosterResolution,
             )
 
             ScheduleAnimeInfo(
@@ -143,7 +136,7 @@ fun ScheduleAnimeCard(
             Spacer(modifier = Modifier.width(2.dp))
 
             ScheduleAnimeActions(
-                hasAired = hasAired,
+                hasAired = isAdjustedAired,
                 isInLibrary = isInLibrary,
                 notifyState = notifyState,
                 onSearchClick = { onSearchClick(displayTitle) },
@@ -160,12 +153,30 @@ private fun ScheduleAnimeCover(
     coverUrl: String?,
     title: String,
     isAdult: Boolean,
+    adaptivePosterResolution: Boolean,
 ) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val targetWidthPx = remember(density) { with(density) { 56.dp.roundToPx() }.coerceAtLeast(1) }
+    val targetHeightPx = remember(density) { with(density) { 80.dp.roundToPx() }.coerceAtLeast(1) }
+    val imageModel = remember(coverUrl, adaptivePosterResolution, targetWidthPx, targetHeightPx, context) {
+        if (coverUrl != null && adaptivePosterResolution) {
+            ImageRequest.Builder(context)
+                .data(AdaptivePosterRequest(coverUrl, targetWidthPx, targetHeightPx))
+                .size(targetWidthPx, targetHeightPx)
+                .precision(Precision.EXACT)
+                .build()
+        } else {
+            coverUrl
+        }
+    }
+
     Box {
         AsyncImage(
-            model = coverUrl,
+            model = imageModel,
             contentDescription = title,
             contentScale = ContentScale.Crop,
+            filterQuality = if (adaptivePosterResolution) FilterQuality.High else FilterQuality.Low,
             modifier = Modifier
                 .size(width = 56.dp, height = 80.dp)
                 .clip(RoundedCornerShape(10.dp)),
@@ -235,13 +246,19 @@ private fun AirTimeBadgeRow(
     hasAired: Boolean,
     officialAirTime: String,
     countdown: String?,
-    // Kept for source compatibility with callers/settings that compute an estimated
-    // upload time; intentionally not rendered as its own badge anymore, since a 3rd
-    // badge crowded the row and squeezed the episode label into a vertical wrap.
     expectedUploadTime: String?,
     episode: Int,
     totalEpisodes: Int?,
 ) {
+    val themePrimary = MaterialTheme.colorScheme.primary
+    val cardSurface = MaterialTheme.colorScheme.surfaceContainerHigh
+    val countdownColors = remember(themePrimary, cardSurface) {
+        ScheduleCountdownColors.resolve(
+            themePrimary = themePrimary,
+            cardSurfaceColor = cardSurface,
+        )
+    }
+
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -262,26 +279,29 @@ private fun AirTimeBadgeRow(
         if (!hasAired && countdown != null) {
             Surface(
                 shape = RoundedCornerShape(6.dp),
-                color = MaterialTheme.colorScheme.errorContainer,
+                color = countdownColors.background,
             ) {
                 Text(
                     text = "in $countdown",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    fontWeight = FontWeight.SemiBold,
+                    color = countdownColors.content,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
         }
 
-        val episodeText = if (totalEpisodes != null) "Ep $episode / $totalEpisodes" else "Ep $episode"
-        Text(
-            text = episodeText,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(start = 2.dp),
-        )
+        if (episode > 0) {
+            val episodeText = if (totalEpisodes != null) "Ep $episode / $totalEpisodes" else "Ep $episode"
+            Text(
+                text = episodeText,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(start = 2.dp),
+            )
+        }
     }
 }
 
@@ -301,22 +321,22 @@ private fun ScheduleAnimeMetaRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-
         averageScore?.let { score ->
             Row(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.Star,
+                    imageVector = Icons.Filled.Star,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.tertiary,
+                    tint = ScoreGold,
                     modifier = Modifier.size(12.dp),
                 )
                 Text(
                     text = "${score / 10.0}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.tertiary,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ScoreGold,
                 )
             }
         }

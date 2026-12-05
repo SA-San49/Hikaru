@@ -12,9 +12,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Badge
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import mihon.core.designsystem.utils.isExpandedWidthWindow
 import mihon.feature.airingschedule.AiringScheduleEntry
 import mihon.feature.airingschedule.SchedulePreferences
@@ -38,12 +42,15 @@ import java.time.format.DateTimeFormatter
 
 @Composable
 fun ScheduleMonthView(
+    selectedYearMonth: YearMonth,
+    onSelectYearMonth: (YearMonth) -> Unit,
     entries: List<AiringScheduleEntry>,
+    isLoading: Boolean = false,
+    error: String? = null,
+    onRetry: () -> Unit = {},
     titleLanguage: SchedulePreferences.TitleLanguage = SchedulePreferences.TitleLanguage.USER_PREFERRED,
-    sourceDelays: Map<String, Long> = emptyMap(),
-    manualDelayMinutes: Long? = null,
-    favoriteSourceIds: Set<String> = emptySet(),
-    pinnedSources: Set<String> = emptySet(),
+    customDelayMinutes: Long? = null,
+    adaptivePosterResolution: Boolean = true,
     libraryMatches: Map<Int, ScheduleLibraryMatch> = emptyMap(),
     onceMediaIds: Set<String> = emptySet(),
     seriesMediaIds: Set<String> = emptySet(),
@@ -54,28 +61,40 @@ fun ScheduleMonthView(
     modifier: Modifier = Modifier,
 ) {
     val zone = remember { ZoneId.systemDefault() }
-    var selectedYearMonth by remember { mutableStateOf(YearMonth.now(zone)) }
-    var selectedDate by remember { mutableStateOf<LocalDate?>(LocalDate.now(zone)) }
+    val today = remember(zone) { LocalDate.now(zone) }
+    var selectedDate by remember { mutableStateOf<LocalDate?>(today) }
     val listState = rememberLazyListState()
 
-    // Map all entries by their LocalDate
-    val entriesByDate = remember(entries) {
-        entries.groupBy { entry ->
-            Instant.ofEpochSecond(entry.airingAt).atZone(zone).toLocalDate()
+    var currentEpochSecond by remember { mutableStateOf(Instant.now().epochSecond) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000L)
+            currentEpochSecond = Instant.now().epochSecond
         }
     }
 
-    // Events count per date for calendar indicators
+    val entriesByDate = remember(entries, customDelayMinutes, zone) {
+        entries.groupBy { entry ->
+            val adjustedAirAt = customDelayMinutes?.let {
+                SchedulePreferences.adjustedAirTime(entry.airingAt, it)
+            } ?: entry.airingAt
+            Instant.ofEpochSecond(adjustedAirAt).atZone(zone).toLocalDate()
+        }
+    }
+
     val eventsByDate = remember(entriesByDate) {
         entriesByDate.mapValues { it.value.size }
     }
 
-    // Filter entries for the selected month or selected date
     val displayDates = remember(entriesByDate, selectedYearMonth, selectedDate) {
-        if (selectedDate != null && selectedDate?.year == selectedYearMonth.year && selectedDate?.month == selectedYearMonth.month) {
+        if (selectedDate != null &&
+            selectedDate?.year == selectedYearMonth.year &&
+            selectedDate?.month == selectedYearMonth.month
+        ) {
             listOfNotNull(selectedDate).filter { entriesByDate.containsKey(it) }
         } else {
-            entriesByDate.keys.filter { it.year == selectedYearMonth.year && it.month == selectedYearMonth.month }
+            entriesByDate.keys
+                .filter { it.year == selectedYearMonth.year && it.month == selectedYearMonth.month }
                 .sorted()
         }
     }
@@ -92,9 +111,9 @@ fun ScheduleMonthView(
                     selectedYearMonth = selectedYearMonth,
                     events = eventsByDate,
                     selectedDate = selectedDate,
-                    setSelectedYearMonth = {
-                        selectedYearMonth = it
-                        selectedDate = null
+                    setSelectedYearMonth = { nextMonth ->
+                        onSelectYearMonth(nextMonth)
+                        selectedDate = if (nextMonth == YearMonth.from(today)) today else null
                     },
                     onClickDay = { date ->
                         selectedDate = if (selectedDate == date) null else date
@@ -107,8 +126,36 @@ fun ScheduleMonthView(
                 contentPadding = PaddingValues(vertical = MaterialTheme.padding.small),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (displayDates.isEmpty()) {
-                    item {
+                if (isLoading && entries.isEmpty()) {
+                    item(key = "month_loading") {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
+                } else if (error != null && entries.isEmpty()) {
+                    item(key = "month_error") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = error,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = onRetry) {
+                                Text("Retry")
+                            }
+                        }
+                    }
+                } else if (displayDates.isEmpty()) {
+                    item(key = "month_empty") {
                         Text(
                             text = "No airing episodes scheduled for this period",
                             style = MaterialTheme.typography.bodyMedium,
@@ -135,12 +182,11 @@ fun ScheduleMonthView(
                         ScheduleAnimeCard(
                             entry = entry,
                             titleLanguage = titleLanguage,
-                            sourceDelays = sourceDelays,
-                            manualDelayMinutes = manualDelayMinutes,
-                            favoriteSourceIds = favoriteSourceIds,
-                            pinnedSourceIds = pinnedSources,
+                            customDelayMinutes = customDelayMinutes,
+                            adaptivePosterResolution = adaptivePosterResolution,
                             isInLibrary = isInLibrary,
                             notifyState = bellState,
+                            currentTimeEpochSecond = currentEpochSecond,
                             onSearchClick = { onEntryClick(entry, it) },
                             onAddToLibraryClick = { onEntryClick(entry, it) },
                             onLongClick = { onEntryLongClick(entry, it) },
@@ -163,17 +209,46 @@ fun ScheduleMonthView(
                     selectedYearMonth = selectedYearMonth,
                     events = eventsByDate,
                     selectedDate = selectedDate,
-                    setSelectedYearMonth = {
-                        selectedYearMonth = it
-                        selectedDate = null
+                    setSelectedYearMonth = { nextMonth ->
+                        onSelectYearMonth(nextMonth)
+                        selectedDate = if (nextMonth == YearMonth.from(today)) today else null
                     },
                     onClickDay = { date ->
                         selectedDate = if (selectedDate == date) null else date
                     },
                 )
             }
-            if (displayDates.isEmpty()) {
-                item {
+
+            if (isLoading && entries.isEmpty()) {
+                item(key = "month_loading") {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            } else if (error != null && entries.isEmpty()) {
+                item(key = "month_error") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = error,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onRetry) {
+                            Text("Retry")
+                        }
+                    }
+                }
+            } else if (displayDates.isEmpty()) {
+                item(key = "month_empty") {
                     Text(
                         text = "No airing episodes scheduled for this date",
                         style = MaterialTheme.typography.bodyMedium,
@@ -182,6 +257,7 @@ fun ScheduleMonthView(
                     )
                 }
             }
+
             displayDates.forEach { date ->
                 val dayEntries = entriesByDate[date].orEmpty().sortedBy { it.airingAt }
                 item(key = "header_${date}") {
@@ -200,12 +276,11 @@ fun ScheduleMonthView(
                     ScheduleAnimeCard(
                         entry = entry,
                         titleLanguage = titleLanguage,
-                        sourceDelays = sourceDelays,
-                        manualDelayMinutes = manualDelayMinutes,
-                        favoriteSourceIds = favoriteSourceIds,
-                        pinnedSourceIds = pinnedSources,
+                        customDelayMinutes = customDelayMinutes,
+                        adaptivePosterResolution = adaptivePosterResolution,
                         isInLibrary = isInLibrary,
                         notifyState = bellState,
+                        currentTimeEpochSecond = currentEpochSecond,
                         onSearchClick = { onEntryClick(entry, it) },
                         onAddToLibraryClick = { onEntryClick(entry, it) },
                         onLongClick = { onEntryLongClick(entry, it) },

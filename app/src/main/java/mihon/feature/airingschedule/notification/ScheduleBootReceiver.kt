@@ -29,6 +29,7 @@ class ScheduleBootReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 runCatching { ScheduleNotifications.restore(appContext) }
+                runCatching { mihon.feature.airingschedule.ScheduleDataRefreshWorker.ensureScheduled(appContext) }
             } finally {
                 pendingResult.finish()
             }

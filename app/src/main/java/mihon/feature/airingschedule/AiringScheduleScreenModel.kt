@@ -4,22 +4,23 @@ import android.app.Application
 import cafe.adriel.voyager.core.model.StateScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
 import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.tachiyomi.util.system.toast
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import mihon.feature.airingschedule.components.BellNotifyState
-import eu.kanade.tachiyomi.util.system.toast
-import mihon.feature.airingschedule.notification.AiringAlertSyncWorker
-import mihon.feature.airingschedule.notification.AniListNextEpisodeLookup
-import mihon.feature.airingschedule.notification.ScheduleNotifications
-import tachiyomi.core.common.util.lang.withIOContext
 import mihon.feature.airingschedule.match.ScheduleBindingRequest
 import mihon.feature.airingschedule.match.ScheduleLibraryMatch
 import mihon.feature.airingschedule.match.ScheduleLibraryRef
 import mihon.feature.airingschedule.match.ScheduleLibraryResolver
 import mihon.feature.airingschedule.match.ScheduleManualMatchStore
 import mihon.feature.airingschedule.match.ScheduleMatchKeys
+import mihon.feature.airingschedule.notification.AiringAlertSyncWorker
+import mihon.feature.airingschedule.notification.AniListNextEpisodeLookup
+import mihon.feature.airingschedule.notification.ScheduleNotifications
+import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.domain.anime.interactor.GetAnime
 import tachiyomi.domain.anime.interactor.GetLibraryAnime
 import uy.kohesive.injekt.Injekt
@@ -27,41 +28,47 @@ import uy.kohesive.injekt.api.get
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.temporal.TemporalAdjusters
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class AiringScheduleScreenModel(
     private val repository: AiringScheduleRepository = AiringScheduleRepository(),
     private val schedulePrefs: SchedulePreferences = Injekt.get(),
     private val sourcePreferences: SourcePreferences = Injekt.get(),
-    private val uploadDelayTracker: UploadDelayTracker = Injekt.get(),
     private val application: Application = Injekt.get(),
     private val getLibraryAnime: GetLibraryAnime = Injekt.get(),
     private val getAnime: GetAnime = Injekt.get(),
     private val manualMatchStore: ScheduleManualMatchStore = ScheduleManualMatchStore(schedulePrefs),
 ) : StateScreenModel<AiringScheduleScreenModel.State>(State()) {
 
-    private var allEntries: List<AiringScheduleEntry> = emptyList()
-    private var hasLoaded = false
+    private var allWeeklyEntries: List<AiringScheduleEntry> = emptyList()
+    private var weeklyIncludesAdult: Boolean = false
+
+    private var monthlyLoadJob: Job? = null
     private var lastTitleLanguage = schedulePrefs.titleLanguage().get()
     private var lastPrimarySource = schedulePrefs.primarySource().get()
+    private var lastObservedAutoRefresh = schedulePrefs.scheduleLastAutoRefresh().get()
 
     @Volatile
     private var resolver: ScheduleLibraryResolver = ScheduleLibraryResolver.EMPTY
 
     init {
         loadSchedule()
+        prewarmMonthlyCache()
         observePreferences()
         observeLibrary()
     }
 
-    /**
-     * Keeps [resolver] in sync with the library, the user's manual picks and pinned sources.
-     * The index is built off the main thread once per change; every schedule entry is then
-     * resolved with cheap lookups (and cached), instead of re-normalizing titles per card.
-     */
+    private fun currentMonthCacheKey(yearMonth: YearMonth): MonthCacheKey = MonthCacheKey(
+        yearMonth = yearMonth,
+        titleLanguage = schedulePrefs.titleLanguage().get(),
+        primarySource = schedulePrefs.primarySource().get(),
+    )
+
     private fun observeLibrary() {
         screenModelScope.launch {
             combine(
@@ -72,9 +79,6 @@ class AiringScheduleScreenModel(
                 .collectLatest { (libraryAnime, manualIndex, pinned) ->
                     val newResolver = withIOContext {
                         val refs = libraryAnime.map { lib ->
-                            // Match both the user's custom/display title and the original source
-                            // title. A custom title alone can hide a library item whose schedule
-                            // entry uses the source's English or Romaji title.
                             ScheduleLibraryRef(
                                 animeId = lib.anime.id,
                                 sourceId = lib.anime.source,
@@ -82,19 +86,19 @@ class AiringScheduleScreenModel(
                                 titles = listOf(lib.anime.title, lib.anime.ogTitle).distinct(),
                             )
                         }
+                        val cachedMonthly = sharedMonthlyCache.values.flatMap { it.entries }
+                        val combined = allWeeklyEntries + cachedMonthly
                         ScheduleLibraryResolver(
                             library = refs,
                             manualMatches = manualIndex,
                             pinnedSourceIds = pinned.mapNotNull { it.toLongOrNull() },
                         ).also { built ->
-                            // Warm the cache for the loaded week while still off the main thread.
-                            built.resolveAll(allEntries)
+                            built.resolveAll(combined)
                         }
                     }
                     resolver = newResolver
-                    if (allEntries.isNotEmpty()) {
-                        applyFilters()
-                    }
+                    applyWeeklyFilters()
+                    applyMonthlyFilters()
                 }
         }
     }
@@ -102,34 +106,174 @@ class AiringScheduleScreenModel(
     private fun observePreferences() {
         screenModelScope.launch {
             combine(
-                schedulePrefs.showOnlyFavoriteSources().changes(),
-                schedulePrefs.favoriteSourceIds().changes(),
+                schedulePrefs.showOnlyLibrary().changes(),
                 schedulePrefs.showAdultContent().changes(),
                 schedulePrefs.titleLanguage().changes(),
                 schedulePrefs.primarySource().changes(),
-                schedulePrefs.uploadDelayRefreshInterval().changes(),
                 schedulePrefs.customUploadDelayMinutes().changes(),
-                schedulePrefs.sourceUploadDelays().changes(),
                 schedulePrefs.viewMode().changes(),
-                schedulePrefs.uploadDelayEnabled().changes(),
-                // Bell state can change in the background (alert fired, series finished).
+                schedulePrefs.scheduleLastAutoRefresh().changes(),
                 schedulePrefs.notifyOnceMediaIds().changes(),
                 schedulePrefs.notifySeriesMediaIds().changes(),
+                schedulePrefs.adaptivePosterResolution().changes(),
             ) { _ -> Unit }.collectLatest {
-                // Upload-delay settings move the countdown, so move armed alerts with it.
                 withIOContext { runCatching { ScheduleNotifications.rearmAll(application) } }
                 val titleLanguage = schedulePrefs.titleLanguage().get()
                 val primarySource = schedulePrefs.primarySource().get()
-                if (titleLanguage != lastTitleLanguage || primarySource != lastPrimarySource) {
-                    // Re-fetch after a language change so an older cached payload cannot keep
-                    // displaying AniList's userPreferred/Romaji title.
+                val showAdult = schedulePrefs.showAdultContent().get()
+                val latestAutoRefresh = schedulePrefs.scheduleLastAutoRefresh().get()
+                val currentMode = schedulePrefs.viewMode().get()
+                val selectedMonth = mutableState.value.selectedYearMonth
+
+                val sourceOrLangChanged = titleLanguage != lastTitleLanguage || primarySource != lastPrimarySource
+                if (sourceOrLangChanged) {
                     lastTitleLanguage = titleLanguage
                     lastPrimarySource = primarySource
+                    sharedMonthlyCache.clear()
                     loadSchedule(forceRefresh = true)
-                } else if (allEntries.isNotEmpty()) {
-                    applyFilters()
+                    if (currentMode == SchedulePreferences.ViewMode.MONTHLY) {
+                        loadMonthSchedule(selectedMonth, forceRefresh = true)
+                    } else {
+                        prewarmMonthlyCache()
+                    }
+                } else if (showAdult && !hasAdultSupportForCurrentView(selectedMonth)) {
+                    if (!weeklyIncludesAdult) {
+                        loadSchedule(forceRefresh = true)
+                    }
+                    val monthEntry = sharedMonthlyCache[currentMonthCacheKey(selectedMonth)]
+                    if (monthEntry != null && !monthEntry.includesAdult) {
+                        loadMonthSchedule(selectedMonth, forceRefresh = true)
+                    } else {
+                        applyMonthlyFilters(selectedMonth)
+                    }
+                } else if (latestAutoRefresh > lastObservedAutoRefresh) {
+                    lastObservedAutoRefresh = latestAutoRefresh
+                    reloadWeeklyFromDiskCache()
+                    prewarmMonthlyCache()
+                } else {
+                    applyWeeklyFilters()
+                    applyMonthlyFilters(selectedMonth)
                 }
             }
+        }
+    }
+
+    private fun hasAdultSupportForCurrentView(selectedMonth: YearMonth): Boolean {
+        val monthEntry = sharedMonthlyCache[currentMonthCacheKey(selectedMonth)]
+        val monthOk = monthEntry == null || monthEntry.includesAdult
+        return weeklyIncludesAdult && monthOk
+    }
+
+    private fun prewarmMonthlyCache() {
+        val selectedMonth = mutableState.value.selectedYearMonth
+        val key = currentMonthCacheKey(selectedMonth)
+        val includeAdult = schedulePrefs.showAdultContent().get()
+        // Instant 0ms render if already in process memory.
+        sharedMonthlyCache[key]?.takeIf { !includeAdult || it.includesAdult }?.let {
+            applyMonthlyFilters(selectedMonth)
+        }
+
+        screenModelScope.launch {
+            val requestedTitleLanguage = schedulePrefs.titleLanguage().get()
+            val requestedPrimarySource = schedulePrefs.primarySource().get()
+            val autoRefreshEnabled = schedulePrefs.scheduleAutoRefreshEnabled().get()
+            val frequency = schedulePrefs.scheduleAutoRefreshFrequency().get()
+
+            val monthsToPrewarm = listOf(
+                selectedMonth,
+                selectedMonth.minusMonths(1),
+                selectedMonth.plusMonths(1),
+            ).distinct()
+
+            var selectedMonthCache: ScheduleMonthCacheData? = null
+            for (month in monthsToPrewarm) {
+                val monthKey = MonthCacheKey(month, requestedTitleLanguage, requestedPrimarySource)
+                val disk = ScheduleDataRefreshWorker.readMonthCache(application, month)
+                    ?.takeIf {
+                        it.entries.isNotEmpty() &&
+                            it.titleLanguage == requestedTitleLanguage.name &&
+                            it.primarySource == requestedPrimarySource.name &&
+                            (!includeAdult || it.includesAdult)
+                    }
+                if (disk != null) {
+                    sharedMonthlyCache[monthKey] = MonthCacheEntry(
+                        entries = disk.entries,
+                        includesAdult = disk.includesAdult,
+                        fetchedAt = disk.fetchedAt,
+                    )
+                    if (month == selectedMonth) {
+                        selectedMonthCache = disk
+                        applyMonthlyFilters(selectedMonth)
+                    }
+                }
+            }
+
+            val isFresh = selectedMonthCache != null && ScheduleDataRefreshWorker.isMonthCacheFresh(
+                cacheData = selectedMonthCache,
+                frequency = frequency,
+                autoRefreshEnabled = autoRefreshEnabled,
+            )
+            if (!isFresh) {
+                runCatching {
+                    val result = repository.getMonthlySchedule(
+                        yearMonth = selectedMonth,
+                        includeAdult = includeAdult,
+                        titleLanguage = requestedTitleLanguage,
+                        primarySource = requestedPrimarySource,
+                    )
+                    if (result.entries.isNotEmpty()) {
+                        val cachedIncludesAdult = includeAdult ||
+                            result.activeSource == SchedulePreferences.ScheduleSource.ANILIST
+                        ScheduleDataRefreshWorker.writeMonthCache(
+                            context = application,
+                            yearMonth = selectedMonth,
+                            entries = result.entries,
+                            titleLanguage = requestedTitleLanguage,
+                            primarySource = requestedPrimarySource,
+                            includesAdult = cachedIncludesAdult,
+                        )
+                        sharedMonthlyCache[key] = MonthCacheEntry(
+                            entries = result.entries,
+                            includesAdult = cachedIncludesAdult,
+                            fetchedAt = System.currentTimeMillis(),
+                        )
+                        if (mutableState.value.selectedYearMonth == selectedMonth) {
+                            applyMonthlyFilters(selectedMonth)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun reloadWeeklyFromDiskCache() {
+        val requestedTitleLanguage = schedulePrefs.titleLanguage().get()
+        val requestedPrimarySource = schedulePrefs.primarySource().get()
+        val cache = ScheduleDataRefreshWorker.readCache(application)
+            ?.takeIf {
+                it.entries.isNotEmpty() &&
+                    it.titleLanguage == requestedTitleLanguage.name &&
+                    it.primarySource == requestedPrimarySource.name
+            } ?: return
+
+        val zone = ZoneId.systemDefault()
+        val weekStart = Instant.ofEpochSecond(cache.weekStartEpoch).atZone(zone).toLocalDate()
+        val visibleWeekEnd = weekStart.plusDays(6)
+        allWeeklyEntries = cache.entries
+        weeklyIncludesAdult = cache.includesAdult
+        applyWeeklyFilters(
+            entries = allWeeklyEntries,
+            weekStart = weekStart,
+            weekEnd = visibleWeekEnd,
+        )
+        rescheduleSeriesAlarms()
+    }
+
+    fun refreshCurrentView() {
+        if (mutableState.value.viewMode == SchedulePreferences.ViewMode.MONTHLY) {
+            loadMonthSchedule(mutableState.value.selectedYearMonth, forceRefresh = true)
+        } else {
+            loadSchedule(forceRefresh = true)
         }
     }
 
@@ -139,94 +283,81 @@ class AiringScheduleScreenModel(
             val now = ZonedDateTime.now(zone)
             val weekStart = now.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
                 .toLocalDate().atStartOfDay(zone)
-            // Keep the API range exclusive at the next Monday boundary. The visible label still
-            // ends on Sunday, so no airing is lost or assigned to the wrong week.
             val weekEndExclusive = weekStart.plusDays(7)
             val visibleWeekEnd = weekEndExclusive.minusDays(1).toLocalDate()
             val currentWeekStart = weekStart.toEpochSecond()
-
-            // 1. Try reading disk cache first (Instant Offline Display, no blank screen)
             val requestedTitleLanguage = schedulePrefs.titleLanguage().get()
             val requestedPrimarySource = schedulePrefs.primarySource().get()
+            val includeAdult = schedulePrefs.showAdultContent().get()
+
             val cache = ScheduleDataRefreshWorker.readCache(application)
                 ?.takeIf {
                     it.titleLanguage == requestedTitleLanguage.name &&
-                        it.primarySource == requestedPrimarySource.name
+                        it.primarySource == requestedPrimarySource.name &&
+                        (!includeAdult || it.includesAdult)
                 }
-            val cachedEntries = if (cache != null && cache.entries.isNotEmpty()) {
-                cache.entries
-            } else null
-
+            val cachedEntries = cache?.entries?.takeIf { it.isNotEmpty() }
             val isCacheForCurrentWeek = cache != null && cache.weekStartEpoch == currentWeekStart
-
             if (cachedEntries != null && !forceRefresh) {
-                allEntries = cachedEntries
-                hasLoaded = true
-                applyFilters(
-                    entries = allEntries,
-                    delays = if (schedulePrefs.uploadDelayEnabled().get()) uploadDelayTracker.getDelays() else emptyMap(),
+                allWeeklyEntries = cachedEntries
+                weeklyIncludesAdult = cache.includesAdult
+                applyWeeklyFilters(
+                    entries = allWeeklyEntries,
                     weekStart = weekStart.toLocalDate(),
                     weekEnd = visibleWeekEnd,
                 )
-                // If cache is for the current week and was fetched within the last 12 hours, skip network fetch
-                val cacheAge = System.currentTimeMillis() - (cache?.fetchedAt ?: 0L)
-                if (isCacheForCurrentWeek && cacheAge < TimeUnit.HOURS.toMillis(12)) {
+                val isFresh = if (schedulePrefs.scheduleAutoRefreshEnabled().get()) {
+                    ScheduleDataRefreshWorker.isCacheFresh(
+                        cacheData = cache,
+                        frequency = schedulePrefs.scheduleAutoRefreshFrequency().get(),
+                    )
+                } else {
+                    (System.currentTimeMillis() - cache.fetchedAt) < TimeUnit.HOURS.toMillis(12)
+                }
+                if (isCacheForCurrentWeek && isFresh) {
                     rescheduleSeriesAlarms()
                     return@launch
                 }
             }
 
-            // 2. Fetch live data from AniList
-            if (allEntries.isEmpty()) {
-                mutableState.update { it.copy(isLoading = true, error = null) }
-            }
-
+            mutableState.update { it.copy(isLoading = true, error = null) }
             try {
-                val includeAdult = schedulePrefs.showAdultContent().get()
-                val fetched = repository.getWeeklySchedule(
-                    weekStart.toEpochSecond(),
-                    weekEndExclusive.toEpochSecond(),
+                val result = repository.getScheduleWithStatus(
+                    rangeStart = weekStart.toEpochSecond(),
+                    rangeEnd = weekEndExclusive.toEpochSecond(),
                     includeAdult = includeAdult,
                     titleLanguage = requestedTitleLanguage,
                     primarySource = requestedPrimarySource,
                 )
-
-                // Persist live fetch to disk cache
+                schedulePrefs.recordFetchResult(result)
+                val cachedIncludesAdult = includeAdult ||
+                    result.activeSource == SchedulePreferences.ScheduleSource.ANILIST
                 ScheduleDataRefreshWorker.writeCache(
                     context = application,
                     weekStartEpoch = currentWeekStart,
-                    entries = fetched,
+                    entries = result.entries,
                     titleLanguage = requestedTitleLanguage,
                     primarySource = requestedPrimarySource,
+                    includesAdult = cachedIncludesAdult,
                 )
-
-                allEntries = fetched
-                hasLoaded = true
-
-                val delays = if (schedulePrefs.uploadDelayEnabled().get()) {
-                    uploadDelayTracker.getDelays()
-                } else {
-                    emptyMap()
-                }
-
+                allWeeklyEntries = result.entries
+                weeklyIncludesAdult = cachedIncludesAdult
                 rescheduleSeriesAlarms()
-
-                applyFilters(
-                    entries = allEntries,
-                    delays = delays,
+                applyWeeklyFilters(
+                    entries = allWeeklyEntries,
                     weekStart = weekStart.toLocalDate(),
                     weekEnd = visibleWeekEnd,
                 )
             } catch (e: Exception) {
-                if (allEntries.isEmpty()) {
+                schedulePrefs.recordFetchFailure(requestedPrimarySource, e.message)
+                if (allWeeklyEntries.isEmpty()) {
                     val fallback = cache?.takeIf { it.weekStartEpoch == currentWeekStart }
                         ?: cache?.takeIf { it.entries.isNotEmpty() }
                     if (fallback != null) {
-                        allEntries = fallback.entries
-                        hasLoaded = true
-                        applyFilters(
-                            entries = allEntries,
-                            delays = if (schedulePrefs.uploadDelayEnabled().get()) uploadDelayTracker.getDelays() else emptyMap(),
+                        allWeeklyEntries = fallback.entries
+                        weeklyIncludesAdult = fallback.includesAdult
+                        applyWeeklyFilters(
+                            entries = allWeeklyEntries,
                             weekStart = weekStart.toLocalDate(),
                             weekEnd = visibleWeekEnd,
                         )
@@ -240,80 +371,146 @@ class AiringScheduleScreenModel(
         }
     }
 
-    /**
-     * Manual override: when the user has picked "Custom" for the upload-delay refresh interval,
-     * they've supplied a fixed delay themselves — that takes priority over any auto-learned
-     * per-source delay when computing expected upload time / countdown.
-     */
-    private fun computeManualDelayMinutes(): Long? {
-        if (!schedulePrefs.uploadDelayEnabled().get()) return null
-        if (schedulePrefs.uploadDelayRefreshInterval().get() != SchedulePreferences.UploadDelayInterval.CUSTOM) {
-            return null
+    fun selectMonth(yearMonth: YearMonth) {
+        mutableState.update { it.copy(selectedYearMonth = yearMonth, monthlyError = null) }
+        val key = currentMonthCacheKey(yearMonth)
+        val includeAdult = schedulePrefs.showAdultContent().get()
+        if (sharedMonthlyCache[key]?.takeIf { !includeAdult || it.includesAdult } != null) {
+            applyMonthlyFilters(yearMonth)
         }
-        return SchedulePreferences.parseCustomDelayMinutes(schedulePrefs.customUploadDelayMinutes().get())
+        loadMonthSchedule(yearMonth, forceRefresh = false)
     }
 
     /**
-     * The actual favourite/pinned source ids that carry *this specific* anime, resolved via the
-     * library-anime title match (bounded to anime the user already added — we can't check every
-     * source's full catalogue for every scheduled anime without being far too slow, so this only
-     * reports "confirmed on a favourite source" for library anime).
+     * Loads the full calendar month [yearMonth] independently of the 7-day weekly schedule,
+     * serving in-memory and disk caches immediately so opening Monthly Calendar feels instant.
      */
-    private fun matchedSourcesFor(
-        entry: AiringScheduleEntry,
-        configuredSources: Set<String>,
-        resolver: ScheduleLibraryResolver,
-    ): Set<String> {
-        val match = resolver.resolve(entry) ?: return emptySet()
-        // A manual pick counts only for its own source; it overrides every title match.
-        return match.sourceIds.mapTo(LinkedHashSet()) { it.toString() }.intersect(configuredSources)
+    fun loadMonthSchedule(yearMonth: YearMonth, forceRefresh: Boolean = false) {
+        val requestedTitleLanguage = schedulePrefs.titleLanguage().get()
+        val requestedPrimarySource = schedulePrefs.primarySource().get()
+        val includeAdult = schedulePrefs.showAdultContent().get()
+        val key = MonthCacheKey(yearMonth, requestedTitleLanguage, requestedPrimarySource)
+        val autoRefreshEnabled = schedulePrefs.scheduleAutoRefreshEnabled().get()
+        val frequency = schedulePrefs.scheduleAutoRefreshFrequency().get()
+
+        // 1. Instant synchronous in-memory hit before launching coroutines
+        val memCache = sharedMonthlyCache[key]?.takeIf { !includeAdult || it.includesAdult }
+        if (!forceRefresh && memCache != null) {
+            applyMonthlyFilters(yearMonth)
+            val memFresh = isCacheTimestampFresh(memCache.fetchedAt, frequency, autoRefreshEnabled)
+            if (memFresh) {
+                monthlyLoadJob?.cancel()
+                return
+            }
+        }
+
+        monthlyLoadJob?.cancel()
+        monthlyLoadJob = screenModelScope.launch {
+            // 2. Separate monthly disk cache (independent from weekly schedule_cache.json)
+            val diskCache = ScheduleDataRefreshWorker.readMonthCache(application, yearMonth)
+                ?.takeIf {
+                    it.entries.isNotEmpty() &&
+                        it.titleLanguage == requestedTitleLanguage.name &&
+                        it.primarySource == requestedPrimarySource.name &&
+                        (!includeAdult || it.includesAdult)
+                }
+
+            if (diskCache != null && !forceRefresh) {
+                sharedMonthlyCache[key] = MonthCacheEntry(
+                    entries = diskCache.entries,
+                    includesAdult = diskCache.includesAdult,
+                    fetchedAt = diskCache.fetchedAt,
+                )
+                applyMonthlyFilters(yearMonth)
+                val isFresh = ScheduleDataRefreshWorker.isMonthCacheFresh(
+                    cacheData = diskCache,
+                    frequency = frequency,
+                    autoRefreshEnabled = autoRefreshEnabled,
+                )
+                if (isFresh) return@launch
+            }
+
+            // Show cached entries immediately while stale-while-revalidate refreshes quietly
+            val hasVisibleCache = sharedMonthlyCache[key] != null
+            if (!hasVisibleCache) {
+                mutableState.update {
+                    it.copy(
+                        selectedYearMonth = yearMonth,
+                        monthlyEntries = emptyList(),
+                        isMonthlyLoading = true,
+                        monthlyError = null,
+                    )
+                }
+            }
+
+            try {
+                val result = repository.getMonthlySchedule(
+                    yearMonth = yearMonth,
+                    includeAdult = includeAdult,
+                    titleLanguage = requestedTitleLanguage,
+                    primarySource = requestedPrimarySource,
+                )
+                schedulePrefs.recordFetchResult(result)
+                val cachedIncludesAdult = includeAdult ||
+                    result.activeSource == SchedulePreferences.ScheduleSource.ANILIST
+                ScheduleDataRefreshWorker.writeMonthCache(
+                    context = application,
+                    yearMonth = yearMonth,
+                    entries = result.entries,
+                    titleLanguage = requestedTitleLanguage,
+                    primarySource = requestedPrimarySource,
+                    includesAdult = cachedIncludesAdult,
+                )
+                sharedMonthlyCache[key] = MonthCacheEntry(
+                    entries = result.entries,
+                    includesAdult = cachedIncludesAdult,
+                    fetchedAt = System.currentTimeMillis(),
+                )
+                applyMonthlyFilters(yearMonth)
+            } catch (e: Exception) {
+                if (sharedMonthlyCache[key] == null) {
+                    if (diskCache != null) {
+                        sharedMonthlyCache[key] = MonthCacheEntry(
+                            entries = diskCache.entries,
+                            includesAdult = diskCache.includesAdult,
+                            fetchedAt = diskCache.fetchedAt,
+                        )
+                        applyMonthlyFilters(yearMonth)
+                    } else {
+                        mutableState.update {
+                            it.copy(
+                                isMonthlyLoading = false,
+                                monthlyError = e.message ?: "Failed to load monthly schedule",
+                            )
+                        }
+                    }
+                } else {
+                    mutableState.update { it.copy(isMonthlyLoading = false) }
+                }
+            }
+        }
     }
 
-    /**
-     * Resolves the learned upload delay according to pinned sources priority order,
-     * falling back to favorite sources or the largest learned delay.
-     */
-    private fun priorityDelayFor(
-        matchedSources: Set<String>,
-        manualDelayMinutes: Long?,
-        delays: Map<String, Long>,
-        pinnedSources: Set<String>,
-        favoriteIds: Set<String>,
-    ): Long? {
-        manualDelayMinutes?.let { return it }
-        if (delays.isEmpty()) return null
-
-        // 1. If this anime is matched to specific sources in library, check pinned then favorite in order
-        if (matchedSources.isNotEmpty()) {
-            for (pinned in pinnedSources) {
-                if (pinned in matchedSources && delays.containsKey(pinned)) {
-                    return delays[pinned]
-                }
+    private fun isCacheTimestampFresh(
+        fetchedAtMillis: Long,
+        frequency: SchedulePreferences.AutoRefreshFrequency,
+        autoRefreshEnabled: Boolean,
+    ): Boolean {
+        val maxAgeMillis = if (autoRefreshEnabled) {
+            val days = when (frequency) {
+                SchedulePreferences.AutoRefreshFrequency.EVERY_1_DAY -> 1L
+                SchedulePreferences.AutoRefreshFrequency.EVERY_2_DAYS -> 2L
+                SchedulePreferences.AutoRefreshFrequency.EVERY_3_DAYS -> 3L
+                SchedulePreferences.AutoRefreshFrequency.EVERY_4_DAYS -> 4L
+                SchedulePreferences.AutoRefreshFrequency.EVERY_5_DAYS -> 5L
+                SchedulePreferences.AutoRefreshFrequency.EVERY_6_DAYS -> 6L
+                SchedulePreferences.AutoRefreshFrequency.EVERY_7_DAYS -> 7L
             }
-            for (fav in favoriteIds) {
-                if (fav in matchedSources && delays.containsKey(fav)) {
-                    return delays[fav]
-                }
-            }
-            val firstMatched = matchedSources.firstNotNullOfOrNull { delays[it] }
-            if (firstMatched != null) return firstMatched
+            TimeUnit.DAYS.toMillis(days)
+        } else {
+            TimeUnit.HOURS.toMillis(12)
         }
-
-        // 2. Otherwise check pinned sources in priority order
-        for (pinned in pinnedSources) {
-            if (delays.containsKey(pinned)) {
-                return delays[pinned]
-            }
-        }
-
-        // 3. Fallback to favorite IDs
-        for (fav in favoriteIds) {
-            if (delays.containsKey(fav)) {
-                return delays[fav]
-            }
-        }
-
-        return delays.values.maxOrNull()
+        return (System.currentTimeMillis() - fetchedAtMillis) < maxAgeMillis
     }
 
     private fun isEntryInLibrary(
@@ -324,122 +521,147 @@ class AiringScheduleScreenModel(
     private fun filterEntries(
         entries: List<AiringScheduleEntry>,
         showAdult: Boolean,
-        showOnlyFavorites: Boolean,
+        onlyLibrary: Boolean,
         hideAired: Boolean,
         selectedFormats: Set<String>,
-        configuredSources: Set<String>,
+        customDelayMinutes: Long?,
         resolver: ScheduleLibraryResolver,
-    ): List<AiringScheduleEntry> = entries.filter { entry ->
-        // Re-apply adult-content filter in case the preference changed since last fetch.
-        if (!showAdult && entry.isAdult) return@filter false
-        if (hideAired && entry.hasAired()) return@filter false
-        if (selectedFormats.isNotEmpty() && (entry.format == null || entry.format !in selectedFormats)) return@filter false
-
-        // When showOnlyFavorites is true:
-        // Filter out everything except anime in the user's library.
-        if (showOnlyFavorites) {
-            val inLibrary = isEntryInLibrary(entry, resolver)
-            if (!inLibrary) return@filter false
-
-            // If specific favorite/pinned sources are selected in settings, filter out
-            // everything except those that are from those sources added to the library.
-            if (configuredSources.isNotEmpty()) {
-                val matchedSources = matchedSourcesFor(entry, configuredSources, resolver)
-                if (matchedSources.isEmpty()) return@filter false
+    ): List<AiringScheduleEntry> {
+        val nowEpoch = System.currentTimeMillis() / 1000L
+        return entries.filter { entry ->
+            if (!showAdult && entry.isAdult) return@filter false
+            if (hideAired) {
+                val effectiveAirAt = customDelayMinutes?.let {
+                    SchedulePreferences.adjustedAirTime(entry.airingAt, it)
+                } ?: entry.airingAt
+                if (effectiveAirAt <= nowEpoch) return@filter false
             }
+            if (selectedFormats.isNotEmpty() && (entry.format == null || entry.format !in selectedFormats)) {
+                return@filter false
+            }
+            if (onlyLibrary && !isEntryInLibrary(entry, resolver)) {
+                return@filter false
+            }
+            true
         }
-        true
     }
 
     private fun groupByDelayAdjustedDay(
         entries: List<AiringScheduleEntry>,
-        configuredSources: Set<String>,
-        resolver: ScheduleLibraryResolver,
-        manualDelayMinutes: Long?,
-        delays: Map<String, Long>,
-        pinnedSources: Set<String>,
-        favoriteIds: Set<String>,
+        customDelayMinutes: Long?,
         zone: ZoneId,
     ): Map<DayOfWeek, List<AiringScheduleEntry>> = entries.groupBy { entry ->
-        val matchedSources = if (configuredSources.isNotEmpty()) {
-            matchedSourcesFor(entry, configuredSources, resolver)
-        } else {
-            emptySet()
-        }
-        val priorityDelay = priorityDelayFor(matchedSources, manualDelayMinutes, delays, pinnedSources, favoriteIds)
-        val airTime = if (priorityDelay != null) entry.airingAt + (priorityDelay * 60) else entry.airingAt
+        val airTime = customDelayMinutes?.let {
+            SchedulePreferences.adjustedAirTime(entry.airingAt, it)
+        } ?: entry.airingAt
         ZonedDateTime.ofInstant(Instant.ofEpochSecond(airTime), zone).dayOfWeek
     }
 
-    private fun applyFilters(
-        entries: List<AiringScheduleEntry> = allEntries,
-        delays: Map<String, Long> = if (schedulePrefs.uploadDelayEnabled().get()) uploadDelayTracker.getDelays() else emptyMap(),
+    private fun applyWeeklyFilters(
+        entries: List<AiringScheduleEntry> = allWeeklyEntries,
         weekStart: LocalDate? = mutableState.value.weekStartDate,
         weekEnd: LocalDate? = mutableState.value.weekEndDate,
     ) {
-        val showOnlyFavorites = schedulePrefs.showOnlyFavoriteSources().get()
-        val favoriteIds = schedulePrefs.favoriteSourceIds().get()
+        val onlyLibrary = schedulePrefs.showOnlyLibrary().get()
         val showAdult = schedulePrefs.showAdultContent().get()
         val titleLang = schedulePrefs.titleLanguage().get()
-        val pinnedSources = sourcePreferences.pinnedSources().get()
         val resolver = this.resolver
         val hideAired = mutableState.value.hideAired
         val selectedFormats = mutableState.value.selectedFormats
-        val manualDelayMinutes = computeManualDelayMinutes()
-        // Source filters should apply for either favourite or pinned sources — a user who
-        // only pins sources from Browse (without also marking them "favourite" here) still
-        // expects "show only my sources" to work.
-        val configuredSources = favoriteIds + pinnedSources
+        val customDelayMinutes = schedulePrefs.effectiveCustomDelayMinutes()
 
         val filtered = filterEntries(
             entries = entries,
             showAdult = showAdult,
-            showOnlyFavorites = showOnlyFavorites,
+            onlyLibrary = onlyLibrary,
             hideAired = hideAired,
             selectedFormats = selectedFormats,
-            configuredSources = configuredSources,
+            customDelayMinutes = customDelayMinutes,
             resolver = resolver,
         )
+
         val grouped = groupByDelayAdjustedDay(
             entries = filtered,
-            configuredSources = configuredSources,
-            resolver = resolver,
-            manualDelayMinutes = manualDelayMinutes,
-            delays = delays,
-            pinnedSources = pinnedSources,
-            favoriteIds = favoriteIds,
+            customDelayMinutes = customDelayMinutes,
             zone = ZoneId.systemDefault(),
         )
+
+        val activeDelayLabel = customDelayMinutes?.let { mins ->
+            val sign = if (mins > 0) "+" else ""
+            "Delay ${sign}${mins}m"
+        }
+
+        val combinedMatches = resolver.resolveAll(filtered + mutableState.value.monthlyEntries)
 
         mutableState.update {
             it.copy(
                 isLoading = false,
                 scheduleByDay = grouped,
                 allFilteredEntries = filtered,
-                libraryMatches = resolver.resolveAll(filtered),
+                libraryMatches = combinedMatches,
                 viewMode = schedulePrefs.viewMode().get(),
                 weekStartDate = weekStart,
                 weekEndDate = weekEnd,
                 titleLanguage = titleLang,
-                sourceDelays = delays,
-                manualDelayMinutes = manualDelayMinutes,
-                favoriteSourceIds = favoriteIds,
-                pinnedSourceIds = pinnedSources,
-                onlyFavorites = showOnlyFavorites,
+                customDelayMinutes = customDelayMinutes,
+                activeDelayLabel = activeDelayLabel,
+                onlyLibrary = onlyLibrary,
                 showAdult = showAdult,
+                adaptivePosterResolution = schedulePrefs.adaptivePosterResolution().get(),
                 notifyOnceMediaIds = schedulePrefs.notifyOnceMediaIds().get(),
                 notifySeriesMediaIds = schedulePrefs.notifySeriesMediaIds().get(),
             )
         }
     }
 
-    fun setFilterOnlyFavorites(value: Boolean) {
-        schedulePrefs.showOnlyFavoriteSources().set(value)
+    private fun applyMonthlyFilters(
+        yearMonth: YearMonth = mutableState.value.selectedYearMonth,
+    ) {
+        val raw = sharedMonthlyCache[currentMonthCacheKey(yearMonth)]?.entries.orEmpty()
+        val onlyLibrary = schedulePrefs.showOnlyLibrary().get()
+        val showAdult = schedulePrefs.showAdultContent().get()
+        val hideAired = mutableState.value.hideAired
+        val selectedFormats = mutableState.value.selectedFormats
+        val customDelayMinutes = schedulePrefs.effectiveCustomDelayMinutes()
+        val resolver = this.resolver
+
+        val filtered = filterEntries(
+            entries = raw,
+            showAdult = showAdult,
+            onlyLibrary = onlyLibrary,
+            hideAired = hideAired,
+            selectedFormats = selectedFormats,
+            customDelayMinutes = customDelayMinutes,
+            resolver = resolver,
+        )
+
+        val combinedMatches = resolver.resolveAll(mutableState.value.allFilteredEntries + filtered)
+
+        mutableState.update {
+            it.copy(
+                selectedYearMonth = yearMonth,
+                isMonthlyLoading = false,
+                monthlyError = null,
+                monthlyEntries = filtered,
+                libraryMatches = combinedMatches,
+                customDelayMinutes = customDelayMinutes,
+                onlyLibrary = onlyLibrary,
+                showAdult = showAdult,
+                adaptivePosterResolution = schedulePrefs.adaptivePosterResolution().get(),
+                notifyOnceMediaIds = schedulePrefs.notifyOnceMediaIds().get(),
+                notifySeriesMediaIds = schedulePrefs.notifySeriesMediaIds().get(),
+            )
+        }
+    }
+
+    fun setFilterOnlyLibrary(value: Boolean) {
+        schedulePrefs.showOnlyLibrary().set(value)
     }
 
     fun setFilterHideAired(value: Boolean) {
         mutableState.update { it.copy(hideAired = value) }
-        applyFilters()
+        applyWeeklyFilters()
+        applyMonthlyFilters()
     }
 
     fun setFilterShowAdult(value: Boolean) {
@@ -448,43 +670,32 @@ class AiringScheduleScreenModel(
 
     fun toggleFilterFormat(format: String) {
         mutableState.update {
-            val next = if (format in it.selectedFormats) it.selectedFormats - format else it.selectedFormats + format
+            val next = if (format in it.selectedFormats) {
+                it.selectedFormats - format
+            } else {
+                it.selectedFormats + format
+            }
             it.copy(selectedFormats = next)
         }
-        applyFilters()
+        applyWeeklyFilters()
+        applyMonthlyFilters()
     }
 
     fun resetFilters() {
-        schedulePrefs.showOnlyFavoriteSources().set(false)
+        schedulePrefs.showOnlyLibrary().set(false)
         schedulePrefs.showAdultContent().set(false)
         mutableState.update {
             it.copy(
-                onlyFavorites = false,
+                onlyLibrary = false,
                 hideAired = false,
                 showAdult = false,
                 selectedFormats = emptySet(),
             )
         }
-        applyFilters()
+        applyWeeklyFilters()
+        applyMonthlyFilters()
     }
 
-    /** Determines the current bell state for a given schedule entry. */
-    fun notifyStateFor(mediaId: Int): BellNotifyState {
-        val state = mutableState.value
-        return when {
-            mediaId.toString() in state.notifySeriesMediaIds -> BellNotifyState.SERIES
-            mediaId.toString() in state.notifyOnceMediaIds -> BellNotifyState.ONCE
-            else -> BellNotifyState.NONE
-        }
-    }
-
-    /**
-     * Single tap on the bell.
-     * - Off  -> alert once, when this episode's local countdown reaches zero (or the next upcoming
-     *           episode if this one already aired).
-     * - Once -> turn the alert off.
-     * - Every episode -> step down to a single alert for the next episode.
-     */
     fun toggleNotifyOnce(entry: AiringScheduleEntry) {
         val mediaId = entry.mediaId
         val title = entry.displayTitle(schedulePrefs.titleLanguage().get())
@@ -492,10 +703,10 @@ class AiringScheduleScreenModel(
             ScheduleNotifications.setOnce(mediaId, false)
             ScheduleNotifications.cancelAllForMedia(application, mediaId)
             application.toast("Alert cancelled for $title")
-            applyFilters()
+            applyWeeklyFilters()
+            applyMonthlyFilters()
             return
         }
-
         val wasSeries = ScheduleNotifications.isSeries(mediaId)
         screenModelScope.launch {
             val target = resolveNextAlertTarget(entry)
@@ -521,16 +732,11 @@ class AiringScheduleScreenModel(
                     if (wasSeries) "Alerts turned off for $title" else "No upcoming episode of $title to notify about",
                 )
             }
-            applyFilters()
+            applyWeeklyFilters()
+            applyMonthlyFilters()
         }
     }
 
-    /**
-     * Long press on the bell. Toggles alerts for every new episode until the series finishes
-     * airing or the user turns it off. Survives weekly schedule refreshes because the next episode
-     * is looked up on AniList directly by [AiringAlertSyncWorker] (after every alert, every 12h,
-     * on app start and after reboot), not taken from the currently loaded week.
-     */
     fun toggleNotifySeries(entry: AiringScheduleEntry) {
         val mediaId = entry.mediaId
         val title = entry.displayTitle(schedulePrefs.titleLanguage().get())
@@ -538,33 +744,30 @@ class AiringScheduleScreenModel(
             ScheduleNotifications.endSeries(application, mediaId)
             ScheduleNotifications.setOnce(mediaId, false)
             application.toast("Stopped alerts for every episode of $title")
-            applyFilters()
+            applyWeeklyFilters()
+            applyMonthlyFilters()
             return
         }
-
         ScheduleNotifications.setOnce(mediaId, false)
         ScheduleNotifications.setSeries(mediaId, true)
-        // Arm what is already known from the loaded schedule right away (keeps any pending alert
-        // from a previous single tap), then let the sync find episodes beyond this week.
         val delay = ScheduleNotifications.currentDelayMinutes()
-        allEntries
+        val combined = (allWeeklyEntries + sharedMonthlyCache.values.flatMap { it.entries })
+            .distinctBy { it.scheduleId }
+        combined
             .filter { it.mediaId == mediaId && ScheduleNotifications.isUpcoming(it, delay) }
             .forEach { ScheduleNotifications.ensureScheduled(application, it) }
         AiringAlertSyncWorker.ensurePeriodic(application)
         AiringAlertSyncWorker.enqueueNow(application)
         application.toast("You'll be notified for every new episode of $title until it finishes airing")
-        applyFilters()
+        applyWeeklyFilters()
+        applyMonthlyFilters()
     }
 
-    /**
-     * The episode a single-tap alert should target: the tapped one if its countdown is still
-     * running, otherwise the next upcoming episode from the loaded schedule, otherwise AniList's
-     * next airing episode for the show.
-     */
     private suspend fun resolveNextAlertTarget(entry: AiringScheduleEntry): AiringScheduleEntry? {
         val delay = ScheduleNotifications.currentDelayMinutes()
         if (ScheduleNotifications.isUpcoming(entry, delay)) return entry
-        allEntries
+        val combined = allWeeklyEntries + sharedMonthlyCache.values.flatMap { it.entries }
+        combined
             .filter { it.mediaId == entry.mediaId && ScheduleNotifications.isUpcoming(it, delay) }
             .minByOrNull { it.airingAt }
             ?.let { return it }
@@ -580,18 +783,13 @@ class AiringScheduleScreenModel(
         val seriesIds = ScheduleNotifications.seriesMediaIds()
         if (seriesIds.isEmpty()) return
         val delay = ScheduleNotifications.currentDelayMinutes()
-        allEntries
+        allWeeklyEntries
             .filter { it.mediaId in seriesIds && ScheduleNotifications.isUpcoming(it, delay) }
             .forEach { ScheduleNotifications.ensureScheduled(application, it) }
     }
 
     fun selectDay(day: DayOfWeek) {
         mutableState.update { it.copy(selectedDay = day) }
-    }
-
-    fun clearLearnedDelays() {
-        uploadDelayTracker.clearAllDelays()
-        applyFilters(delays = emptyMap())
     }
 
     fun toggleViewMode() {
@@ -601,23 +799,23 @@ class AiringScheduleScreenModel(
         } else {
             SchedulePreferences.ViewMode.WEEKLY
         }
-        schedulePrefs.viewMode().set(next)
-        mutableState.update { it.copy(viewMode = next) }
+        setViewMode(next)
     }
 
     fun setViewMode(mode: SchedulePreferences.ViewMode) {
         schedulePrefs.viewMode().set(mode)
         mutableState.update { it.copy(viewMode = mode) }
+        if (mode == SchedulePreferences.ViewMode.MONTHLY) {
+            val selectedMonth = mutableState.value.selectedYearMonth
+            val key = currentMonthCacheKey(selectedMonth)
+            val includeAdult = schedulePrefs.showAdultContent().get()
+            if (sharedMonthlyCache[key]?.takeIf { !includeAdult || it.includesAdult } != null) {
+                applyMonthlyFilters(selectedMonth)
+            }
+            loadMonthSchedule(selectedMonth, forceRefresh = false)
+        }
     }
 
-    /**
-     * What tapping a schedule entry does:
-     *  1. A manual pick (from Global Search) always wins and opens that anime, even after it
-     *     was removed from the library.
-     *  2. Otherwise a library title match opens the library anime.
-     *  3. Otherwise Global Search starts, and the anime the user picks there becomes the
-     *     manual pick for this entry.
-     */
     suspend fun resolveTap(entry: AiringScheduleEntry, displayTitle: String): ScheduleTapAction {
         val match = resolver.resolve(entry)
         if (match != null) {
@@ -625,8 +823,6 @@ class AiringScheduleScreenModel(
             if (!match.isManual || match.inLibrary || manual == null) {
                 return ScheduleTapAction.OpenAnime(match.animeId)
             }
-            // Manual pick that isn't in the library right now: find its row by source + url
-            // (ids can change if the row was deleted and re-created).
             val local = withIOContext { runCatching { getAnime.await(manual.url, manual.sourceId) }.getOrNull() }
             if (local != null) {
                 if (local.id != manual.animeId) {
@@ -645,7 +841,6 @@ class AiringScheduleScreenModel(
         )
     }
 
-    /** Global Search that re-picks the anime for [entry] (long-press), ignoring current matches. */
     fun repickAction(entry: AiringScheduleEntry, displayTitle: String): ScheduleTapAction.GlobalSearch =
         ScheduleTapAction.GlobalSearch(
             query = displayTitle,
@@ -664,26 +859,45 @@ class AiringScheduleScreenModel(
         val isLoading: Boolean = true,
         val scheduleByDay: Map<DayOfWeek, List<AiringScheduleEntry>> = emptyMap(),
         val allFilteredEntries: List<AiringScheduleEntry> = emptyList(),
+        // Independent full-month calendar state
+        val selectedYearMonth: YearMonth = YearMonth.now(),
+        val monthlyEntries: List<AiringScheduleEntry> = emptyList(),
+        val isMonthlyLoading: Boolean = false,
+        val monthlyError: String? = null,
         val viewMode: SchedulePreferences.ViewMode = SchedulePreferences.ViewMode.WEEKLY,
         val selectedDay: DayOfWeek = ZonedDateTime.now().dayOfWeek,
         val weekStartDate: LocalDate? = null,
         val weekEndDate: LocalDate? = null,
         val error: String? = null,
         val titleLanguage: SchedulePreferences.TitleLanguage = SchedulePreferences.TitleLanguage.USER_PREFERRED,
-        val sourceDelays: Map<String, Long> = emptyMap(),
-        val manualDelayMinutes: Long? = null,
-        val favoriteSourceIds: Set<String> = emptySet(),
-        val pinnedSourceIds: Set<String> = emptySet(),
+        val customDelayMinutes: Long? = null,
+        val activeDelayLabel: String? = null,
         val notifyOnceMediaIds: Set<String> = emptySet(),
         val notifySeriesMediaIds: Set<String> = emptySet(),
-        /** Library / manual-pick match per schedule media id (see [ScheduleLibraryResolver]). */
         val libraryMatches: Map<Int, ScheduleLibraryMatch> = emptyMap(),
-        val onlyFavorites: Boolean = false,
+        val onlyLibrary: Boolean = false,
         val hideAired: Boolean = false,
         val showAdult: Boolean = false,
+        val adaptivePosterResolution: Boolean = true,
         val selectedFormats: Set<String> = emptySet(),
     ) {
         val hasActiveFilters: Boolean
-            get() = onlyFavorites || hideAired || showAdult || selectedFormats.isNotEmpty()
+            get() = onlyLibrary || hideAired || showAdult || selectedFormats.isNotEmpty()
+    }
+
+    private data class MonthCacheKey(
+        val yearMonth: YearMonth,
+        val titleLanguage: SchedulePreferences.TitleLanguage,
+        val primarySource: SchedulePreferences.ScheduleSource,
+    )
+
+    private data class MonthCacheEntry(
+        val entries: List<AiringScheduleEntry>,
+        val includesAdult: Boolean,
+        val fetchedAt: Long,
+    )
+
+    companion object {
+        private val sharedMonthlyCache = ConcurrentHashMap<MonthCacheKey, MonthCacheEntry>()
     }
 }
