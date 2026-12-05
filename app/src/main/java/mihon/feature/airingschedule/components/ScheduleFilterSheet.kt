@@ -127,7 +127,7 @@ fun ScheduleFilterSheet(
 
             FilterSwitchRow(
                 title = stringResource(MR.strings.pref_schedule_filter_hide_aired),
-                subtitle = stringResource(MR.strings.pref_schedule_filter_hide_aired_summary),
+                subtitle = "Only display upcoming episodes that haven't aired yet",
                 checked = hideAired,
                 onCheckedChange = onToggleHideAired,
             )
@@ -135,8 +135,8 @@ fun ScheduleFilterSheet(
             Spacer(modifier = Modifier.height(10.dp))
 
             FilterSwitchRow(
-                title = stringResource(MR.strings.pref_schedule_filter_show_adult),
-                subtitle = stringResource(MR.strings.pref_schedule_filter_show_adult_summary),
+                title = "Show 18+ anime",
+                subtitle = "Include adult and 18+ titles in the schedule",
                 checked = showAdult,
                 onCheckedChange = onToggleShowAdult,
             )
