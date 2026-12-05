@@ -47,6 +47,7 @@ class AiringScheduleScreenModel(
     private var hasLoaded = false
     private var lastTitleLanguage = schedulePrefs.titleLanguage().get()
     private var lastPrimarySource = schedulePrefs.primarySource().get()
+    private var lastObservedAutoRefresh = schedulePrefs.scheduleLastAutoRefresh().get()
 
     @Volatile
     private var resolver: ScheduleLibraryResolver = ScheduleLibraryResolver.EMPTY
@@ -68,8 +69,11 @@ class AiringScheduleScreenModel(
                 getLibraryAnime.subscribe(),
                 manualMatchStore.changes(),
                 sourcePreferences.pinnedSources().changes(),
-            ) { libraryAnime, manualIndex, pinned -> Triple(libraryAnime, manualIndex, pinned) }
-                .collectLatest { (libraryAnime, manualIndex, pinned) ->
+                schedulePrefs.favoriteSourceIds().changes(),
+            ) { libraryAnime, manualIndex, pinned, favorites ->
+                LibraryInputs(libraryAnime, manualIndex, pinned, favorites)
+            }
+                .collectLatest { (libraryAnime, manualIndex, pinned, favorites) ->
                     val newResolver = withIOContext {
                         val refs = libraryAnime.map { lib ->
                             // Match both the user's custom/display title and the original source
@@ -82,10 +86,14 @@ class AiringScheduleScreenModel(
                                 titles = listOf(lib.anime.title, lib.anime.ogTitle).distinct(),
                             )
                         }
+                        val prioritizedSources = (
+                            favorites.mapNotNull { it.toLongOrNull() } +
+                                pinned.mapNotNull { it.toLongOrNull() }
+                            ).distinct()
                         ScheduleLibraryResolver(
                             library = refs,
                             manualMatches = manualIndex,
-                            pinnedSourceIds = pinned.mapNotNull { it.toLongOrNull() },
+                            pinnedSourceIds = prioritizedSources,
                         ).also { built ->
                             // Warm the cache for the loaded week while still off the main thread.
                             built.resolveAll(allEntries)
@@ -99,11 +107,19 @@ class AiringScheduleScreenModel(
         }
     }
 
+    private data class LibraryInputs(
+        val libraryAnime: List<tachiyomi.domain.library.model.LibraryAnime>,
+        val manualIndex: mihon.feature.airingschedule.match.ScheduleManualMatchIndex,
+        val pinned: Set<String>,
+        val favorites: Set<String>,
+    )
+
     private fun observePreferences() {
         screenModelScope.launch {
             combine(
                 schedulePrefs.showOnlyFavoriteSources().changes(),
                 schedulePrefs.favoriteSourceIds().changes(),
+                sourcePreferences.pinnedSources().changes(),
                 schedulePrefs.showAdultContent().changes(),
                 schedulePrefs.titleLanguage().changes(),
                 schedulePrefs.primarySource().changes(),
@@ -112,6 +128,7 @@ class AiringScheduleScreenModel(
                 schedulePrefs.sourceUploadDelays().changes(),
                 schedulePrefs.viewMode().changes(),
                 schedulePrefs.uploadDelayEnabled().changes(),
+                schedulePrefs.scheduleLastAutoRefresh().changes(),
                 // Bell state can change in the background (alert fired, series finished).
                 schedulePrefs.notifyOnceMediaIds().changes(),
                 schedulePrefs.notifySeriesMediaIds().changes(),
@@ -120,17 +137,45 @@ class AiringScheduleScreenModel(
                 withIOContext { runCatching { ScheduleNotifications.rearmAll(application) } }
                 val titleLanguage = schedulePrefs.titleLanguage().get()
                 val primarySource = schedulePrefs.primarySource().get()
+                val latestAutoRefresh = schedulePrefs.scheduleLastAutoRefresh().get()
                 if (titleLanguage != lastTitleLanguage || primarySource != lastPrimarySource) {
                     // Re-fetch after a language change so an older cached payload cannot keep
                     // displaying AniList's userPreferred/Romaji title.
                     lastTitleLanguage = titleLanguage
                     lastPrimarySource = primarySource
                     loadSchedule(forceRefresh = true)
+                } else if (latestAutoRefresh > lastObservedAutoRefresh) {
+                    // Background auto-refresh finished; reload the newly written cache into the UI.
+                    lastObservedAutoRefresh = latestAutoRefresh
+                    reloadFromDiskCache()
                 } else if (allEntries.isNotEmpty()) {
                     applyFilters()
                 }
             }
         }
+    }
+
+    private suspend fun reloadFromDiskCache() {
+        val requestedTitleLanguage = schedulePrefs.titleLanguage().get()
+        val requestedPrimarySource = schedulePrefs.primarySource().get()
+        val cache = ScheduleDataRefreshWorker.readCache(application)
+            ?.takeIf {
+                it.entries.isNotEmpty() &&
+                    it.titleLanguage == requestedTitleLanguage.name &&
+                    it.primarySource == requestedPrimarySource.name
+            } ?: return
+        val zone = ZoneId.systemDefault()
+        val weekStart = Instant.ofEpochSecond(cache.weekStartEpoch).atZone(zone).toLocalDate()
+        val visibleWeekEnd = weekStart.plusDays(6)
+        allEntries = cache.entries
+        hasLoaded = true
+        applyFilters(
+            entries = allEntries,
+            delays = if (schedulePrefs.uploadDelayEnabled().get()) uploadDelayTracker.getDelays() else emptyMap(),
+            weekStart = weekStart,
+            weekEnd = visibleWeekEnd,
+        )
+        rescheduleSeriesAlarms()
     }
 
     fun loadSchedule(forceRefresh: Boolean = false) {
@@ -168,9 +213,16 @@ class AiringScheduleScreenModel(
                     weekStart = weekStart.toLocalDate(),
                     weekEnd = visibleWeekEnd,
                 )
-                // If cache is for the current week and was fetched within the last 12 hours, skip network fetch
-                val cacheAge = System.currentTimeMillis() - (cache?.fetchedAt ?: 0L)
-                if (isCacheForCurrentWeek && cacheAge < TimeUnit.HOURS.toMillis(12)) {
+                // Respect user's auto-refresh frequency when enabled; otherwise refresh after 12 hours.
+                val isFresh = if (schedulePrefs.scheduleAutoRefreshEnabled().get()) {
+                    ScheduleDataRefreshWorker.isCacheFresh(
+                        cacheData = cache!!,
+                        frequency = schedulePrefs.scheduleAutoRefreshFrequency().get(),
+                    )
+                } else {
+                    (System.currentTimeMillis() - (cache?.fetchedAt ?: 0L)) < TimeUnit.HOURS.toMillis(12)
+                }
+                if (isCacheForCurrentWeek && isFresh) {
                     rescheduleSeriesAlarms()
                     return@launch
                 }
@@ -270,8 +322,8 @@ class AiringScheduleScreenModel(
     }
 
     /**
-     * Resolves the learned upload delay according to pinned sources priority order,
-     * falling back to favorite sources or the largest learned delay.
+     * Resolves the effective upload delay for a single entry using [UploadDelayTracker.resolveEffectiveDelay]
+     * so day grouping, cards, monthly view, and notifications always agree.
      */
     private fun priorityDelayFor(
         matchedSources: Set<String>,
@@ -279,42 +331,13 @@ class AiringScheduleScreenModel(
         delays: Map<String, Long>,
         pinnedSources: Set<String>,
         favoriteIds: Set<String>,
-    ): Long? {
-        manualDelayMinutes?.let { return it }
-        if (delays.isEmpty()) return null
-
-        // 1. If this anime is matched to specific sources in library, check pinned then favorite in order
-        if (matchedSources.isNotEmpty()) {
-            for (pinned in pinnedSources) {
-                if (pinned in matchedSources && delays.containsKey(pinned)) {
-                    return delays[pinned]
-                }
-            }
-            for (fav in favoriteIds) {
-                if (fav in matchedSources && delays.containsKey(fav)) {
-                    return delays[fav]
-                }
-            }
-            val firstMatched = matchedSources.firstNotNullOfOrNull { delays[it] }
-            if (firstMatched != null) return firstMatched
-        }
-
-        // 2. Otherwise check pinned sources in priority order
-        for (pinned in pinnedSources) {
-            if (delays.containsKey(pinned)) {
-                return delays[pinned]
-            }
-        }
-
-        // 3. Fallback to favorite IDs
-        for (fav in favoriteIds) {
-            if (delays.containsKey(fav)) {
-                return delays[fav]
-            }
-        }
-
-        return delays.values.maxOrNull()
-    }
+    ): Long? = UploadDelayTracker.resolveEffectiveDelay(
+        manualDelayMinutes = manualDelayMinutes,
+        delays = delays,
+        favoriteSourceIds = favoriteIds,
+        pinnedSourceIds = pinnedSources,
+        matchedSourceIds = matchedSources,
+    )
 
     private fun isEntryInLibrary(
         entry: AiringScheduleEntry,
@@ -386,10 +409,9 @@ class AiringScheduleScreenModel(
         val hideAired = mutableState.value.hideAired
         val selectedFormats = mutableState.value.selectedFormats
         val manualDelayMinutes = computeManualDelayMinutes()
-        // Source filters should apply for either favourite or pinned sources — a user who
-        // only pins sources from Browse (without also marking them "favourite" here) still
-        // expects "show only my sources" to work.
-        val configuredSources = favoriteIds + pinnedSources
+        // When the user picks explicit favorite sources in Schedule Settings, respect ONLY those;
+        // otherwise fall back to Browse pinned sources.
+        val configuredSources = favoriteIds.ifEmpty { pinnedSources }
 
         val filtered = filterEntries(
             entries = entries,
@@ -399,6 +421,31 @@ class AiringScheduleScreenModel(
             selectedFormats = selectedFormats,
             configuredSources = configuredSources,
             resolver = resolver,
+        )
+        val matches = resolver.resolveAll(filtered)
+        val resolvedDelays = buildMap {
+            for (entry in filtered) {
+                if (entry.mediaId in this) continue
+                val matchedSources = if (configuredSources.isNotEmpty()) {
+                    matchedSourcesFor(entry, configuredSources, resolver)
+                } else {
+                    emptySet()
+                }
+                priorityDelayFor(
+                    matchedSources = matchedSources,
+                    manualDelayMinutes = manualDelayMinutes,
+                    delays = delays,
+                    pinnedSources = pinnedSources,
+                    favoriteIds = favoriteIds,
+                )?.let { put(entry.mediaId, it) }
+            }
+        }
+        val activeDelayLabel = computeActiveDelayLabel(
+            uploadDelayEnabled = schedulePrefs.uploadDelayEnabled().get(),
+            manualDelayMinutes = manualDelayMinutes,
+            delays = delays,
+            favoriteIds = favoriteIds,
+            pinnedSources = pinnedSources,
         )
         val grouped = groupByDelayAdjustedDay(
             entries = filtered,
@@ -416,7 +463,9 @@ class AiringScheduleScreenModel(
                 isLoading = false,
                 scheduleByDay = grouped,
                 allFilteredEntries = filtered,
-                libraryMatches = resolver.resolveAll(filtered),
+                libraryMatches = matches,
+                resolvedDelays = resolvedDelays,
+                activeDelayLabel = activeDelayLabel,
                 viewMode = schedulePrefs.viewMode().get(),
                 weekStartDate = weekStart,
                 weekEndDate = weekEnd,
@@ -652,6 +701,28 @@ class AiringScheduleScreenModel(
             binding = ScheduleManualMatchStore.encodeRequest(bindingRequest(entry, displayTitle)),
         )
 
+    private fun computeActiveDelayLabel(
+        uploadDelayEnabled: Boolean,
+        manualDelayMinutes: Long?,
+        delays: Map<String, Long>,
+        favoriteIds: Set<String>,
+        pinnedSources: Set<String>,
+    ): String? {
+        if (!uploadDelayEnabled) return null
+        if (manualDelayMinutes != null) {
+            val sign = if (manualDelayMinutes >= 0) "+" else ""
+            return "Delay ${sign}${manualDelayMinutes}m"
+        }
+        val effective = UploadDelayTracker.resolveEffectiveDelay(
+            manualDelayMinutes = null,
+            delays = delays,
+            favoriteSourceIds = favoriteIds,
+            pinnedSourceIds = pinnedSources,
+        ) ?: return null
+        val sign = if (effective >= 0) "+" else ""
+        return "Sync ${sign}${effective}m"
+    }
+
     private fun bindingRequest(entry: AiringScheduleEntry, displayTitle: String): ScheduleBindingRequest =
         ScheduleMatchKeys.bindingRequest(entry, displayTitle)
 
@@ -678,6 +749,10 @@ class AiringScheduleScreenModel(
         val notifySeriesMediaIds: Set<String> = emptySet(),
         /** Library / manual-pick match per schedule media id (see [ScheduleLibraryResolver]). */
         val libraryMatches: Map<Int, ScheduleLibraryMatch> = emptyMap(),
+        /** Resolved effective upload delay (minutes) per schedule media id. */
+        val resolvedDelays: Map<Int, Long> = emptyMap(),
+        /** Compact badge label when upload delay shifting is active (e.g. "Custom +60m"). */
+        val activeDelayLabel: String? = null,
         val onlyFavorites: Boolean = false,
         val hideAired: Boolean = false,
         val showAdult: Boolean = false,

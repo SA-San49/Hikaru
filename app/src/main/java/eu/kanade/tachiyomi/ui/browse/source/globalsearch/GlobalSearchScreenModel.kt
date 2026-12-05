@@ -5,11 +5,13 @@ import eu.kanade.tachiyomi.source.CatalogueSource
 class GlobalSearchScreenModel(
     initialQuery: String = "",
     initialExtensionFilter: String? = null,
+    private val preferredSourceIds: Set<String> = emptySet(),
 ) : SearchScreenModel(
     State(
         searchQuery = initialQuery,
     ),
 ) {
+    private var usePreferredSources: Boolean = preferredSourceIds.isNotEmpty()
 
     init {
         extensionFilter = initialExtensionFilter
@@ -22,8 +24,23 @@ class GlobalSearchScreenModel(
         }
     }
 
+    override fun setSourceFilter(filter: SourceFilter) {
+        if (usePreferredSources) {
+            usePreferredSources = false
+            invalidateLastSearch()
+        }
+        super.setSourceFilter(filter)
+    }
+
     override fun getEnabledSources(): List<CatalogueSource> {
-        return super.getEnabledSources()
+        val enabled = super.getEnabledSources()
+        if (usePreferredSources && preferredSourceIds.isNotEmpty()) {
+            val preferred = enabled.filter { "${it.id}" in preferredSourceIds }
+            if (preferred.isNotEmpty()) {
+                return preferred
+            }
+        }
+        return enabled
             .filter { state.value.actualSourceFilter != SourceFilter.PinnedOnly || "${it.id}" in pinnedSources }
     }
 }

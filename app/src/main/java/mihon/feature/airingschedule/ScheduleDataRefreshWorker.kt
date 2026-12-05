@@ -100,13 +100,16 @@ class ScheduleDataRefreshWorker(
 
         private fun Context.cacheFile() = java.io.File(filesDir, "schedule_cache.json")
 
-        fun schedule(context: Context, frequency: SchedulePreferences.AutoRefreshFrequency) {
+        fun schedule(
+            context: Context,
+            frequency: SchedulePreferences.AutoRefreshFrequency,
+            replaceExisting: Boolean = false,
+        ) {
             val days = frequency.toDays()
             val request = PeriodicWorkRequestBuilder<ScheduleDataRefreshWorker>(days, TimeUnit.DAYS)
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
-                        .setRequiresBatteryNotLow(true)
                         .build(),
                 )
                 // If a refresh attempt fails (e.g. transient network/rate-limit issue), WorkManager
@@ -115,8 +118,26 @@ class ScheduleDataRefreshWorker(
                 // self-heals well before the week is over.
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS)
                 .build()
+            val policy = if (replaceExisting) {
+                ExistingPeriodicWorkPolicy.UPDATE
+            } else {
+                ExistingPeriodicWorkPolicy.KEEP
+            }
             WorkManager.getInstance(context)
-                .enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
+                .enqueueUniquePeriodicWork(WORK_NAME, policy, request)
+        }
+
+        fun ensureScheduled(context: Context) {
+            val prefs = Injekt.get<SchedulePreferences>()
+            if (prefs.scheduleAutoRefreshEnabled().get()) {
+                schedule(
+                    context = context,
+                    frequency = prefs.scheduleAutoRefreshFrequency().get(),
+                    replaceExisting = false,
+                )
+            } else {
+                cancel(context)
+            }
         }
 
         fun refreshNow(context: Context) {

@@ -34,6 +34,11 @@ class GlobalSearchScreen(
      * overrides every automatic library title match.
      */
     private val scheduleBinding: String? = null,
+    /**
+     * Optional set of source IDs (e.g. Schedule's favorite sources) to scope the initial search to.
+     * The user can still tap the source filter pill to switch to All or Pinned sources at any time.
+     */
+    private val preferredSourceIds: Set<String> = emptySet(),
 ) : Screen() {
 
     @Composable
@@ -50,6 +55,7 @@ class GlobalSearchScreen(
             GlobalSearchScreenModel(
                 initialQuery = searchQuery,
                 initialExtensionFilter = extensionFilter,
+                preferredSourceIds = preferredSourceIds,
             )
         }
         val state by screenModel.state.collectAsState()

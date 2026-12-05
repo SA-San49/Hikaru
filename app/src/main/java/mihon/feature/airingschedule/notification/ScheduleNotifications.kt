@@ -96,11 +96,15 @@ object ScheduleNotifications {
         } else {
             null
         }
+        val pinnedSources = Injekt.get<eu.kanade.domain.source.service.SourcePreferences>()
+            .pinnedSources()
+            .get()
         return AiringAlertPolicy.effectiveDelayMinutes(
             uploadDelayEnabled = true,
             customDelayMinutes = custom,
             favoriteSourceIds = schedulePreferences.favoriteSourceIds().get(),
             learnedDelays = uploadDelayTracker.getDelays(),
+            pinnedSourceIds = pinnedSources,
         )
     }
 

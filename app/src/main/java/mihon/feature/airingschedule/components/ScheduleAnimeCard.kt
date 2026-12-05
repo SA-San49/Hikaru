@@ -1,48 +1,49 @@
 package mihon.feature.airingschedule.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
-import androidx.compose.material.icons.outlined.PlayCircle
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
-import kotlinx.coroutines.delay
 import mihon.feature.airingschedule.AiringScheduleEntry
 import mihon.feature.airingschedule.SchedulePreferences
 import mihon.feature.airingschedule.UploadDelayTracker
@@ -51,6 +52,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 private val timeFormatter12h = DateTimeFormatter.ofPattern("h:mm a")
+private val EpisodeOverlayScrim = Color(0xE6141418)
 
 @Composable
 fun ScheduleAnimeCard(
@@ -68,89 +70,126 @@ fun ScheduleAnimeCard(
     onToggleNotifyOnce: () -> Unit,
     onToggleNotifySeries: () -> Unit,
     currentTimeEpochSecond: Long = Instant.now().epochSecond,
+    resolvedDelayMinutes: Long? = null,
     modifier: Modifier = Modifier,
 ) {
     val zone = ZoneId.systemDefault()
     val displayTitle = remember(entry, titleLanguage) { entry.displayTitle(titleLanguage) }
-    val hasAired = entry.hasAired()
 
-    val officialAirTime = remember(entry.airingAt, zone) {
-        Instant.ofEpochSecond(entry.airingAt)
-            .atZone(zone)
-            .format(timeFormatter12h)
-    }
-
-    // A user-supplied custom delay (Refresh interval → Custom) overrides the auto-learned
-    // per-source delay when computing the expected upload time and countdown.
-    val effectiveDelay: Long? = remember(manualDelayMinutes, sourceDelays, favoriteSourceIds) {
-        manualDelayMinutes
-            ?: favoriteSourceIds.mapNotNull { sourceDelays[it] }.maxOrNull()
+    val effectiveDelay: Long? = resolvedDelayMinutes ?: remember(
+        manualDelayMinutes,
+        sourceDelays,
+        favoriteSourceIds,
+        pinnedSourceIds,
+    ) {
+        UploadDelayTracker.resolveEffectiveDelay(
+            manualDelayMinutes = manualDelayMinutes,
+            delays = sourceDelays,
+            favoriteSourceIds = favoriteSourceIds,
+            pinnedSourceIds = pinnedSourceIds,
+        )
     }
 
     val adjustedAiringAt = effectiveDelay?.let { UploadDelayTracker.adjustedAirTime(entry.airingAt, it) }
         ?: entry.airingAt
-
     val isAdjustedAired = adjustedAiringAt <= currentTimeEpochSecond
 
-    val expectedUploadTime: String? = effectiveDelay?.let {
-        remember(adjustedAiringAt, zone) {
-            Instant.ofEpochSecond(adjustedAiringAt).atZone(zone).format(timeFormatter12h)
-        }
+    val displayAirTime = remember(adjustedAiringAt, zone) {
+        Instant.ofEpochSecond(adjustedAiringAt)
+            .atZone(zone)
+            .format(timeFormatter12h)
     }
-
     val countdown = remember(adjustedAiringAt, currentTimeEpochSecond) {
         formatCountdown(adjustedAiringAt, currentTimeEpochSecond)
+    }
+    val isImminent = !isAdjustedAired && (adjustedAiringAt - currentTimeEpochSecond) in 1 until 3600L
+
+    val containerColor = if (isAdjustedAired) {
+        MaterialTheme.colorScheme.surfaceContainerLowest
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
+    val borderColor = if (isAdjustedAired) {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
     }
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .combinedClickable(
+                onClick = { onSearchClick(displayTitle) },
+                onLongClick = onLongClick?.let { cb -> { cb(displayTitle) } },
+            ),
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 1.dp,
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
     ) {
         Row(
             modifier = Modifier
-                .combinedClickable(
-                    onClick = { onSearchClick(displayTitle) },
-                    // Long-press re-picks which source anime this schedule entry opens.
-                    onLongClick = onLongClick?.let { { it(displayTitle) } },
-                )
-                .padding(12.dp),
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            ScheduleAnimeCover(
-                coverUrl = entry.coverImageUrl,
-                title = displayTitle,
-                isAdult = entry.isAdult,
-            )
+            if (isInLibrary) {
+                Box(
+                    modifier = Modifier
+                        .width(3.5.dp)
+                        .fillMaxHeight()
+                        .background(MaterialTheme.colorScheme.primary),
+                )
+            }
 
-            ScheduleAnimeInfo(
-                modifier = Modifier.weight(1f),
-                title = displayTitle,
-                hasAired = isAdjustedAired,
-                officialAirTime = officialAirTime,
-                countdown = countdown,
-                expectedUploadTime = expectedUploadTime,
-                episode = entry.episode,
-                totalEpisodes = entry.totalEpisodes,
-                format = entry.format,
-                averageScore = entry.averageScore,
-            )
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(
+                        start = if (isInLibrary) 10.dp else 12.dp,
+                        top = 11.dp,
+                        bottom = 11.dp,
+                        end = 8.dp,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ScheduleAnimeCover(
+                    coverUrl = entry.coverImageUrl,
+                    title = displayTitle,
+                    episode = entry.episode,
+                    isAdult = entry.isAdult,
+                )
 
-            Spacer(modifier = Modifier.width(2.dp))
+                Spacer(modifier = Modifier.width(12.dp))
 
-            ScheduleAnimeActions(
-                hasAired = hasAired,
-                isInLibrary = isInLibrary,
-                notifyState = notifyState,
-                onSearchClick = { onSearchClick(displayTitle) },
-                onAddToLibraryClick = { onAddToLibraryClick(displayTitle) },
-                onToggleNotifyOnce = onToggleNotifyOnce,
-                onToggleNotifySeries = onToggleNotifySeries,
-            )
+                ScheduleAnimeInfo(
+                    modifier = Modifier.weight(1f),
+                    title = displayTitle,
+                    hasAired = isAdjustedAired,
+                    isImminent = isImminent,
+                    displayAirTime = displayAirTime,
+                    delayMinutes = effectiveDelay?.takeIf { it != 0L },
+                    countdown = countdown,
+                    episode = entry.episode,
+                    totalEpisodes = entry.totalEpisodes,
+                    format = entry.format,
+                    averageScore = entry.averageScore,
+                    isInLibrary = isInLibrary,
+                )
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                ScheduleAnimeActions(
+                    hasAired = isAdjustedAired,
+                    isInLibrary = isInLibrary,
+                    notifyState = notifyState,
+                    onSearchClick = { onSearchClick(displayTitle) },
+                    onAddToLibraryClick = { onAddToLibraryClick(displayTitle) },
+                    onToggleNotifyOnce = onToggleNotifyOnce,
+                    onToggleNotifySeries = onToggleNotifySeries,
+                )
+            }
         }
     }
 }
@@ -159,28 +198,56 @@ fun ScheduleAnimeCard(
 private fun ScheduleAnimeCover(
     coverUrl: String?,
     title: String,
+    episode: Int,
     isAdult: Boolean,
 ) {
-    Box {
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = Modifier
+            .size(width = 68.dp, height = 98.dp)
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f), shape),
+    ) {
         AsyncImage(
             model = coverUrl,
             contentDescription = title,
             contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(width = 56.dp, height = 80.dp)
-                .clip(RoundedCornerShape(10.dp)),
+            modifier = Modifier.matchParentSize(),
         )
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(5.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(EpisodeOverlayScrim)
+                .padding(horizontal = 5.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = "EP $episode",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    letterSpacing = 0.3.sp,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
         if (isAdult) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .clip(RoundedCornerShape(bottomStart = 6.dp))
+                    .padding(5.dp)
+                    .clip(RoundedCornerShape(6.dp))
                     .background(MaterialTheme.colorScheme.error)
-                    .padding(horizontal = 3.dp, vertical = 1.dp),
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
             ) {
                 Text(
                     text = "18+",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                     color = MaterialTheme.colorScheme.onError,
                     fontWeight = FontWeight.Bold,
                 )
@@ -193,94 +260,126 @@ private fun ScheduleAnimeCover(
 private fun ScheduleAnimeInfo(
     title: String,
     hasAired: Boolean,
-    officialAirTime: String,
+    isImminent: Boolean,
+    displayAirTime: String,
+    delayMinutes: Long?,
     countdown: String?,
-    expectedUploadTime: String?,
     episode: Int,
     totalEpisodes: Int?,
     format: String?,
     averageScore: Int?,
+    isInLibrary: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-
-        AirTimeBadgeRow(
-            hasAired = hasAired,
-            officialAirTime = officialAirTime,
-            countdown = countdown,
-            expectedUploadTime = expectedUploadTime,
-            episode = episode,
-            totalEpisodes = totalEpisodes,
-        )
-
-        Spacer(modifier = Modifier.height(2.dp))
-
-        ScheduleAnimeMetaRow(format = format, averageScore = averageScore)
-    }
-}
-
-@Composable
-private fun AirTimeBadgeRow(
-    hasAired: Boolean,
-    officialAirTime: String,
-    countdown: String?,
-    // Kept for source compatibility with callers/settings that compute an estimated
-    // upload time; intentionally not rendered as its own badge anymore, since a 3rd
-    // badge crowded the row and squeezed the episode label into a vertical wrap.
-    expectedUploadTime: String?,
-    episode: Int,
-    totalEpisodes: Int?,
-) {
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Surface(
-            shape = RoundedCornerShape(6.dp),
-            color = if (hasAired) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+        // Tier 1: Air time + delay offset + crisp status chip
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                text = if (hasAired) "Aired ${expectedUploadTime ?: officialAirTime}" else expectedUploadTime ?: officialAirTime,
-                style = MaterialTheme.typography.labelSmall,
+                text = displayAirTime,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontFeatureSettings = "tnum",
+                ),
                 fontWeight = FontWeight.Bold,
-                color = if (hasAired) MaterialTheme.colorScheme.onTertiary else MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                color = if (hasAired) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+                maxLines = 1,
+                softWrap = false,
             )
-        }
 
-        if (!hasAired && countdown != null) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = MaterialTheme.colorScheme.errorContainer,
-            ) {
+            if (delayMinutes != null) {
+                val sign = if (delayMinutes > 0) "+" else ""
                 Text(
-                    text = "in $countdown",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    text = "${sign}${delayMinutes}m",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = MaterialTheme.colorScheme.secondary,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
                 )
+            }
+
+            if (hasAired) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                ) {
+                    Text(
+                        text = "AIRED",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            letterSpacing = 0.5.sp,
+                        ),
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            } else if (countdown != null) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (isImminent) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
+                ) {
+                    Text(
+                        text = "in $countdown",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 10.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        fontWeight = FontWeight.Bold,
+                        color = if (isImminent) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
 
-        val episodeText = if (totalEpisodes != null) "Ep $episode / $totalEpisodes" else "Ep $episode"
+        // Tier 2: Crisp editorial title
         Text(
-            text = episodeText,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(start = 2.dp),
+            text = title,
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontSize = 15.sp,
+                lineHeight = 20.sp,
+            ),
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            color = if (hasAired) {
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+        )
+
+        // Tier 3: Clean single-line metadata row
+        ScheduleAnimeMetaRow(
+            format = format,
+            episode = episode,
+            totalEpisodes = totalEpisodes,
+            averageScore = averageScore,
+            isInLibrary = isInLibrary,
         )
     }
 }
@@ -288,20 +387,32 @@ private fun AirTimeBadgeRow(
 @Composable
 private fun ScheduleAnimeMetaRow(
     format: String?,
+    episode: Int,
+    totalEpisodes: Int?,
     averageScore: Int?,
+    isInLibrary: Boolean,
 ) {
     Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        format?.let { fmt ->
+        val parts = buildList {
+            format?.let { add(it.replace("_", " ")) }
+            if (totalEpisodes != null) {
+                add("Ep $episode/$totalEpisodes")
+            }
+        }
+        if (parts.isNotEmpty()) {
             Text(
-                text = fmt.replace("_", " "),
-                style = MaterialTheme.typography.labelSmall,
+                text = parts.joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-
         averageScore?.let { score ->
             Row(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -315,10 +426,25 @@ private fun ScheduleAnimeMetaRow(
                 )
                 Text(
                     text = "${score / 10.0}",
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                    fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.tertiary,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
+        }
+        if (isInLibrary) {
+            Text(
+                text = "Library",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }
@@ -338,32 +464,46 @@ private fun ScheduleAnimeActions(
             indication = null,
             interactionSource = remember { MutableInteractionSource() },
         ) { },
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         FilledTonalIconButton(
             onClick = onSearchClick,
-            modifier = Modifier.size(36.dp),
+            modifier = Modifier.size(34.dp),
+            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = if (hasAired || isInLibrary) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                contentColor = if (hasAired || isInLibrary) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            ),
         ) {
             Icon(
-                imageVector = if (hasAired) Icons.Outlined.PlayCircle else Icons.Outlined.Search,
-                contentDescription = if (hasAired) "Watch / Find episode" else "Find in sources",
+                imageVector = if (hasAired || isInLibrary) Icons.Outlined.PlayArrow else Icons.Outlined.Search,
+                contentDescription = if (hasAired || isInLibrary) "Open / Watch episode" else "Find in sources",
                 modifier = Modifier.size(18.dp),
             )
         }
-
         IconButton(
             onClick = onAddToLibraryClick,
-            modifier = Modifier.size(36.dp),
+            modifier = Modifier.size(34.dp),
         ) {
             Icon(
                 imageVector = if (isInLibrary) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
                 contentDescription = if (isInLibrary) "Already in library" else "Add to library",
                 modifier = Modifier.size(18.dp),
-                tint = if (isInLibrary) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (isInLibrary) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
             )
         }
-
         EpisodeBell(
             state = notifyState,
             onTap = onToggleNotifyOnce,
@@ -372,11 +512,14 @@ private fun ScheduleAnimeActions(
     }
 }
 
-private fun formatCountdown(airingAtEpochSeconds: Long, nowSeconds: Long = System.currentTimeMillis() / 1000L): String? {
+private fun formatCountdown(
+    airingAtEpochSeconds: Long,
+    nowSeconds: Long = System.currentTimeMillis() / 1000L,
+): String? {
     val diff = airingAtEpochSeconds - nowSeconds
     if (diff <= 0) return null
     val hours = diff / 3600
-    val minutes = diff % 3600 / 60
+    val minutes = (diff % 3600) / 60
     return when {
         hours >= 24 -> {
             val days = hours / 24
@@ -384,6 +527,6 @@ private fun formatCountdown(airingAtEpochSeconds: Long, nowSeconds: Long = Syste
             if (remHours > 0) "${days}d ${remHours}h" else "${days}d"
         }
         hours > 0 -> "${hours}h ${minutes}m"
-        else -> "${minutes}m"
+        else -> "${minutes.coerceAtLeast(1)}m"
     }
 }

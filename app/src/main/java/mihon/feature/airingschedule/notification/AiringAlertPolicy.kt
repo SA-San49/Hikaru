@@ -40,9 +40,11 @@ object AiringAlertPolicy {
         customDelayMinutes: Long?,
         favoriteSourceIds: Set<String>,
         learnedDelays: Map<String, Long>,
+        pinnedSourceIds: Set<String> = emptySet(),
     ): Long? {
         if (!uploadDelayEnabled) return null
-        return customDelayMinutes ?: favoriteSourceIds.mapNotNull { learnedDelays[it] }.maxOrNull()
+        val targetSources = favoriteSourceIds.ifEmpty { pinnedSourceIds }
+        return customDelayMinutes ?: targetSources.mapNotNull { learnedDelays[it] }.maxOrNull()
     }
 
     /** Epoch second at which the alert should fire: the same moment the card countdown hits zero. */

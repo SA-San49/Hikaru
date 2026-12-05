@@ -20,7 +20,7 @@ class SourceFeedSyncStore(
 ) {
     fun readRecent(now: LocalDate = LocalDate.now(ZoneId.systemDefault())): List<SourceFeedObservation> {
         val directory = directory()
-        val observations = (0..1).flatMap { offset ->
+        val observations = (0 until RETENTION_DAYS).flatMap { offset ->
             readDay(directory, now.minusDays(offset.toLong()))
         }
         prune(directory, now)
@@ -33,8 +33,14 @@ class SourceFeedSyncStore(
             return
         }
         val directory = directory()
+        val existingByEventId = readRecent(now).associateBy { it.eventId }
+        val newOnly = observations.filterNot { it.eventId in existingByEventId }
+        if (newOnly.isEmpty()) {
+            prune(directory, now)
+            return
+        }
         val file = dayFile(directory, now)
-        val merged = (readFile(file) + observations)
+        val merged = (readFile(file) + newOnly)
             .distinctBy { it.eventId }
             .sortedBy { it.sourceUploadAt }
         directory.mkdirs()
@@ -58,9 +64,11 @@ class SourceFeedSyncStore(
         }.getOrDefault(emptyList())
 
     private fun prune(directory: File, now: LocalDate) {
+        val validNames = (0 until RETENTION_DAYS)
+            .mapTo(HashSet()) { offset -> dayFile(directory, now.minusDays(offset.toLong())).name }
         directory.listFiles()
             ?.filter { it.name.endsWith(FILE_SUFFIX) }
-            ?.filterNot { it.name == dayFile(directory, now).name || it.name == dayFile(directory, now.minusDays(1)).name }
+            ?.filterNot { it.name in validNames }
             ?.forEach { it.delete() }
     }
 
@@ -70,6 +78,7 @@ class SourceFeedSyncStore(
     companion object {
         private const val DIRECTORY_NAME = "source_feed_sync"
         private const val FILE_SUFFIX = ".json"
+        const val RETENTION_DAYS = 7
     }
 }
 

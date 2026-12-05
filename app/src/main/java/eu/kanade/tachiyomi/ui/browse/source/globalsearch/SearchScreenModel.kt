@@ -114,7 +114,11 @@ abstract class SearchScreenModel(
         mutableState.update { it.copy(searchQuery = query) }
     }
 
-    fun setSourceFilter(filter: SourceFilter) {
+    protected fun invalidateLastSearch() {
+        lastSourceFilter = null
+    }
+
+    open fun setSourceFilter(filter: SourceFilter) {
         mutableState.update { it.copy(sourceFilter = filter) }
         search()
     }
