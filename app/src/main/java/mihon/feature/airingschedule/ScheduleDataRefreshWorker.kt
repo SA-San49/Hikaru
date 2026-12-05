@@ -76,6 +76,25 @@ class ScheduleDataRefreshWorker(
                 includesAdult = includeAdult || result.activeSource == SchedulePreferences.ScheduleSource.ANILIST,
             )
 
+            // Also keep the current month's calendar disk cache warm so Monthly Calendar opens instantly.
+            val currentMonth = YearMonth.from(now)
+            runCatching {
+                val monthResult = repository.getMonthlySchedule(
+                    yearMonth = currentMonth,
+                    includeAdult = includeAdult,
+                    titleLanguage = titleLanguage,
+                    primarySource = primarySource,
+                )
+                writeMonthCache(
+                    context = context,
+                    yearMonth = currentMonth,
+                    entries = monthResult.entries,
+                    titleLanguage = titleLanguage,
+                    primarySource = primarySource,
+                    includesAdult = includeAdult || monthResult.activeSource == SchedulePreferences.ScheduleSource.ANILIST,
+                )
+            }
+
             val seriesIds = schedulePrefs.notifySeriesMediaIds().get()
             if (seriesIds.isNotEmpty()) {
                 val delayMinutes = ScheduleNotifications.currentDelayMinutes()

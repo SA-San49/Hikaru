@@ -1,49 +1,33 @@
 package mihon.feature.airingschedule
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.DateRange
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.ViewWeek
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
+import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -57,15 +41,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import cafe.adriel.voyager.core.model.rememberScreenModel
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
@@ -95,7 +74,6 @@ import uy.kohesive.injekt.api.get
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
-import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
@@ -133,9 +111,7 @@ data object AiringScheduleTab : Tab {
         val uiPreferences = remember { Injekt.get<UiPreferences>() }
         val bottomNavTabs by uiPreferences.bottomNavTabs().collectAsStatePref()
         val isTabInBottomBar = remember(bottomNavTabs) {
-            val visibleNavItems = bottomNavTabs
-                .mapNotNull { id -> NavItem.fromId(id) }
-                .filter { it.tab.isEnabled() }
+            val visibleNavItems = bottomNavTabs.mapNotNull { id -> NavItem.fromId(id) }.filter { it.tab.isEnabled() }
             visibleNavItems.any { it.tab::class == AiringScheduleTab::class }
         }
         val screenModel = rememberScreenModel { AiringScheduleScreenModel() }
@@ -148,24 +124,14 @@ data object AiringScheduleTab : Tab {
                     is AiringScheduleScreenModel.ScheduleTapAction.OpenAnime ->
                         navigator.push(AnimeScreen(action.animeId))
                     is AiringScheduleScreenModel.ScheduleTapAction.GlobalSearch ->
-                        navigator.push(
-                            GlobalSearchScreen(
-                                searchQuery = action.query,
-                                scheduleBinding = action.binding,
-                            ),
-                        )
+                        navigator.push(GlobalSearchScreen(searchQuery = action.query, scheduleBinding = action.binding))
                 }
             }
         }
-
+        // Long-press: always re-pick the anime for this entry from Global Search.
         val onEntryLongClick: (AiringScheduleEntry, String) -> Unit = { entry, title ->
             val action = screenModel.repickAction(entry, title)
-            navigator.push(
-                GlobalSearchScreen(
-                    searchQuery = action.query,
-                    scheduleBinding = action.binding,
-                ),
-            )
+            navigator.push(GlobalSearchScreen(searchQuery = action.query, scheduleBinding = action.binding))
         }
 
         var showFilterSheet by remember { mutableStateOf(false) }
@@ -176,9 +142,6 @@ data object AiringScheduleTab : Tab {
         LaunchedEffect(pagerState.currentPage) {
             screenModel.selectDay(orderedDays[pagerState.currentPage])
         }
-
-        val isMonthlyMode = state.viewMode == SchedulePreferences.ViewMode.MONTHLY
-        val isActiveViewLoading = if (isMonthlyMode) state.isMonthlyLoading else state.isLoading
 
         Scaffold(
             contentWindowInsets = WindowInsets(0),
@@ -200,71 +163,50 @@ data object AiringScheduleTab : Tab {
                                 text = stringResource(MR.strings.label_airing_schedule),
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
-                            val subtitleText = if (isMonthlyMode) {
-                                buildMonthLabel(state.selectedYearMonth)
-                            } else {
-                                buildWeekRangeLabel(state.weekStartDate, state.weekEndDate)
-                            }
-                            if (subtitleText.isNotEmpty()) {
+                            val weekRange = buildWeekRangeLabel(state.weekStartDate, state.weekEndDate)
+                            if (weekRange.isNotEmpty()) {
                                 Text(
-                                    text = subtitleText.uppercase(Locale.getDefault()),
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        letterSpacing = 0.8.sp,
-                                        fontFeatureSettings = "tnum",
-                                    ),
+                                    text = weekRange,
+                                    style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
                                 )
                             }
                         }
                     },
                     actions = {
-                        ScheduleViewToggle(
-                            viewMode = state.viewMode,
-                            onSelectMode = screenModel::setViewMode,
-                        )
-                        Spacer(modifier = Modifier.width(2.dp))
-                        IconButton(onClick = { showFilterSheet = true }) {
-                            Box {
-                                Icon(
-                                    imageVector = Icons.Outlined.FilterList,
-                                    contentDescription = stringResource(MR.strings.action_filter_schedule),
-                                    tint = if (state.hasActiveFilters) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                )
-                                if (state.hasActiveFilters) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .offset(x = 2.dp, y = (-2).dp)
-                                            .size(7.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.primary),
-                                    )
-                                }
-                            }
+                        IconButton(onClick = { screenModel.toggleViewMode() }) {
+                            Icon(
+                                imageVector = if (state.viewMode == SchedulePreferences.ViewMode.WEEKLY) {
+                                    Icons.Outlined.CalendarMonth
+                                } else {
+                                    Icons.Outlined.ViewWeek
+                                },
+                                contentDescription = if (state.viewMode == SchedulePreferences.ViewMode.WEEKLY) {
+                                    "Switch to monthly calendar view"
+                                } else {
+                                    "Switch to weekly schedule view"
+                                },
+                                tint = if (state.viewMode == SchedulePreferences.ViewMode.MONTHLY) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            )
                         }
-                        IconButton(
-                            onClick = { screenModel.refreshCurrentView() },
-                            enabled = !isActiveViewLoading,
-                        ) {
-                            if (isActiveViewLoading && (state.allFilteredEntries.isNotEmpty() || state.monthlyEntries.isNotEmpty())) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Outlined.Refresh,
-                                    contentDescription = stringResource(MR.strings.cd_refresh_schedule),
-                                )
-                            }
+                        IconButton(onClick = { showFilterSheet = true }) {
+                            Icon(
+                                imageVector = Icons.Outlined.FilterList,
+                                contentDescription = stringResource(MR.strings.action_filter_schedule),
+                                tint = if (state.hasActiveFilters) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            )
+                        }
+                        IconButton(onClick = { screenModel.refreshCurrentView() }) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = stringResource(MR.strings.cd_refresh_schedule))
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -274,14 +216,19 @@ data object AiringScheduleTab : Tab {
             },
         ) { paddingValues ->
             when {
-                isMonthlyMode -> {
+                state.viewMode == SchedulePreferences.ViewMode.MONTHLY -> {
                     ScheduleMonthView(
                         selectedYearMonth = state.selectedYearMonth,
-                        onSelectYearMonth = screenModel::selectMonth,
+                        onSelectYearMonth = { screenModel.selectMonth(it) },
                         entries = state.monthlyEntries,
                         isLoading = state.isMonthlyLoading,
                         error = state.monthlyError,
-                        onRetry = { screenModel.loadMonthSchedule(state.selectedYearMonth, forceRefresh = true) },
+                        onRetry = {
+                            screenModel.loadMonthSchedule(
+                                yearMonth = state.selectedYearMonth,
+                                forceRefresh = true,
+                            )
+                        },
                         titleLanguage = state.titleLanguage,
                         customDelayMinutes = state.customDelayMinutes,
                         libraryMatches = state.libraryMatches,
@@ -294,38 +241,34 @@ data object AiringScheduleTab : Tab {
                         modifier = Modifier.padding(paddingValues),
                     )
                 }
-                state.isLoading && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() ->
+                state.isLoading && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() -> {
                     LoadingScreen(modifier = Modifier.padding(paddingValues))
-                state.error != null && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() ->
+                }
+                state.error != null && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() -> {
                     ScheduleErrorContent(
                         error = state.error!!,
                         onRetry = { screenModel.loadSchedule(forceRefresh = true) },
                         modifier = Modifier.padding(paddingValues),
                     )
+                }
                 else -> Column(modifier = Modifier.padding(paddingValues)) {
-                    ScheduleDayStrip(
+                    ScheduleDayTabRow(
                         pagerState = pagerState,
                         weekStartDate = state.weekStartDate,
                         scheduleByDay = state.scheduleByDay,
-                        onDayClick = { index -> scope.launch { pagerState.animateScrollToPage(index) } },
+                        onTabClick = { index -> scope.launch { pagerState.animateScrollToPage(index) } },
                     )
                     HorizontalPager(
                         state = pagerState,
                         modifier = Modifier.fillMaxSize(),
                     ) { pageIndex ->
                         val day = orderedDays[pageIndex]
-                        val dayDate = state.weekStartDate?.plusDays(pageIndex.toLong())
-                        val entries = state.scheduleByDay[day].orEmpty()
+                        val entries = state.scheduleByDay[day] ?: emptyList()
                         ScheduleDayContent(
-                            day = day,
-                            dayDate = dayDate,
                             entries = entries,
                             titleLanguage = state.titleLanguage,
                             customDelayMinutes = state.customDelayMinutes,
                             libraryMatches = state.libraryMatches,
-                            onlyLibrary = state.onlyLibrary,
-                            activeDelayLabel = state.activeDelayLabel,
-                            onToggleOnlyLibrary = screenModel::setFilterOnlyLibrary,
                             onEntryClick = onEntryClick,
                             onEntryLongClick = onEntryLongClick,
                             notifyOnceMediaIds = state.notifyOnceMediaIds,
@@ -363,207 +306,71 @@ private fun buildWeekRangeLabel(start: LocalDate?, end: LocalDate?): String {
     return "${start.format(fmt)} – ${end.format(fmt)}"
 }
 
-private fun buildMonthLabel(yearMonth: YearMonth): String =
-    yearMonth.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault()))
-
 @Composable
-private fun ScheduleViewToggle(
-    viewMode: SchedulePreferences.ViewMode,
-    onSelectMode: (SchedulePreferences.ViewMode) -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ViewModeSegmentButton(
-                icon = Icons.Outlined.ViewWeek,
-                contentDescription = "Weekly view",
-                selected = viewMode == SchedulePreferences.ViewMode.WEEKLY,
-                onClick = { onSelectMode(SchedulePreferences.ViewMode.WEEKLY) },
-            )
-            ViewModeSegmentButton(
-                icon = Icons.Outlined.CalendarMonth,
-                contentDescription = "Monthly calendar view",
-                selected = viewMode == SchedulePreferences.ViewMode.MONTHLY,
-                onClick = { onSelectMode(SchedulePreferences.ViewMode.MONTHLY) },
-            )
-        }
-    }
-}
-
-@Composable
-private fun ViewModeSegmentButton(
-    icon: ImageVector,
-    contentDescription: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val containerColor by animateColorAsState(
-        targetValue = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
-        label = "segmentBg",
-    )
-    val contentColor by animateColorAsState(
-        targetValue = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-        label = "segmentFg",
-    )
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(9.dp))
-            .background(containerColor)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = contentColor,
-            modifier = Modifier.size(18.dp),
-        )
-    }
-}
-
-@Composable
-private fun ScheduleDayStrip(
+private fun ScheduleDayTabRow(
     pagerState: PagerState,
     weekStartDate: LocalDate?,
     scheduleByDay: Map<DayOfWeek, List<AiringScheduleEntry>>,
-    onDayClick: (Int) -> Unit,
+    onTabClick: (Int) -> Unit,
 ) {
-    val today = remember { LocalDate.now().dayOfWeek }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface),
+    val today = LocalDate.now().dayOfWeek
+    ScrollableTabRow(
+        selectedTabIndex = pagerState.currentPage,
+        containerColor = MaterialTheme.colorScheme.surface,
+        contentColor = MaterialTheme.colorScheme.primary,
+        edgePadding = 8.dp,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            orderedDays.forEachIndexed { index, day ->
-                val isSelected = pagerState.currentPage == index
-                val isToday = day == today
-                val dayDate = weekStartDate?.plusDays(index.toLong())
-                val count = scheduleByDay[day]?.size ?: 0
-                val dayShort = day.getDisplayName(TextStyle.SHORT, Locale.getDefault())
-                    .take(3)
-                    .uppercase(Locale.getDefault())
-
-                val tileBg by animateColorAsState(
-                    targetValue = when {
-                        isSelected -> MaterialTheme.colorScheme.primary
-                        isToday -> MaterialTheme.colorScheme.surfaceContainerHigh
-                        count > 0 -> MaterialTheme.colorScheme.surfaceContainerLow
-                        else -> Color.Transparent
-                    },
-                    label = "dayTileBg",
-                )
-                val primaryTextColor by animateColorAsState(
-                    targetValue = when {
-                        isSelected -> MaterialTheme.colorScheme.onPrimary
-                        isToday -> MaterialTheme.colorScheme.primary
-                        count > 0 -> MaterialTheme.colorScheme.onSurface
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                    },
-                    label = "dayTileFg",
-                )
-                val secondaryTextColor by animateColorAsState(
-                    targetValue = when {
-                        isSelected -> MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
-                        isToday -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    label = "dayTileSubFg",
-                )
-                val border = when {
-                    isSelected -> null
-                    isToday -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
-                    count > 0 -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-                    else -> null
-                }
-
-                Surface(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onDayClick(index) },
-                    shape = RoundedCornerShape(14.dp),
-                    color = tileBg,
-                    border = border,
-                ) {
+        orderedDays.forEachIndexed { index, day ->
+            val isToday = day == today
+            val dayDate = weekStartDate?.plusDays(orderedDays.indexOf(day).toLong())
+            val count = scheduleByDay[day]?.size ?: 0
+            val dayShort = day.getDisplayName(TextStyle.SHORT, Locale.getDefault())
+            Tab(
+                selected = pagerState.currentPage == index,
+                onClick = { onTabClick(index) },
+                text = {
                     Column(
-                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 2.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
                             text = dayShort,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.sp,
-                                letterSpacing = 0.5.sp,
-                            ),
-                            fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Medium,
-                            color = secondaryTextColor,
-                            maxLines = 1,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (isToday) FontWeight.ExtraBold else FontWeight.Normal,
+                            color = if (isToday && pagerState.currentPage != index) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
                         )
-                        Text(
-                            text = dayDate?.dayOfMonth?.toString() ?: "–",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontSize = 16.sp,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            fontWeight = if (isSelected || isToday) FontWeight.ExtraBold else FontWeight.SemiBold,
-                            color = primaryTextColor,
-                            maxLines = 1,
-                        )
+                        dayDate?.let { date ->
+                            Text(
+                                text = date.dayOfMonth.toString(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (count > 0) {
                             Text(
                                 text = "$count",
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 10.sp,
-                                    fontFeatureSettings = "tnum",
-                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isSelected) {
-                                    MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
-                                } else {
-                                    MaterialTheme.colorScheme.primary
-                                },
-                                maxLines = 1,
                             )
-                        } else {
-                            Spacer(modifier = Modifier.height(14.dp))
                         }
                     }
-                }
-            }
+                },
+            )
         }
-        HorizontalDivider(
-            thickness = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-        )
     }
 }
 
 @Composable
 private fun ScheduleDayContent(
-    day: DayOfWeek,
-    dayDate: LocalDate?,
     entries: List<AiringScheduleEntry>,
     titleLanguage: SchedulePreferences.TitleLanguage,
     customDelayMinutes: Long?,
     libraryMatches: Map<Int, ScheduleLibraryMatch>,
-    onlyLibrary: Boolean,
-    activeDelayLabel: String?,
-    onToggleOnlyLibrary: (Boolean) -> Unit,
     onEntryClick: (AiringScheduleEntry, String) -> Unit,
     onEntryLongClick: (AiringScheduleEntry, String) -> Unit,
     notifyOnceMediaIds: Set<String>,
@@ -571,6 +378,10 @@ private fun ScheduleDayContent(
     onToggleNotifyOnce: (AiringScheduleEntry) -> Unit,
     onToggleNotifySeries: (AiringScheduleEntry) -> Unit,
 ) {
+    if (entries.isEmpty()) {
+        EmptyScreen(stringRes = MR.strings.information_no_airing_today)
+        return
+    }
     var currentEpochSecond by remember { mutableStateOf(Instant.now().epochSecond) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -578,311 +389,35 @@ private fun ScheduleDayContent(
             currentEpochSecond = Instant.now().epochSecond
         }
     }
-
-    val sortedEntries = remember(entries, customDelayMinutes) {
-        entries.sortedBy { entry ->
-            customDelayMinutes?.let { SchedulePreferences.adjustedAirTime(entry.airingAt, it) } ?: entry.airingAt
-        }
-    }
-    val (airedEntries, upcomingEntries) = remember(sortedEntries, customDelayMinutes, currentEpochSecond) {
-        sortedEntries.partition { entry ->
-            val effectiveAirAt = customDelayMinutes?.let {
-                SchedulePreferences.adjustedAirTime(entry.airingAt, it)
-            } ?: entry.airingAt
-            effectiveAirAt <= currentEpochSecond
-        }
-    }
-
     val listState = rememberLazyListState()
     LazyColumn(
         state = listState,
-        contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
+        contentPadding = PaddingValues(vertical = 8.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        item(key = "day_overview_$day") {
-            ScheduleDaySummaryHeader(
-                day = day,
-                dayDate = dayDate,
-                totalCount = sortedEntries.size,
-                upcomingCount = upcomingEntries.size,
-                onlyLibrary = onlyLibrary,
-                activeDelayLabel = activeDelayLabel,
-                onToggleOnlyLibrary = onToggleOnlyLibrary,
+        items(items = entries, key = { it.scheduleId }) { entry ->
+            val mediaKey = entry.mediaId.toString()
+            val notifyState = when {
+                mediaKey in notifySeriesMediaIds -> BellNotifyState.SERIES
+                mediaKey in notifyOnceMediaIds -> BellNotifyState.ONCE
+                else -> BellNotifyState.NONE
+            }
+            val isInLibrary = libraryMatches[entry.mediaId]?.inLibrary == true
+            ScheduleAnimeCard(
+                entry = entry,
+                titleLanguage = titleLanguage,
+                customDelayMinutes = customDelayMinutes,
+                isInLibrary = isInLibrary,
+                notifyState = notifyState,
+                currentTimeEpochSecond = currentEpochSecond,
+                onSearchClick = { title -> onEntryClick(entry, title) },
+                onAddToLibraryClick = { title -> onEntryClick(entry, title) },
+                onLongClick = { title -> onEntryLongClick(entry, title) },
+                onToggleNotifyOnce = { onToggleNotifyOnce(entry) },
+                onToggleNotifySeries = { onToggleNotifySeries(entry) },
             )
         }
-
-        if (sortedEntries.isEmpty()) {
-            item(key = "empty_day_$day") {
-                Box(modifier = Modifier.fillParentMaxHeight(0.75f).fillMaxWidth()) {
-                    EmptyScreen(stringRes = MR.strings.information_no_airing_today)
-                }
-            }
-            return@LazyColumn
-        }
-
-        val showSectionHeaders = upcomingEntries.isNotEmpty() && airedEntries.isNotEmpty()
-
-        if (upcomingEntries.isNotEmpty()) {
-            if (showSectionHeaders) {
-                item(key = "section_upcoming") {
-                    ScheduleSectionHeader(
-                        label = "UP NEXT",
-                        count = upcomingEntries.size,
-                        accent = true,
-                    )
-                }
-            }
-            items(items = upcomingEntries, key = { "up_${it.scheduleId}" }) { entry ->
-                ScheduleEntryRow(
-                    entry = entry,
-                    titleLanguage = titleLanguage,
-                    customDelayMinutes = customDelayMinutes,
-                    libraryMatches = libraryMatches,
-                    notifyOnceMediaIds = notifyOnceMediaIds,
-                    notifySeriesMediaIds = notifySeriesMediaIds,
-                    currentEpochSecond = currentEpochSecond,
-                    onEntryClick = onEntryClick,
-                    onEntryLongClick = onEntryLongClick,
-                    onToggleNotifyOnce = onToggleNotifyOnce,
-                    onToggleNotifySeries = onToggleNotifySeries,
-                )
-            }
-        }
-
-        if (airedEntries.isNotEmpty()) {
-            if (showSectionHeaders) {
-                item(key = "section_aired") {
-                    ScheduleSectionHeader(
-                        label = "AIRED EARLIER",
-                        count = airedEntries.size,
-                        accent = false,
-                    )
-                }
-            }
-            items(items = airedEntries, key = { "aired_${it.scheduleId}" }) { entry ->
-                ScheduleEntryRow(
-                    entry = entry,
-                    titleLanguage = titleLanguage,
-                    customDelayMinutes = customDelayMinutes,
-                    libraryMatches = libraryMatches,
-                    notifyOnceMediaIds = notifyOnceMediaIds,
-                    notifySeriesMediaIds = notifySeriesMediaIds,
-                    currentEpochSecond = currentEpochSecond,
-                    onEntryClick = onEntryClick,
-                    onEntryLongClick = onEntryLongClick,
-                    onToggleNotifyOnce = onToggleNotifyOnce,
-                    onToggleNotifySeries = onToggleNotifySeries,
-                )
-            }
-        }
     }
-}
-
-@Composable
-private fun ScheduleDaySummaryHeader(
-    day: DayOfWeek,
-    dayDate: LocalDate?,
-    totalCount: Int,
-    upcomingCount: Int,
-    onlyLibrary: Boolean,
-    activeDelayLabel: String?,
-    onToggleOnlyLibrary: (Boolean) -> Unit,
-) {
-    val dateLabel = remember(day, dayDate) {
-        val dayName = day.getDisplayName(TextStyle.FULL, Locale.getDefault())
-        if (dayDate != null) {
-            "$dayName, ${dayDate.format(DateTimeFormatter.ofPattern("MMM d"))}"
-        } else {
-            dayName
-        }
-    }
-    val subline = when {
-        totalCount == 0 -> "No releases scheduled"
-        upcomingCount == 0 -> "$totalCount ${if (totalCount == 1) "episode" else "episodes"} · All aired"
-        upcomingCount == totalCount -> "$totalCount upcoming ${if (totalCount == 1) "episode" else "episodes"}"
-        else -> "$totalCount episodes · $upcomingCount up next"
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(
-            modifier = Modifier.weight(1f).padding(end = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = dateLabel,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = subline,
-                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-            )
-        }
-
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (activeDelayLabel != null) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Schedule,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Text(
-                            text = activeDelayLabel,
-                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onToggleOnlyLibrary(!onlyLibrary) },
-                shape = RoundedCornerShape(10.dp),
-                color = if (onlyLibrary) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerHigh
-                },
-                border = if (onlyLibrary) {
-                    BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
-                } else {
-                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                },
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = if (onlyLibrary) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
-                        contentDescription = null,
-                        tint = if (onlyLibrary) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = "Library",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (onlyLibrary) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ScheduleSectionHeader(
-    label: String,
-    count: Int,
-    accent: Boolean,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(
-                letterSpacing = 1.sp,
-                fontSize = 11.sp,
-            ),
-            fontWeight = FontWeight.Bold,
-            color = if (accent) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-        )
-        Text(
-            text = "$count",
-            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        HorizontalDivider(
-            modifier = Modifier.weight(1f),
-            thickness = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-        )
-    }
-}
-
-@Composable
-private fun ScheduleEntryRow(
-    entry: AiringScheduleEntry,
-    titleLanguage: SchedulePreferences.TitleLanguage,
-    customDelayMinutes: Long?,
-    libraryMatches: Map<Int, ScheduleLibraryMatch>,
-    notifyOnceMediaIds: Set<String>,
-    notifySeriesMediaIds: Set<String>,
-    currentEpochSecond: Long,
-    onEntryClick: (AiringScheduleEntry, String) -> Unit,
-    onEntryLongClick: (AiringScheduleEntry, String) -> Unit,
-    onToggleNotifyOnce: (AiringScheduleEntry) -> Unit,
-    onToggleNotifySeries: (AiringScheduleEntry) -> Unit,
-) {
-    val mediaKey = entry.mediaId.toString()
-    val notifyState = when {
-        mediaKey in notifySeriesMediaIds -> BellNotifyState.SERIES
-        mediaKey in notifyOnceMediaIds -> BellNotifyState.ONCE
-        else -> BellNotifyState.NONE
-    }
-    val isInLibrary = libraryMatches[entry.mediaId]?.inLibrary == true
-    ScheduleAnimeCard(
-        entry = entry,
-        titleLanguage = titleLanguage,
-        customDelayMinutes = customDelayMinutes,
-        isInLibrary = isInLibrary,
-        notifyState = notifyState,
-        currentTimeEpochSecond = currentEpochSecond,
-        onSearchClick = { title -> onEntryClick(entry, title) },
-        onAddToLibraryClick = { title -> onEntryClick(entry, title) },
-        onLongClick = { title -> onEntryLongClick(entry, title) },
-        onToggleNotifyOnce = { onToggleNotifyOnce(entry) },
-        onToggleNotifySeries = { onToggleNotifySeries(entry) },
-    )
 }
 
 @Composable
@@ -895,42 +430,30 @@ private fun ScheduleErrorContent(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp),
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.fillMaxWidth().padding(32.dp),
         ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(24.dp),
-            ) {
-                Text(
-                    text = stringResource(MR.strings.schedule_error_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
+            Text(
+                text = stringResource(MR.strings.schedule_error_title),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = error,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            FilledTonalButton(onClick = onRetry) {
+                Icon(
+                    imageVector = Icons.Outlined.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.padding(end = 6.dp),
                 )
-                Text(
-                    text = error,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                FilledTonalButton(onClick = onRetry) {
-                    Icon(
-                        imageVector = Icons.Outlined.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.padding(end = 6.dp).size(18.dp),
-                    )
-                    Text(stringResource(MR.strings.action_retry))
-                }
+                Text(stringResource(MR.strings.action_retry))
             }
         }
     }
