@@ -284,6 +284,12 @@ object SettingsScheduleScreen : SearchableSettings {
                         title = "Show 18+ anime",
                         subtitle = "Include adult-only (18+) anime in both weekly and monthly schedules",
                     ),
+                    Preference.PreferenceItem.SwitchPreference(
+                        pref = schedulePreferences.adaptivePosterResolution(),
+                        title = "Adaptive Poster Resolution",
+                        subtitle = "Resamples schedule posters with Lanczos filtering to match " +
+                            "their on-screen card size cleanly and caches the result",
+                    ),
                 ),
             ),
             Preference.PreferenceGroup(

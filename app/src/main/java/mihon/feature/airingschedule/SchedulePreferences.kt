@@ -64,6 +64,11 @@ class SchedulePreferences(
         false,
     )
 
+    fun adaptivePosterResolution() = preferenceStore.getBoolean(
+        "schedule_adaptive_poster_resolution",
+        true,
+    )
+
     /**
      * User-entered custom upload delay in minutes (stored as a string for EditTextPreference).
      * 0 means official air time (no shift); positive values mean later; negative values mean early.

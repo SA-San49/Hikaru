@@ -34,11 +34,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.size.Precision
+import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
 import mihon.feature.airingschedule.AiringScheduleEntry
 import mihon.feature.airingschedule.SchedulePreferences
 import java.time.Instant
@@ -54,6 +60,7 @@ fun ScheduleAnimeCard(
     titleLanguage: SchedulePreferences.TitleLanguage,
     customDelayMinutes: Long?,
     isInLibrary: Boolean,
+    adaptivePosterResolution: Boolean = true,
     notifyState: BellNotifyState,
     onSearchClick: (String) -> Unit,
     onAddToLibraryClick: (String) -> Unit,
@@ -110,6 +117,7 @@ fun ScheduleAnimeCard(
                 coverUrl = entry.coverImageUrl,
                 title = displayTitle,
                 isAdult = entry.isAdult,
+                adaptivePosterResolution = adaptivePosterResolution,
             )
 
             ScheduleAnimeInfo(
@@ -145,12 +153,30 @@ private fun ScheduleAnimeCover(
     coverUrl: String?,
     title: String,
     isAdult: Boolean,
+    adaptivePosterResolution: Boolean,
 ) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val targetWidthPx = remember(density) { with(density) { 56.dp.roundToPx() }.coerceAtLeast(1) }
+    val targetHeightPx = remember(density) { with(density) { 80.dp.roundToPx() }.coerceAtLeast(1) }
+    val imageModel = remember(coverUrl, adaptivePosterResolution, targetWidthPx, targetHeightPx, context) {
+        if (coverUrl != null && adaptivePosterResolution) {
+            ImageRequest.Builder(context)
+                .data(AdaptivePosterRequest(coverUrl, targetWidthPx, targetHeightPx))
+                .size(targetWidthPx, targetHeightPx)
+                .precision(Precision.EXACT)
+                .build()
+        } else {
+            coverUrl
+        }
+    }
+
     Box {
         AsyncImage(
-            model = coverUrl,
+            model = imageModel,
             contentDescription = title,
             contentScale = ContentScale.Crop,
+            filterQuality = if (adaptivePosterResolution) FilterQuality.High else FilterQuality.Low,
             modifier = Modifier
                 .size(width = 56.dp, height = 80.dp)
                 .clip(RoundedCornerShape(10.dp)),

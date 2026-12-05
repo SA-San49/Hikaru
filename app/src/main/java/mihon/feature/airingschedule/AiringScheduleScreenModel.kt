@@ -115,6 +115,7 @@ class AiringScheduleScreenModel(
                 schedulePrefs.scheduleLastAutoRefresh().changes(),
                 schedulePrefs.notifyOnceMediaIds().changes(),
                 schedulePrefs.notifySeriesMediaIds().changes(),
+                schedulePrefs.adaptivePosterResolution().changes(),
             ) { _ -> Unit }.collectLatest {
                 withIOContext { runCatching { ScheduleNotifications.rearmAll(application) } }
                 val titleLanguage = schedulePrefs.titleLanguage().get()
@@ -606,6 +607,7 @@ class AiringScheduleScreenModel(
                 activeDelayLabel = activeDelayLabel,
                 onlyLibrary = onlyLibrary,
                 showAdult = showAdult,
+                adaptivePosterResolution = schedulePrefs.adaptivePosterResolution().get(),
                 notifyOnceMediaIds = schedulePrefs.notifyOnceMediaIds().get(),
                 notifySeriesMediaIds = schedulePrefs.notifySeriesMediaIds().get(),
             )
@@ -645,6 +647,7 @@ class AiringScheduleScreenModel(
                 customDelayMinutes = customDelayMinutes,
                 onlyLibrary = onlyLibrary,
                 showAdult = showAdult,
+                adaptivePosterResolution = schedulePrefs.adaptivePosterResolution().get(),
                 notifyOnceMediaIds = schedulePrefs.notifyOnceMediaIds().get(),
                 notifySeriesMediaIds = schedulePrefs.notifySeriesMediaIds().get(),
             )
@@ -875,6 +878,7 @@ class AiringScheduleScreenModel(
         val onlyLibrary: Boolean = false,
         val hideAired: Boolean = false,
         val showAdult: Boolean = false,
+        val adaptivePosterResolution: Boolean = true,
         val selectedFormats: Set<String> = emptySet(),
     ) {
         val hasActiveFilters: Boolean
