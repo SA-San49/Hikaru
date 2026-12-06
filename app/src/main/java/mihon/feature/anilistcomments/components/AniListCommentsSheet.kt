@@ -144,7 +144,7 @@ fun AniListCommentsSheet(
         if (!uiState.isLoggedIn) {
             LockedAniListCommentsContent(
                 onSignInClick = onSignInClick,
-                onDismiss = callbacks.onDismiss,
+                onDismiss = onDismiss,
             )
         } else {
             val callbacks = SheetUiCallbacks(
@@ -155,7 +155,7 @@ fun AniListCommentsSheet(
                 onOpenFilter = { showFilterDialog = true },
                 onOpenGuidelines = { showGuidelinesDialog = true },
                 onOpenImage = { showImageDialog = true },
-                onDismiss = callbacks.onDismiss,
+                onDismiss = onDismiss,
             )
             UnlockedAniListCommentsContent(
                 uiState = uiState,
