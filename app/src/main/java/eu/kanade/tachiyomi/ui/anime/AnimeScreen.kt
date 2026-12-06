@@ -77,6 +77,12 @@ import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.setting.SettingsScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import eu.kanade.tachiyomi.util.system.copyToClipboard
+import mihon.feature.anilistcomments.components.AniListCommentsSheet
+import mihon.feature.anilistcomments.CommentEpisodeOption
+import kotlinx.collections.immutable.toImmutableList
+import eu.kanade.tachiyomi.util.system.openInBrowser
+import eu.kanade.tachiyomi.data.track.anilist.AnilistApi
+import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.launch
@@ -165,6 +171,8 @@ class AnimeScreen(
         val vibrantColor = vibrantColors[successState.anime.id] ?: successState.anime.asAnimeCover().vibrantCoverColor
 
         DynamicTachiyomiTheme(colorSeed = vibrantColor) {
+            var showCommentsSheet by remember { mutableStateOf(false) }
+
             AnimeScreen(
                 state = successState,
                 snackbarHostState = screenModel.snackbarHostState,
@@ -269,7 +277,53 @@ class AnimeScreen(
                 // AY -->
                 onSeasonClicked = { navigator.push(AnimeScreen(it.anime.id)) },
                 // <-- AY
+                onCommentsClicked = { showCommentsSheet = true },
+            )
+
+            if (showCommentsSheet) {
+                val trackedAniListId = remember(successState.trackItems) {
+                    successState.trackItems
+                        .firstOrNull { it.tracker.id == TrackerManager.ANILIST }
+                        ?.track
+                        ?.remoteId
+                        ?.toInt()
+                        ?.takeIf { it > 0 }
+                }
+                val commentEpisodes = remember(successState.episodes) {
+                    successState.episodes
+                        .asSequence()
+                        .filter { it.episode.episodeNumber > 0f }
+                        .sortedBy { it.episode.episodeNumber }
+                        .distinctBy { it.episode.episodeNumber.toInt() }
+                        .map { item ->
+                            CommentEpisodeOption(
+                                number = item.episode.episodeNumber.toInt(),
+                                title = item.episode.name,
+                            )
+                        }
+                        .toList()
+                        .toImmutableList()
+                }
+                val currentEpisodeNumber = remember(successState.episodes) {
+                    val nextUnseen = successState.episodes
+                        .asSequence()
+                        .filter { !it.episode.seen && it.episode.episodeNumber > 0f }
+                        .minByOrNull { it.episode.episodeNumber }
+                    nextUnseen?.episode?.episodeNumber?.toInt()
+                        ?: commentEpisodes.lastOrNull()?.number
+                }
+                AniListCommentsSheet(
+                    animeId = successState.anime.id,
+                    animeTitle = successState.anime.title,
+                    trackedAniListId = trackedAniListId,
+                    currentEpisodeNumber = currentEpisodeNumber,
+                    episodes = commentEpisodes,
+                    onSignInClick = {
+                        context.openInBrowser(AnilistApi.authUrl(), forceDefaultBrowser = true)
+                    },
+                    onDismiss = { showCommentsSheet = false },
                 )
+            }
             var showScanlatorsDialog by remember { mutableStateOf(false) }
 
             if (showScanlatorsDialog) {

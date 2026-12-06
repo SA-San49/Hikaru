@@ -56,6 +56,8 @@ class AnilistApi(val client: OkHttpClient, interceptor: AnilistInterceptor) {
 
     fun newPublicCall(request: okhttp3.Request) = rateLimitedClient.newCall(request)
 
+    fun newAuthCall(request: okhttp3.Request) = authClient.newCall(request)
+
     suspend fun addLibAnime(track: Track): Track {
         return withIOContext {
             val query = """

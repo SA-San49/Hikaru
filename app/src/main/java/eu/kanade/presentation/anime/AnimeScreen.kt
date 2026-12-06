@@ -5,7 +5,9 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Comment
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -61,6 +64,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.offset
@@ -137,7 +141,6 @@ import tachiyomi.presentation.core.components.ListGroupHeader
 import tachiyomi.presentation.core.components.SkeletonAnimeCard
 import tachiyomi.presentation.core.components.TwoPanelBox
 import tachiyomi.presentation.core.components.VerticalFastScroller
-import tachiyomi.presentation.core.components.material.ExtendedFloatingActionButton
 import tachiyomi.presentation.core.components.material.PullRefresh
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.i18n.stringResource
@@ -205,6 +208,7 @@ fun AnimeScreen(
     // AY -->
     onSeasonClicked: (tachiyomi.domain.anime.model.SeasonAnime) -> Unit,
     // <-- AY
+    onCommentsClicked: () -> Unit = {},
 ) {
     val sourcePreferences: SourcePreferences by injectLazy()
     val context = LocalContext.current
@@ -257,6 +261,7 @@ fun AnimeScreen(
             // AY -->
             onSeasonClicked = onSeasonClicked,
             // <-- AY
+            onCommentsClicked = onCommentsClicked,
             onShareClicked = onShareClicked,
             onDownloadActionClicked = onDownloadActionClicked,
             onEditCategoryClicked = onEditCategoryClicked,
@@ -315,6 +320,7 @@ fun AnimeScreen(
             // AY -->
             onSeasonClicked = onSeasonClicked,
             // <-- AY
+            onCommentsClicked = onCommentsClicked,
             onShareClicked = onShareClicked,
             onDownloadActionClicked = onDownloadActionClicked,
             onEditCategoryClicked = onEditCategoryClicked,
@@ -411,6 +417,7 @@ private fun AnimeScreenSmallImpl(
     // AY -->
     onSeasonClicked: (tachiyomi.domain.anime.model.SeasonAnime) -> Unit,
     // <-- AY
+    onCommentsClicked: () -> Unit = {},
     combinedItems: List<tachiyomi.domain.anime.model.Anime>,
     onCastClick: (Credit) -> Unit,
 ) {
@@ -496,9 +503,10 @@ private fun AnimeScreenSmallImpl(
                 .background(MaterialTheme.colorScheme.background),
         ) {
             val scaffoldInsets = WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
-            val isFABVisible = remember(state.anime.fetchType, episodes, isAnySelected) {
-                state.anime.fetchType != FetchType.Seasons && !isAnySelected && episodes.fastAny { !it.episode.seen }
+            val showPlayAction = remember(state.anime.fetchType, episodes) {
+                state.anime.fetchType != FetchType.Seasons && episodes.fastAny { !it.episode.seen }
             }
+            val isFABVisible = remember(isAnySelected) { !isAnySelected }
             Scaffold(
                 hazeEnabled = false,
                 contentWindowInsets = scaffoldInsets,
@@ -514,6 +522,8 @@ private fun AnimeScreenSmallImpl(
                         }
                         DraggableAnimeFAB(
                             isWatching = isWatching,
+                            showPlayAction = showPlayAction,
+                            onCommentsClicked = onCommentsClicked,
                             onContinueWatching = { onContinueWatching(null) },
                             shouldExpand = episodeListState.shouldExpandFAB(),
                         )
@@ -926,6 +936,7 @@ fun AnimeScreenLargeImpl(
     // AY -->
     onSeasonClicked: (tachiyomi.domain.anime.model.SeasonAnime) -> Unit,
     // <-- AY
+    onCommentsClicked: () -> Unit = {},
     combinedItems: List<tachiyomi.domain.anime.model.Anime>,
     onCastClick: (Credit) -> Unit,
 ) {
@@ -1000,9 +1011,10 @@ fun AnimeScreenLargeImpl(
                 .background(MaterialTheme.colorScheme.background),
         ) {
             val scaffoldInsets = WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
-            val isFABVisible = remember(state.anime.fetchType, episodes, isAnySelected) {
-                state.anime.fetchType != FetchType.Seasons && !isAnySelected && episodes.fastAny { !it.episode.seen }
+            val showPlayAction = remember(state.anime.fetchType, episodes) {
+                state.anime.fetchType != FetchType.Seasons && episodes.fastAny { !it.episode.seen }
             }
+            val isFABVisible = remember(isAnySelected) { !isAnySelected }
             Scaffold(
                 hazeEnabled = false,
                 contentWindowInsets = scaffoldInsets,
@@ -1018,6 +1030,8 @@ fun AnimeScreenLargeImpl(
                         }
                         DraggableAnimeFAB(
                             isWatching = isWatching,
+                            showPlayAction = showPlayAction,
+                            onCommentsClicked = onCommentsClicked,
                             onContinueWatching = { onContinueWatching(null) },
                             shouldExpand = episodeListState.shouldExpandFAB(),
                         )
@@ -1736,6 +1750,8 @@ private fun SeasonSelector(
 @Composable
 private fun DraggableAnimeFAB(
     isWatching: Boolean,
+    showPlayAction: Boolean,
+    onCommentsClicked: () -> Unit,
     onContinueWatching: () -> Unit,
     shouldExpand: Boolean,
 ) {
@@ -1748,7 +1764,6 @@ private fun DraggableAnimeFAB(
     var dragOffset by remember { mutableStateOf(0f) }
     var isDragging by remember { mutableStateOf(false) }
     var isInitialized by remember { mutableStateOf(false) }
-
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val paddingPx = remember { with(density) { 16.dp.toPx() } }
@@ -1769,26 +1784,27 @@ private fun DraggableAnimeFAB(
     val animatedOffset by animateFloatAsState(
         targetValue = targetOffset + dragOffset,
         animationSpec = if (!isInitialized || isDragging) snap() else spring(stiffness = Spring.StiffnessMediumLow),
-        label = "FAB Position"
+        label = "FAB Position",
     )
+
+    val outerShape = RoundedCornerShape(22.dp)
+    val innerShape = RoundedCornerShape(16.dp)
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .onSizeChanged { containerWidth = it.width.toFloat() }
             .padding(horizontal = 16.dp),
-        contentAlignment = Alignment.BottomStart
+        contentAlignment = Alignment.BottomStart,
     ) {
-        ExtendedFloatingActionButton(
+        Surface(
+            shape = outerShape,
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            shadowElevation = 6.dp,
+            tonalElevation = 4.dp,
             modifier = Modifier
                 .onSizeChanged { fabWidth = it.width.toFloat() }
                 .offset { IntOffset(x = animatedOffset.roundToInt(), y = 0) }
-                .tvFocusHighlight(
-                    shape = RoundedCornerShape(16.dp),
-                    focusedScale = 1.08f,
-                    borderWidth = 3.dp,
-                    focusedBackgroundAlpha = 0.2f,
-                )
                 .pointerInput(isFabOnLeft, containerWidth, fabWidth) {
                     detectHorizontalDragGestures(
                         onDragStart = {
@@ -1816,18 +1832,83 @@ private fun DraggableAnimeFAB(
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
                             dragOffset += dragAmount
-                        }
+                        },
                     )
                 },
-            text = {
-                Text(text = stringResource(if (isWatching) MR.strings.action_resume else MR.strings.action_start))
-            },
-            icon = {
-                Icon(imageVector = Icons.Filled.PlayArrow, contentDescription = null)
-            },
-            onClick = { onContinueWatching() },
-            expanded = shouldExpand,
-        )
+        ) {
+            Row(
+                modifier = Modifier.padding(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .tvFocusHighlight(
+                            shape = innerShape,
+                            focusedScale = 1.06f,
+                            borderWidth = 3.dp,
+                            focusedBackgroundAlpha = 0.2f,
+                        )
+                        .clip(innerShape)
+                        .clickable(onClick = onCommentsClicked),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Comment,
+                        contentDescription = "Comments",
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+
+                if (showPlayAction) {
+                    Surface(
+                        shape = innerShape,
+                        color = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier
+                            .tvFocusHighlight(
+                                shape = innerShape,
+                                focusedScale = 1.06f,
+                                borderWidth = 3.dp,
+                                focusedBackgroundAlpha = 0.2f,
+                            )
+                            .clip(innerShape)
+                            .clickable(onClick = onContinueWatching),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .height(48.dp)
+                                .padding(horizontal = if (shouldExpand) 16.dp else 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = stringResource(
+                                    if (isWatching) MR.strings.action_resume else MR.strings.action_start,
+                                ),
+                            )
+                            AnimatedVisibility(
+                                visible = shouldExpand,
+                                enter = fadeIn() + expandHorizontally(),
+                                exit = fadeOut() + shrinkHorizontally(),
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = stringResource(
+                                            if (isWatching) MR.strings.action_resume else MR.strings.action_start,
+                                        ),
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
