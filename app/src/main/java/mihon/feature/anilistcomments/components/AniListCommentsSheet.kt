@@ -31,7 +31,6 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -54,7 +53,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
+import mihon.feature.anilistcomments.AniListCommentsSessionStore
 import mihon.feature.anilistcomments.AniListCommentsStateHolder
 import mihon.feature.anilistcomments.AniListCommentsUiState
 import mihon.feature.anilistcomments.AniListForumThread
@@ -75,9 +74,10 @@ import mihon.feature.anilistcomments.CommentItemAction
 import mihon.feature.anilistcomments.ComposerAction
 import mihon.feature.anilistcomments.DiscoveryAction
 import mihon.feature.anilistcomments.GifPickerAction
-import mihon.feature.anilistcomments.MediaMatchAction
 import mihon.feature.anilistcomments.ThreadDiscoveryMode
 import mihon.feature.anilistcomments.ThreadDiscoveryState
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 
 private val SheetHorizontalPadding = 16.dp
 private val SmallGap = 6.dp
@@ -91,12 +91,20 @@ private val LockIconSize = 42.dp
 private val SmallIconSize = 16.dp
 private val ChipIconSize = 16.dp
 private val BorderThin = 1.dp
-private val DividerAlpha = 0.25f
-private val BorderAlpha = 0.45f
+private const val DIVIDER_ALPHA = 0.25f
+private const val BORDER_ALPHA = 0.45f
 private const val SHEET_HEIGHT_FRACTION = 0.92f
 private const val LOCKED_HEIGHT_FRACTION = 0.56f
 private const val STATUS_NOTICE_DURATION_MS = 2800L
 private const val ACTIVE_FILTER_GOLD_HEX = 0xFFE5B84BL
+
+private data class SheetUiCallbacks(
+    val onToggleInlineSearch: () -> Unit,
+    val onOpenFilter: () -> Unit,
+    val onOpenGuidelines: () -> Unit,
+    val onOpenImage: () -> Unit,
+    val onDismiss: () -> Unit,
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -110,16 +118,22 @@ fun AniListCommentsSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val scope = rememberCoroutineScope()
-    val stateHolder = remember(animeId, trackedAniListId) {
-        AniListCommentsStateHolder(
-            scope = scope,
+    val sessionStore = remember { Injekt.get<AniListCommentsSessionStore>() }
+    val stateHolder = remember(animeId) {
+        sessionStore.getOrCreate(
             animeId = animeId,
             animeTitle = animeTitle,
             trackedAniListId = trackedAniListId,
             currentEpisodeNumber = currentEpisodeNumber,
         )
     }
+    LaunchedEffect(trackedAniListId, currentEpisodeNumber) {
+        stateHolder.updateScreenContext(
+            newTrackedAniListId = trackedAniListId,
+            newEpisodeNumber = currentEpisodeNumber,
+        )
+    }
+
     val uiState by stateHolder.state.collectAsState()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -177,14 +191,6 @@ fun AniListCommentsSheet(
                 showFilterDialog = false
                 stateHolder.applyFilter(updated)
             },
-        )
-    }
-
-    if (uiState.mediaMatch.isOpen) {
-        MatchAniListEntryDialog(
-            dialogState = uiState.mediaMatch,
-            activeMediaId = uiState.discovery.matchedMedia?.mediaId,
-            onAction = stateHolder::onMediaMatchAction,
         )
     }
 
@@ -272,14 +278,6 @@ private fun LockedAniListCommentsContent(
     }
 }
 
-private data class SheetUiCallbacks(
-    val onToggleInlineSearch: () -> Unit,
-    val onOpenFilter: () -> Unit,
-    val onOpenGuidelines: () -> Unit,
-    val onOpenImage: () -> Unit,
-    val onDismiss: () -> Unit,
-)
-
 @Composable
 private fun UnlockedAniListCommentsContent(
     uiState: AniListCommentsUiState,
@@ -339,10 +337,9 @@ private fun UnlockedAniListCommentsContent(
             onSelectMode = { mode -> stateHolder.onDiscoveryAction(DiscoveryAction.SelectMode(mode)) },
         )
 
-        EntrySelectorBar(
+        ReadOnlyEntryBar(
             discovery = uiState.discovery,
             fallbackTitle = animeTitle,
-            onOpenMatchDialog = { stateHolder.onMediaMatchAction(MediaMatchAction.Open) },
             onToggleThreadPicker = {
                 stateHolder.onDiscoveryAction(DiscoveryAction.TogglePicker(!uiState.discovery.showThreadPicker))
             },
@@ -368,7 +365,7 @@ private fun UnlockedAniListCommentsContent(
         }
 
         HorizontalDivider(
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = DividerAlpha),
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = DIVIDER_ALPHA),
             modifier = Modifier.padding(top = SmallGap),
         )
 
@@ -390,8 +387,13 @@ private fun UnlockedAniListCommentsContent(
         }
 
         val activeThread = uiState.discovery.activeThread
-        if (!uiState.discovery.showThreadPicker && activeThread != null) {
-            if (activeThread.stats.isLocked) {
+        val canLazyStartHikaru = uiState.discovery.mode == ThreadDiscoveryMode.HIKARU &&
+            activeThread == null &&
+            uiState.discovery.matchedMedia != null &&
+            !uiState.discovery.isLoadingThreads
+
+        if (!uiState.discovery.showThreadPicker && (activeThread != null || canLazyStartHikaru)) {
+            if (activeThread != null && activeThread.stats.isLocked) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier.fillMaxWidth(),
@@ -417,6 +419,7 @@ private fun UnlockedAniListCommentsContent(
                     onOpenGifPicker = {
                         stateHolder.onGifPickerAction(GifPickerAction.Open)
                     },
+                    isStartingNewThread = canLazyStartHikaru,
                 )
             }
         }
@@ -541,17 +544,18 @@ private fun DiscoveryModeRow(
 }
 
 @Composable
-private fun EntrySelectorBar(
+private fun ReadOnlyEntryBar(
     discovery: ThreadDiscoveryState,
     fallbackTitle: String,
-    onOpenMatchDialog: () -> Unit,
     onToggleThreadPicker: () -> Unit,
 ) {
     val label = when {
-        discovery.mode == ThreadDiscoveryMode.GLOBAL_SEARCH && discovery.activeThread != null && !discovery.showThreadPicker ->
-            discovery.activeThread.title
-        discovery.mode == ThreadDiscoveryMode.FAMOUS_DISCUSSIONS && discovery.activeThread != null && !discovery.showThreadPicker ->
-            discovery.activeThread.title
+        discovery.mode == ThreadDiscoveryMode.GLOBAL_SEARCH &&
+            discovery.activeThread != null &&
+            !discovery.showThreadPicker -> discovery.activeThread.title
+        discovery.mode == ThreadDiscoveryMode.FAMOUS_DISCUSSIONS &&
+            discovery.activeThread != null &&
+            !discovery.showThreadPicker -> discovery.activeThread.title
         else -> discovery.matchedMedia?.bestTitle ?: fallbackTitle
     }
 
@@ -566,36 +570,21 @@ private fun EntrySelectorBar(
             shape = RoundedCornerShape(EntryPillCorner),
             border = BorderStroke(
                 BorderThin,
-                MaterialTheme.colorScheme.outline.copy(alpha = BorderAlpha),
+                MaterialTheme.colorScheme.outline.copy(alpha = BORDER_ALPHA),
             ),
             color = MaterialTheme.colorScheme.surfaceContainer,
-            modifier = Modifier
-                .weight(1f)
-                .clip(RoundedCornerShape(EntryPillCorner))
-                .clickable(onClick = onOpenMatchDialog),
+            modifier = Modifier.weight(1f),
         ) {
-            Row(
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = LargeGap, vertical = MediumGap),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(modifier = Modifier.width(MediumGap))
-                Icon(
-                    imageVector = Icons.Outlined.Tune,
-                    contentDescription = "Match AniList entry",
-                    modifier = Modifier.size(SmallIconSize),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            )
         }
 
         if (discovery.mode != ThreadDiscoveryMode.HIKARU && !discovery.showThreadPicker) {
@@ -792,6 +781,13 @@ private fun CommentsListPane(
                 onRetry = onRetry,
             )
         }
+        uiState.discovery.activeThread == null && uiState.discovery.mode == ThreadDiscoveryMode.HIKARU -> {
+            CommentsEmptyOrError(
+                message = "No 光 Hikaru discussion yet.\nSend the first comment below to start the shared thread for everyone!",
+                showRetry = false,
+                onRetry = onRetry,
+            )
+        }
         uiState.comments.visibleComments.isEmpty() -> {
             val emptyMessage = if (uiState.filter.hasActiveFilterOrCustomSort) {
                 "No comments match the active filter or search."
@@ -814,7 +810,7 @@ private fun CommentsListPane(
                         onAction = onCommentAction,
                     )
                     HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = DividerAlpha),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = DIVIDER_ALPHA),
                     )
                 }
                 if (uiState.comments.hasMore) {

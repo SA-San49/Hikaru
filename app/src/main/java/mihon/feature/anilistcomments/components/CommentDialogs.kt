@@ -49,7 +49,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
@@ -57,25 +56,18 @@ import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableSet
 import mihon.feature.anilistcomments.AniListCommentsRepository
-import mihon.feature.anilistcomments.AniListMatchedMedia
 import mihon.feature.anilistcomments.CommentContentParser
 import mihon.feature.anilistcomments.CommentEpisodeOption
 import mihon.feature.anilistcomments.CommentFilterState
 import mihon.feature.anilistcomments.CommentSortMode
 import mihon.feature.anilistcomments.GifPickerAction
 import mihon.feature.anilistcomments.GifPickerDialogState
-import mihon.feature.anilistcomments.MediaMatchAction
-import mihon.feature.anilistcomments.MediaMatchDialogState
 
 private val DialogSectionGap = 12.dp
 private val SmallGap = 6.dp
 private val MediumGap = 8.dp
 private val EpisodeListMaxHeight = 200.dp
 private val EpisodeRowPadding = 4.dp
-private val MatchListMaxHeight = 260.dp
-private val MatchCoverWidth = 42.dp
-private val MatchCoverHeight = 60.dp
-private val CoverCornerRadius = 6.dp
 private val GifGridMaxHeight = 250.dp
 private val GifCardCornerRadius = 8.dp
 private val ImagePreviewMaxHeight = 140.dp
@@ -286,144 +278,6 @@ fun FilterSortCommentsDialog(
             }
         },
     )
-}
-
-@Composable
-fun MatchAniListEntryDialog(
-    dialogState: MediaMatchDialogState,
-    activeMediaId: Int?,
-    onAction: (MediaMatchAction) -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = { onAction(MediaMatchAction.Close) },
-        title = { Text("Match AniList Entry") },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(DialogSectionGap),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(MediumGap),
-                ) {
-                    OutlinedTextField(
-                        value = dialogState.query,
-                        onValueChange = { onAction(MediaMatchAction.UpdateQuery(it)) },
-                        singleLine = true,
-                        placeholder = { Text("Search AniList anime...") },
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        onClick = { onAction(MediaMatchAction.Search) },
-                        enabled = !dialogState.isSearching && dialogState.query.isNotBlank(),
-                    ) {
-                        Text("Find")
-                    }
-                }
-
-                when {
-                    dialogState.isSearching -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = DialogSectionGap),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            CircularProgressIndicator()
-                        }
-                    }
-                    dialogState.results.isEmpty() -> {
-                        Text(
-                            text = "No matching anime found on AniList.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    else -> {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = MatchListMaxHeight),
-                            verticalArrangement = Arrangement.spacedBy(MediumGap),
-                        ) {
-                            items(dialogState.results, key = { it.mediaId }) { media ->
-                                MediaMatchRow(
-                                    media = media,
-                                    isSelected = media.mediaId == activeMediaId,
-                                    onClick = { onAction(MediaMatchAction.Select(media)) },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onAction(MediaMatchAction.Close) }) {
-                Text("Close")
-            }
-        },
-    )
-}
-
-@Composable
-private fun MediaMatchRow(
-    media: AniListMatchedMedia,
-    isSelected: Boolean,
-    onClick: () -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(GifCardCornerRadius),
-        color = if (isSelected) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(GifCardCornerRadius))
-            .clickable(onClick = onClick),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(MediumGap),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AsyncImage(
-                model = media.coverUrl,
-                contentDescription = media.bestTitle,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .width(MatchCoverWidth)
-                    .height(MatchCoverHeight)
-                    .clip(RoundedCornerShape(CoverCornerRadius))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
-            )
-            Spacer(modifier = Modifier.width(DialogSectionGap))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = media.bestTitle,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val metaText = buildString {
-                    append("AniList #${media.mediaId}")
-                    if (media.episodes != null && media.episodes > 0) {
-                        append(" · ${media.episodes} eps")
-                    }
-                }
-                Text(
-                    text = metaText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
 }
 
 @Composable

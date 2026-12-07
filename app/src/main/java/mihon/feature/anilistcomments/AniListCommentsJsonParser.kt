@@ -58,6 +58,10 @@ object AniListCommentsJsonParser {
         if (title.isBlank()) return null
         val userObj = obj.objValue("user")
         val author = parseAuthor(userObj)
+        val mediaIds = obj.arrayValue("mediaCategories")
+            ?.mapNotNull { element -> (element as? JsonObject)?.intValue("id") }
+            ?.toImmutableList()
+            ?: persistentListOf()
         val stats = AniListThreadStats(
             replyCount = obj.intValue("replyCount") ?: 0,
             viewCount = obj.intValue("viewCount") ?: 0,
@@ -75,6 +79,7 @@ object AniListCommentsJsonParser {
             repliedAt = obj.longValue("repliedAt"),
             siteUrl = obj.stringValue("siteUrl"),
             author = author,
+            mediaCategoryIds = mediaIds,
         )
     }
 

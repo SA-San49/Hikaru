@@ -94,6 +94,7 @@ fun CommentComposerBar(
     onOpenImageDialog: () -> Unit,
     onOpenGifPicker: () -> Unit,
     modifier: Modifier = Modifier,
+    isStartingNewThread: Boolean = false,
 ) {
     var showEmojiRow by remember { mutableStateOf(false) }
     var showMentionRow by remember { mutableStateOf(false) }
@@ -210,6 +211,7 @@ fun CommentComposerBar(
                                 val placeholder = when {
                                     composer.editingComment != null -> "Edit comment..."
                                     composer.replyingTo != null -> "Reply..."
+                                    isStartingNewThread -> "Start the 光 Hikaru discussion..."
                                     else -> "Add comment..."
                                 }
                                 Text(

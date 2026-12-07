@@ -30,6 +30,11 @@ import tachiyomi.core.common.util.lang.withIOContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
+data class HikaruThreadLookupResult(
+    val thread: AniListForumThread?,
+    val cachedIdWasStale: Boolean,
+)
+
 class AniListCommentsRepository(
     private val trackerManager: TrackerManager = Injekt.get(),
 ) {
@@ -53,68 +58,169 @@ class AniListCommentsRepository(
         AniListCommentsJsonParser.parseMedia(data["Media"] as? JsonObject)
     }
 
-    suspend fun searchMedia(query: String, perPage: Int = DEFAULT_MEDIA_SEARCH_LIMIT): ImmutableList<AniListMatchedMedia> =
-        withIOContext {
-            val cleaned = query.trim()
-            if (cleaned.isEmpty()) return@withIOContext emptyList<AniListMatchedMedia>().toImmutableList()
-            val variables = buildJsonObject {
-                put("search", cleaned)
-                put("perPage", perPage)
-            }
-            val data = executeGraphQl(query = SEARCH_MEDIA_QUERY, variables = variables)
-            val page = data["Page"] as? JsonObject
-            val mediaArray = page?.get("media")?.jsonArray
-            mediaArray
-                ?.mapNotNull { element -> AniListCommentsJsonParser.parseMedia(element as? JsonObject) }
-                ?.toImmutableList()
-                ?: emptyList<AniListMatchedMedia>().toImmutableList()
+    suspend fun findBestMediaMatch(animeTitle: String): AniListMatchedMedia? = withIOContext {
+        val cleaned = animeTitle.trim()
+        if (cleaned.isEmpty()) return@withIOContext null
+        val variables = buildJsonObject {
+            put("search", cleaned)
+            put("perPage", DEFAULT_MEDIA_SEARCH_LIMIT)
         }
+        val data = executeGraphQl(query = SEARCH_MEDIA_QUERY, variables = variables)
+        val page = data["Page"] as? JsonObject
+        val mediaArray = page?.get("media")?.jsonArray
+        val candidates = mediaArray
+            ?.mapNotNull { element -> AniListCommentsJsonParser.parseMedia(element as? JsonObject) }
+            .orEmpty()
+        AniListMediaMatcher.selectBestMedia(cleaned, candidates)
+    }
 
     /**
-     * Resolves the shared Hikaru thread using formula:
-     * `[Anime Title] | 光 Hikaru [AniList Media ID]`.
-     * Searches AniList first; if none exists, creates the shared thread automatically so every
-     * Hikaru user lands on and participates in the exact same thread.
+     * Direct `Thread(id: $threadId)` lookup.
+     * Returns `null` ONLY when AniList confirms the thread does not exist (HTTP 404 / Not Found),
+     * while rethrowing transient network/rate-limit errors so cached thread IDs are never wiped
+     * when offline.
      */
-    suspend fun findOrCreateHikaruThread(
+    suspend fun getThreadById(threadId: Int): AniListForumThread? = withIOContext {
+        if (threadId <= 0) return@withIOContext null
+        val variables = buildJsonObject { put("id", threadId) }
+        val payload = buildJsonObject {
+            put("query", THREAD_BY_ID_QUERY)
+            put("variables", variables)
+        }
+        val request = POST(
+            url = ANILIST_GRAPHQL_URL,
+            body = payload.toString().toRequestBody(jsonMime),
+        )
+        val response = trackerManager.aniList.api.newAuthCall(request).await()
+        response.use { res ->
+            val rawBody = res.body.string()
+            if (res.code == HTTP_NOT_FOUND) return@withIOContext null
+            if (res.code == HTTP_TOO_MANY_REQUESTS) {
+                error("AniList rate limit reached. Please wait a moment and retry.")
+            }
+            if (res.code == HTTP_UNAUTHORIZED) {
+                error("Your AniList session expired. Please sign in again.")
+            }
+            val root = json.parseToJsonElement(rawBody).jsonObject
+            val errors = root["errors"]?.jsonArray
+            val isNotFound = errors?.any { err ->
+                val obj = err.jsonObject
+                obj["status"]?.jsonPrimitive?.intOrNull == HTTP_NOT_FOUND ||
+                    obj["message"]?.jsonPrimitive?.contentOrNull
+                        ?.contains("Not Found", ignoreCase = true) == true
+            } == true
+            if (isNotFound) return@withIOContext null
+            if (errors != null && errors.isNotEmpty()) {
+                val msg = errors.firstOrNull()
+                    ?.jsonObject
+                    ?.get("message")
+                    ?.jsonPrimitive
+                    ?.contentOrNull
+                    ?: "AniList returned an error"
+                error(msg)
+            }
+            if (!res.isSuccessful) {
+                error("AniList request failed (HTTP ${res.code})")
+            }
+            val data = root["data"] as? JsonObject ?: return@withIOContext null
+            AniListCommentsJsonParser.parseThread(data["Thread"] as? JsonObject)
+        }
+    }
+
+    /**
+     * Read-only 4-pass deterministic discovery for `[Anime Title] | 光 Hikaru [AniList Media ID]`.
+     * NEVER calls `SaveThread` so merely opening Comments never creates empty threads on AniList.
+     *
+     * Pass 1: Verify `cachedThreadId` directly via `Thread(id)`.
+     * Pass 2: Pure ASCII search (`Hikaru <mediaId>` & `<mediaId>`, never sending CJK `光`).
+     * Pass 3: Full paginated scan on `mediaCategoryId` sorted ascending by `ID` (`perPage = 50`).
+     * Pass 4: Deterministic canonical winner (unlocked first, then oldest/lowest thread ID).
+     */
+    suspend fun findHikaruThread(
+        media: AniListMatchedMedia,
+        cachedThreadId: Int?,
+    ): HikaruThreadLookupResult = withIOContext {
+        var cachedWasStale = false
+
+        if (cachedThreadId != null && cachedThreadId > 0) {
+            val cached = getThreadById(cachedThreadId)
+            val isValidMatch = cached != null &&
+                HikaruThreadFormula.matchesHikaruThread(cached.title, media.mediaId) &&
+                (cached.mediaCategoryIds.isEmpty() || media.mediaId in cached.mediaCategoryIds)
+            if (isValidMatch) {
+                return@withIOContext HikaruThreadLookupResult(
+                    thread = cached,
+                    cachedIdWasStale = false,
+                )
+            }
+            cachedWasStale = true
+        }
+
+        val candidates = mutableListOf<AniListForumThread>()
+
+        // Pass 2: Pure ASCII search tokens (CJK '光' breaks AniList's search tokenizer and returns 0)
+        for (query in HikaruThreadFormula.buildAsciiSearchQueries(media.mediaId)) {
+            val scoped = queryThreads(
+                mediaCategoryId = media.mediaId,
+                search = query,
+                page = 1,
+                perPage = HIKARU_SEARCH_PER_PAGE,
+                sort = listOf("ID"),
+            )
+            candidates += scoped.items
+        }
+        for (query in HikaruThreadFormula.buildAsciiSearchQueries(media.mediaId)) {
+            val global = queryThreads(
+                mediaCategoryId = null,
+                search = query,
+                page = 1,
+                perPage = HIKARU_SEARCH_PER_PAGE,
+                sort = listOf("ID"),
+            )
+            candidates += global.items
+        }
+
+        // Pass 3: Authoritative paginated scan on mediaCategoryId sorted oldest-first (ID asc).
+        // Completely immune to AniList search indexing lag and relevance ordering.
+        var page = 1
+        var hasNext = true
+        while (hasNext && page <= MAX_MEDIA_SCAN_PAGES) {
+            val pageResult = queryThreads(
+                mediaCategoryId = media.mediaId,
+                search = null,
+                page = page,
+                perPage = MEDIA_SCAN_PER_PAGE,
+                sort = listOf("ID"),
+            )
+            candidates += pageResult.items
+            val foundUnlockedOldest = pageResult.items.any { thread ->
+                !thread.stats.isLocked &&
+                    HikaruThreadFormula.matchesHikaruThread(thread.title, media.mediaId)
+            }
+            if (foundUnlockedOldest) break
+            hasNext = pageResult.hasNextPage
+            page += 1
+        }
+
+        val winner = HikaruThreadFormula.pickCanonicalThread(candidates, media.mediaId)
+        HikaruThreadLookupResult(
+            thread = winner,
+            cachedIdWasStale = cachedWasStale,
+        )
+    }
+
+    /**
+     * Lazy thread creation invoked ONLY when sending the very first comment if no shared thread
+     * exists. Runs an authoritative re-scan first to guarantee another user did not create it in
+     * the meantime, preventing duplicates across devices.
+     */
+    suspend fun ensureHikaruThreadForPost(
         media: AniListMatchedMedia,
         fallbackAnimeTitle: String,
+        cachedThreadId: Int?,
     ): AniListForumThread = withIOContext {
-        val searchToken = HikaruThreadFormula.buildSearchToken(media.mediaId)
-
-        val scopedMatches = queryThreads(
-            mediaCategoryId = media.mediaId,
-            search = searchToken,
-            page = 1,
-            perPage = HIKARU_SEARCH_PER_PAGE,
-            sort = listOf("REPLIED_AT_DESC"),
-        )
-        scopedMatches.items.firstOrNull { thread ->
-            HikaruThreadFormula.matchesHikaruThread(thread.title, media.mediaId)
-        }?.let { return@withIOContext it }
-
-        val globalMatches = queryThreads(
-            mediaCategoryId = null,
-            search = searchToken,
-            page = 1,
-            perPage = HIKARU_SEARCH_PER_PAGE,
-            sort = listOf("REPLIED_AT_DESC"),
-        )
-        globalMatches.items.firstOrNull { thread ->
-            HikaruThreadFormula.matchesHikaruThread(thread.title, media.mediaId)
-        }?.let { return@withIOContext it }
-
-        val recentMediaThreads = queryThreads(
-            mediaCategoryId = media.mediaId,
-            search = null,
-            page = 1,
-            perPage = DEFAULT_THREADS_PER_PAGE,
-            sort = listOf("CREATED_AT_DESC"),
-        )
-        recentMediaThreads.items.firstOrNull { thread ->
-            HikaruThreadFormula.matchesHikaruThread(thread.title, media.mediaId)
-        }?.let { return@withIOContext it }
-
+        val recheck = findHikaruThread(media = media, cachedThreadId = cachedThreadId)
+        recheck.thread?.let { return@withIOContext it }
         val displayTitle = media.bestTitle.ifBlank { fallbackAnimeTitle }
         createHikaruThread(mediaId = media.mediaId, animeTitle = displayTitle)
     }
@@ -393,10 +499,13 @@ class AniListCommentsRepository(
         private const val COMMENTS_PER_PAGE = 25
         private const val MAX_ANILIST_COMMENT_PAGE = 200
         private const val DEFAULT_THREADS_PER_PAGE = 20
-        private const val HIKARU_SEARCH_PER_PAGE = 10
-        private const val DEFAULT_MEDIA_SEARCH_LIMIT = 15
+        private const val HIKARU_SEARCH_PER_PAGE = 25
+        private const val MEDIA_SCAN_PER_PAGE = 50
+        private const val MAX_MEDIA_SCAN_PAGES = 10
+        private const val DEFAULT_MEDIA_SEARCH_LIMIT = 10
         private const val DEFAULT_GIF_FETCH_COUNT = 6
         private const val HTTP_UNAUTHORIZED = 401
+        private const val HTTP_NOT_FOUND = 404
         private const val HTTP_TOO_MANY_REQUESTS = 429
 
         private val nonAlphaRegex = Regex("[^a-z]")
@@ -471,6 +580,36 @@ class AniListCommentsRepository(
             }
         """
 
+        private const val THREAD_BY_ID_QUERY = """
+            query(${"$"}id: Int!) {
+                Thread(id: ${"$"}id) {
+                    id
+                    title
+                    body(asHtml: false)
+                    replyCount
+                    viewCount
+                    likeCount
+                    isLiked
+                    isLocked
+                    isSticky
+                    createdAt
+                    repliedAt
+                    siteUrl
+                    mediaCategories {
+                        id
+                    }
+                    user {
+                        id
+                        name
+                        avatar {
+                            large
+                            medium
+                        }
+                    }
+                }
+            }
+        """
+
         private const val THREADS_QUERY = """
             query(
                 ${"$"}page: Int!,
@@ -501,6 +640,9 @@ class AniListCommentsRepository(
                         createdAt
                         repliedAt
                         siteUrl
+                        mediaCategories {
+                            id
+                        }
                         user {
                             id
                             name
@@ -539,6 +681,9 @@ class AniListCommentsRepository(
                     createdAt
                     repliedAt
                     siteUrl
+                    mediaCategories {
+                        id
+                    }
                     user {
                         id
                         name

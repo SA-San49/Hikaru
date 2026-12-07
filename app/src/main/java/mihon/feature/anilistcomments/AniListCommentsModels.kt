@@ -72,6 +72,7 @@ data class AniListForumThread(
     val repliedAt: Long?,
     val siteUrl: String?,
     val author: AniListCommentAuthor,
+    val mediaCategoryIds: ImmutableList<Int> = persistentListOf(),
 )
 
 @Immutable
@@ -156,17 +157,25 @@ sealed interface CommentSegment {
 }
 
 /**
- * Canonical thread title formula shared by every Hikaru user so everyone lands on and posts to
- * the exact same AniList discussion thread:
+ * Canonical thread title formula shared by every Hikaru user so everyone converges on the exact
+ * same AniList discussion thread:
  * `[Anime Title] | 光 Hikaru [AniList Media ID]` (e.g. `Solo Leveling | 光 Hikaru 151807`).
+ *
+ * IMPORTANT: AniList's `threads(search: ...)` backend fails tokenization on the CJK character `光`,
+ * returning 0 results. Therefore search queries MUST use pure ASCII tokens (`Hikaru <mediaId>` and
+ * `<mediaId>`), backed by a full paginated `mediaCategoryId` scan sorted ascending by `ID`.
  */
 object HikaruThreadFormula {
     const val BRAND_MARKER = "光 Hikaru"
+    const val ASCII_SEARCH_PREFIX = "Hikaru"
     private const val MAX_THREAD_TITLE_LENGTH = 115
     private const val MIN_TITLE_PREFIX_LENGTH = 12
     private val whitespaceRegex = Regex("\\s+")
 
-    fun buildSearchToken(mediaId: Int): String = "$BRAND_MARKER $mediaId"
+    fun buildAsciiSearchQueries(mediaId: Int): List<String> = listOf(
+        "$ASCII_SEARCH_PREFIX $mediaId",
+        mediaId.toString(),
+    )
 
     fun buildThreadTitle(animeTitle: String, mediaId: Int): String {
         val suffix = " | $BRAND_MARKER $mediaId"
@@ -180,18 +189,127 @@ object HikaruThreadFormula {
         return "$trimmedTitle$suffix"
     }
 
+    /**
+     * Checks exact formula membership with numeric boundaries around [mediaId] so `1518` never
+     * falsely matches `151807`. Matches both `| 光 Hikaru <mediaId>` and ASCII `Hikaru <mediaId>`.
+     */
     fun matchesHikaruThread(threadTitle: String, mediaId: Int): Boolean {
         val normalized = threadTitle.replace(whitespaceRegex, " ").trim()
-        val exactSuffix = "| $BRAND_MARKER $mediaId"
-        val markerToken = "$BRAND_MARKER $mediaId"
-        return normalized.endsWith(exactSuffix, ignoreCase = true) ||
-            normalized.contains(markerToken, ignoreCase = true)
+        val escapedId = Regex.escape(mediaId.toString())
+        val formulaRegex = Regex(
+            "(?:^|\\|\\s*)(?:${Regex.escape("光")}\\s+)?$ASCII_SEARCH_PREFIX\\s+$escapedId(?=\\D|$)",
+            RegexOption.IGNORE_CASE,
+        )
+        val tokenRegex = Regex(
+            "(?:${Regex.escape("光")}\\s+)?$ASCII_SEARCH_PREFIX\\s+$escapedId(?=\\D|$)",
+            RegexOption.IGNORE_CASE,
+        )
+        return formulaRegex.containsMatchIn(normalized) || tokenRegex.containsMatchIn(normalized)
     }
+
+    /**
+     * Deterministically selects one canonical thread across all devices so users never split
+     * across duplicate threads: prefers unlocked threads first, then always the lowest/oldest
+     * AniList thread ID.
+     */
+    fun pickCanonicalThread(
+        candidates: List<AniListForumThread>,
+        mediaId: Int,
+    ): AniListForumThread? = candidates
+        .asSequence()
+        .filter { matchesHikaruThread(it.title, mediaId) }
+        .filter { it.mediaCategoryIds.isEmpty() || mediaId in it.mediaCategoryIds }
+        .distinctBy { it.id }
+        .sortedWith(
+            compareBy<AniListForumThread> { it.stats.isLocked }
+                .thenBy { it.id },
+        )
+        .firstOrNull()
 
     fun buildInitialThreadBody(animeTitle: String, mediaId: Int): String {
         val cleaned = animeTitle.replace(whitespaceRegex, " ").trim().ifBlank { "this anime" }
         return "Community discussion thread for **$cleaned** (AniList ID: $mediaId) created via **光 Hikaru**.\n\n" +
             "Please tag spoilers using `~!spoiler!~` and keep the conversation respectful!"
+    }
+}
+
+/**
+ * Deterministic scorer for matching local anime titles to AniList entries when no tracker ID
+ * is linked, avoiding flaky single-result popularity shifts over time.
+ */
+object AniListMediaMatcher {
+    private const val SCORE_EXACT_MATCH = 1_000
+    private const val SCORE_CONTAINS_MATCH = 600
+    private const val SCORE_TOKEN_OVERLAP_SCALE = 300
+    private const val MIN_PARTIAL_TITLE_LENGTH = 4
+
+    private val nonAlnumRegex = Regex("[^\\p{L}\\p{N}\\s]")
+    private val whitespaceRegex = Regex("\\s+")
+
+    fun normalizeTitle(title: String): String =
+        title.lowercase()
+            .replace(nonAlnumRegex, " ")
+            .replace(whitespaceRegex, " ")
+            .trim()
+
+    fun selectBestMedia(
+        animeTitle: String,
+        candidates: List<AniListMatchedMedia>,
+    ): AniListMatchedMedia? {
+        if (candidates.isEmpty()) return null
+        val target = normalizeTitle(animeTitle)
+        if (target.isEmpty()) return candidates.minByOrNull { it.mediaId }
+
+        val targetTokens = target.split(' ').filter { it.isNotEmpty() }.toSet()
+        return candidates
+            .sortedWith(
+                compareByDescending<AniListMatchedMedia> { candidate ->
+                    scoreCandidate(target, targetTokens, candidate)
+                }.thenBy { it.mediaId },
+            )
+            .firstOrNull()
+    }
+
+    private fun scoreCandidate(
+        targetNormalized: String,
+        targetTokens: Set<String>,
+        candidate: AniListMatchedMedia,
+    ): Int {
+        val titles = listOfNotNull(
+            candidate.titleEnglish,
+            candidate.titleRomaji,
+            candidate.titleUserPreferred,
+        )
+            .map(::normalizeTitle)
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        if (titles.isEmpty()) return 0
+
+        var best = 0
+        for (candidateTitle in titles) {
+            val score = when {
+                candidateTitle == targetNormalized -> SCORE_EXACT_MATCH
+                targetNormalized.length >= MIN_PARTIAL_TITLE_LENGTH &&
+                    (candidateTitle.contains(targetNormalized) || targetNormalized.contains(candidateTitle)) -> {
+                    val ratio = minOf(candidateTitle.length, targetNormalized.length).toDouble() /
+                        maxOf(candidateTitle.length, targetNormalized.length).toDouble()
+                    SCORE_CONTAINS_MATCH + (ratio * SCORE_TOKEN_OVERLAP_SCALE).toInt()
+                }
+                else -> {
+                    val candidateTokens = candidateTitle.split(' ').filter { it.isNotEmpty() }.toSet()
+                    val unionSize = (targetTokens union candidateTokens).size
+                    if (unionSize == 0) {
+                        0
+                    } else {
+                        val intersectionSize = (targetTokens intersect candidateTokens).size
+                        (intersectionSize * SCORE_TOKEN_OVERLAP_SCALE) / unionSize
+                    }
+                }
+            }
+            if (score > best) best = score
+        }
+        return best
     }
 }
 

@@ -2,7 +2,6 @@ package mihon.feature.anilistcomments
 
 import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.toImmutableSet
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import tachiyomi.core.common.preference.PreferenceStore
@@ -12,6 +11,7 @@ class AniListCommentsPreferences(
     private val preferenceStore: PreferenceStore,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val cacheLock = Any()
 
     fun blurStrongProfanity() = preferenceStore.getBoolean(
         "anilist_comments_blur_profanity",
@@ -39,27 +39,141 @@ class AniListCommentsPreferences(
     fun readHiddenIdSet(): ImmutableSet<Int> =
         hiddenCommentIds().get().mapNotNull { it.toIntOrNull() }.toImmutableSet()
 
-    private fun mediaOverridesPref() = preferenceStore.getString(
-        "anilist_comments_media_overrides_v1",
-        "{}",
-    )
-
-    fun getMediaOverride(animeId: Long): SavedMediaOverride? {
-        val map = readOverrides()
-        return map[animeId.toString()]
+    fun getPinnedMedia(animeId: Long): AniListMatchedMedia? = synchronized(cacheLock) {
+        val raw = pinnedMediaPref().get()
+        if (raw.isBlank() || raw == "{}") return@synchronized null
+        val map = runCatching {
+            json.decodeFromString<Map<String, SavedPinnedMedia>>(raw)
+        }.getOrDefault(emptyMap())
+        map[animeId.toString()]?.toMatchedMedia()
     }
 
-    fun setMediaOverride(animeId: Long, media: AniListMatchedMedia) {
-        val map = readOverrides().toMutableMap()
-        map[animeId.toString()] = SavedMediaOverride(
-            mediaId = media.mediaId,
-            titleUserPreferred = media.titleUserPreferred,
-            titleEnglish = media.titleEnglish,
-            titleRomaji = media.titleRomaji,
-            coverUrl = media.coverUrl,
-            episodes = media.episodes,
-        )
-        mediaOverridesPref().set(json.encodeToString(map))
+    fun savePinnedMedia(animeId: Long, media: AniListMatchedMedia) {
+        synchronized(cacheLock) {
+            val raw = pinnedMediaPref().get()
+            val map = if (raw.isBlank() || raw == "{}") {
+                mutableMapOf()
+            } else {
+                runCatching {
+                    json.decodeFromString<Map<String, SavedPinnedMedia>>(raw).toMutableMap()
+                }.getOrDefault(mutableMapOf())
+            }
+            if (map.size >= MAX_PINNED_MEDIA_ENTRIES && animeId.toString() !in map) {
+                map.keys.firstOrNull()?.let { map.remove(it) }
+            }
+            map[animeId.toString()] = SavedPinnedMedia.fromMatchedMedia(media)
+            pinnedMediaPref().set(json.encodeToString(map))
+        }
+    }
+
+    fun getCanonicalThreadId(mediaId: Int): Int? = synchronized(cacheLock) {
+        val raw = canonicalThreadsPref().get()
+        if (raw.isBlank() || raw == "{}") return@synchronized null
+        val map = runCatching {
+            json.decodeFromString<Map<String, Int>>(raw)
+        }.getOrDefault(emptyMap())
+        map[mediaId.toString()]
+    }
+
+    fun saveCanonicalThreadId(mediaId: Int, threadId: Int) {
+        synchronized(cacheLock) {
+            val raw = canonicalThreadsPref().get()
+            val map = if (raw.isBlank() || raw == "{}") {
+                mutableMapOf()
+            } else {
+                runCatching {
+                    json.decodeFromString<Map<String, Int>>(raw).toMutableMap()
+                }.getOrDefault(mutableMapOf())
+            }
+            map[mediaId.toString()] = threadId
+            canonicalThreadsPref().set(json.encodeToString(map))
+        }
+    }
+
+    fun clearCanonicalThreadId(mediaId: Int) {
+        synchronized(cacheLock) {
+            val raw = canonicalThreadsPref().get()
+            if (raw.isBlank() || raw == "{}") return@synchronized
+            val map = runCatching {
+                json.decodeFromString<Map<String, Int>>(raw).toMutableMap()
+            }.getOrDefault(mutableMapOf())
+            if (map.remove(mediaId.toString()) != null) {
+                canonicalThreadsPref().set(json.encodeToString(map))
+            }
+        }
+    }
+
+    fun getThreadSnapshot(threadId: Int): CachedThreadSnapshot? = synchronized(cacheLock) {
+        val raw = threadSnapshotsPref().get()
+        if (raw.isBlank() || raw == "{}") return@synchronized null
+        val map = runCatching {
+            json.decodeFromString<Map<String, CachedThreadSnapshot>>(raw)
+        }.getOrDefault(emptyMap())
+        map[threadId.toString()]
+    }
+
+    fun saveThreadSnapshot(
+        thread: AniListForumThread,
+        comments: List<AniListThreadComment>,
+        totalCount: Int,
+    ) {
+        synchronized(cacheLock) {
+            val raw = threadSnapshotsPref().get()
+            val map = if (raw.isBlank() || raw == "{}") {
+                mutableMapOf()
+            } else {
+                runCatching {
+                    json.decodeFromString<Map<String, CachedThreadSnapshot>>(raw).toMutableMap()
+                }.getOrDefault(mutableMapOf())
+            }
+            val boundedComments = comments.take(MAX_CACHED_COMMENTS_PER_THREAD)
+                .map(CachedCommentEntry::fromModel)
+            map[thread.id.toString()] = CachedThreadSnapshot(
+                thread = CachedThreadMetadata.fromModel(thread),
+                comments = boundedComments,
+                totalCount = totalCount,
+                cachedAtEpochMs = System.currentTimeMillis(),
+            )
+            if (map.size > MAX_CACHED_THREAD_SNAPSHOTS) {
+                val keysToDrop = map.entries
+                    .sortedBy { it.value.cachedAtEpochMs }
+                    .take(map.size - MAX_CACHED_THREAD_SNAPSHOTS)
+                    .map { it.key }
+                keysToDrop.forEach { map.remove(it) }
+            }
+            threadSnapshotsPref().set(json.encodeToString(map))
+        }
+    }
+
+    fun getComposerDraft(animeId: Long): String = synchronized(cacheLock) {
+        val raw = composerDraftsPref().get()
+        if (raw.isBlank() || raw == "{}") return@synchronized ""
+        val map = runCatching {
+            json.decodeFromString<Map<String, String>>(raw)
+        }.getOrDefault(emptyMap())
+        map[animeId.toString()].orEmpty()
+    }
+
+    fun setComposerDraft(animeId: Long, draft: String) {
+        synchronized(cacheLock) {
+            val raw = composerDraftsPref().get()
+            val map = if (raw.isBlank() || raw == "{}") {
+                mutableMapOf()
+            } else {
+                runCatching {
+                    json.decodeFromString<Map<String, String>>(raw).toMutableMap()
+                }.getOrDefault(mutableMapOf())
+            }
+            if (draft.isBlank()) {
+                map.remove(animeId.toString())
+            } else {
+                if (map.size >= MAX_COMPOSER_DRAFTS && animeId.toString() !in map) {
+                    map.keys.firstOrNull()?.let { map.remove(it) }
+                }
+                map[animeId.toString()] = draft
+            }
+            composerDraftsPref().set(json.encodeToString(map))
+        }
     }
 
     fun toggleDislike(commentId: Int): Boolean {
@@ -92,30 +206,30 @@ class AniListCommentsPreferences(
         }
     }
 
-    private fun readOverrides(): Map<String, SavedMediaOverride> {
-        val raw = mediaOverridesPref().get()
-        if (raw.isBlank() || raw == "{}") return emptyMap()
-        return runCatching {
-            json.decodeFromString<Map<String, SavedMediaOverride>>(raw)
-        }.getOrDefault(emptyMap())
-    }
+    private fun pinnedMediaPref() = preferenceStore.getString(
+        "anilist_comments_pinned_media_v2",
+        "{}",
+    )
 
-    @Serializable
-    data class SavedMediaOverride(
-        val mediaId: Int,
-        val titleUserPreferred: String,
-        val titleEnglish: String? = null,
-        val titleRomaji: String? = null,
-        val coverUrl: String? = null,
-        val episodes: Int? = null,
-    ) {
-        fun toMatchedMedia(): AniListMatchedMedia = AniListMatchedMedia(
-            mediaId = mediaId,
-            titleUserPreferred = titleUserPreferred,
-            titleEnglish = titleEnglish,
-            titleRomaji = titleRomaji,
-            coverUrl = coverUrl,
-            episodes = episodes,
-        )
+    private fun canonicalThreadsPref() = preferenceStore.getString(
+        "anilist_comments_canonical_threads_v1",
+        "{}",
+    )
+
+    private fun threadSnapshotsPref() = preferenceStore.getString(
+        "anilist_comments_thread_snapshots_v1",
+        "{}",
+    )
+
+    private fun composerDraftsPref() = preferenceStore.getString(
+        "anilist_comments_drafts_v1",
+        "{}",
+    )
+
+    companion object {
+        private const val MAX_CACHED_THREAD_SNAPSHOTS = 25
+        private const val MAX_CACHED_COMMENTS_PER_THREAD = 60
+        private const val MAX_PINNED_MEDIA_ENTRIES = 120
+        private const val MAX_COMPOSER_DRAFTS = 40
     }
 }

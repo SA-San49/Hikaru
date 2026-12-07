@@ -1,6 +1,8 @@
 package mihon.feature.anilistcomments
 
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -13,10 +15,13 @@ class AniListCommentsModelsTest {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Test
-    fun `hikaru thread formula builds exact shared title and matches regardless of title variant`() {
+    fun `hikaru thread formula uses pure ascii queries and enforces exact numeric boundaries`() {
         val title = HikaruThreadFormula.buildThreadTitle("Solo Leveling", 151807)
         assertEquals("Solo Leveling | 光 Hikaru 151807", title)
-        assertEquals("光 Hikaru 151807", HikaruThreadFormula.buildSearchToken(151807))
+
+        val asciiQueries = HikaruThreadFormula.buildAsciiSearchQueries(151807)
+        assertEquals(listOf("Hikaru 151807", "151807"), asciiQueries)
+        assertTrue(asciiQueries.none { it.contains("光") })
 
         assertTrue(HikaruThreadFormula.matchesHikaruThread(title, 151807))
         assertTrue(
@@ -25,7 +30,47 @@ class AniListCommentsModelsTest {
                 151807,
             ),
         )
+        assertTrue(HikaruThreadFormula.matchesHikaruThread("Solo Leveling | Hikaru 151807", 151807))
+        assertFalse(HikaruThreadFormula.matchesHikaruThread(title, 1518))
+        assertFalse(HikaruThreadFormula.matchesHikaruThread("Solo Leveling | 光 Hikaru 1518070", 151807))
         assertFalse(HikaruThreadFormula.matchesHikaruThread("Solo Leveling | 光 Hikaru 999999", 151807))
+    }
+
+    @Test
+    fun `pickCanonicalThread deterministically selects oldest unlocked canonical thread`() {
+        val lockedOldest = sampleThread(id = 100, title = "Solo Leveling | 光 Hikaru 151807", isLocked = true)
+        val unlockedFirst = sampleThread(id = 200, title = "Solo Leveling | 光 Hikaru 151807", isLocked = false)
+        val unlockedDuplicate = sampleThread(id = 350, title = "Ore dake Level Up na Ken | 光 Hikaru 151807", isLocked = false)
+        val unrelated = sampleThread(id = 50, title = "Episode 1 Discussion", isLocked = false)
+
+        val picked = HikaruThreadFormula.pickCanonicalThread(
+            candidates = listOf(unlockedDuplicate, unrelated, lockedOldest, unlockedFirst),
+            mediaId = 151807,
+        )
+        assertEquals(200, picked?.id)
+    }
+
+    @Test
+    fun `media matcher deterministically scores exact title regardless of api order`() {
+        val sequel = AniListMatchedMedia(
+            mediaId = 176496,
+            titleUserPreferred = "Solo Leveling Season 2",
+            titleEnglish = "Solo Leveling Season 2 -Arise from the Shadow-",
+            titleRomaji = "Ore dake Level Up na Ken Season 2",
+            coverUrl = null,
+            episodes = 13,
+        )
+        val original = AniListMatchedMedia(
+            mediaId = 151807,
+            titleUserPreferred = "Ore dake Level Up na Ken",
+            titleEnglish = "Solo Leveling",
+            titleRomaji = "Ore dake Level Up na Ken",
+            coverUrl = null,
+            episodes = 12,
+        )
+
+        val matched = AniListMediaMatcher.selectBestMedia("Solo Leveling", listOf(sequel, original))
+        assertEquals(151807, matched?.mediaId)
     }
 
     @Test
@@ -159,6 +204,61 @@ class AniListCommentsModelsTest {
         assertEquals(1, root.childComments.size)
         assertEquals("ChaHaeIn", root.childComments.first().author.name)
     }
+
+    @Test
+    fun `cached thread snapshot preserves thread comments and nested replies across restarts`() {
+        val thread = sampleThread(id = 777, title = "Solo Leveling | 光 Hikaru 151807", isLocked = false)
+        val reply = sampleComment(id = 2, body = "Reply message", episodeTag = null, likes = 2, createdAt = 200L)
+        val root = sampleComment(
+            id = 1,
+            body = "[Ep 1] Persistent comment",
+            episodeTag = 1,
+            likes = 9,
+            createdAt = 100L,
+        ).copy(rawBody = "[Ep 1] Persistent comment", childComments = persistentListOf(reply))
+
+        val snapshot = CachedThreadSnapshot(
+            thread = CachedThreadMetadata.fromModel(thread),
+            comments = listOf(CachedCommentEntry.fromModel(root)),
+            totalCount = 2,
+            cachedAtEpochMs = 1730000000000L,
+        )
+        val encoded = json.encodeToString(snapshot)
+        val decoded = json.decodeFromString<CachedThreadSnapshot>(encoded)
+
+        val restoredThread = decoded.toThread()
+        val restoredComments = decoded.toComments(dislikedIds = setOf(2))
+        assertEquals(777, restoredThread.id)
+        assertEquals(1, restoredComments.size)
+        assertEquals(1, restoredComments.first().episodeTag)
+        assertEquals("Persistent comment", restoredComments.first().displayBody)
+        assertEquals(1, restoredComments.first().childComments.size)
+        assertTrue(restoredComments.first().childComments.first().votes.isDisliked)
+    }
+
+    private fun sampleThread(
+        id: Int,
+        title: String,
+        isLocked: Boolean,
+        mediaIds: List<Int> = listOf(151807),
+    ): AniListForumThread = AniListForumThread(
+        id = id,
+        title = title,
+        body = "Thread body",
+        stats = AniListThreadStats(
+            replyCount = 0,
+            viewCount = 1,
+            likeCount = 0,
+            isLiked = false,
+            isLocked = isLocked,
+            isSticky = false,
+        ),
+        createdAt = 1000L,
+        repliedAt = null,
+        siteUrl = null,
+        author = AniListCommentAuthor(id = 1, name = "HikaruUser", avatarUrl = null),
+        mediaCategoryIds = persistentListOf<Int>().builder().apply { addAll(mediaIds) }.build(),
+    )
 
     private fun sampleComment(
         id: Int,
