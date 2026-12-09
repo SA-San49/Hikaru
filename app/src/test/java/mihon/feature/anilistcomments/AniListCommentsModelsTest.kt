@@ -17,39 +17,79 @@ class AniListCommentsModelsTest {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Test
-    fun `hikaru thread formula uses pure ascii queries and enforces exact numeric boundaries`() {
-        val title = HikaruThreadFormula.buildThreadTitle("Solo Leveling", 151807)
-        assertEquals("Solo Leveling | 光 Hikaru 151807", title)
+    fun `organic thread formula normalizes all-caps titles with zero brand or id markers`() {
+        val normal = HikaruThreadFormula.buildThreadTitle("Solo Leveling")
+        assertEquals("Solo Leveling - General Discussion", normal)
+        assertFalse(normal.contains("Hikaru", ignoreCase = true))
+        assertFalse(normal.contains("光"))
 
-        val asciiQueries = HikaruThreadFormula.buildAsciiSearchQueries(151807)
-        assertEquals(listOf("Hikaru 151807", "151807"), asciiQueries)
-        assertTrue(asciiQueries.none { it.contains("光") })
-
-        assertTrue(HikaruThreadFormula.matchesHikaruThread(title, 151807))
-        assertTrue(
-            HikaruThreadFormula.matchesHikaruThread(
-                "Ore dake Level Up na Ken | 光 Hikaru 151807",
-                151807,
-            ),
-        )
-        assertTrue(HikaruThreadFormula.matchesHikaruThread("Solo Leveling | Hikaru 151807", 151807))
-        assertFalse(HikaruThreadFormula.matchesHikaruThread(title, 1518))
-        assertFalse(HikaruThreadFormula.matchesHikaruThread("Solo Leveling | 光 Hikaru 1518070", 151807))
-        assertFalse(HikaruThreadFormula.matchesHikaruThread("Solo Leveling | 光 Hikaru 999999", 151807))
+        val allCaps = HikaruThreadFormula.buildThreadTitle("SAKAMOTO DAYS")
+        assertEquals("Sakamoto Days - General Discussion", allCaps)
     }
 
     @Test
-    fun `pickCanonicalThread deterministically selects oldest unlocked canonical thread`() {
-        val lockedOldest = sampleThread(id = 100, title = "Solo Leveling | 光 Hikaru 151807", isLocked = true)
-        val unlockedFirst = sampleThread(id = 200, title = "Solo Leveling | 光 Hikaru 151807", isLocked = false)
-        val unlockedDuplicate = sampleThread(id = 350, title = "Ore dake Level Up na Ken | 光 Hikaru 151807", isLocked = false)
-        val unrelated = sampleThread(id = 50, title = "Episode 1 Discussion", isLocked = false)
+    fun `pickCanonicalThread selects unlocked exact organic thread over episode news and legacy`() {
+        val media = AniListMatchedMedia(
+            mediaId = 151807,
+            titleUserPreferred = "Ore dake Level Up na Ken",
+            titleEnglish = "Solo Leveling",
+            titleRomaji = "Ore dake Level Up na Ken",
+            coverUrl = null,
+            episodes = 12,
+        )
+        val lockedExact = sampleThread(id = 100, title = "Solo Leveling - General Discussion", isLocked = true)
+        val unlockedExact = sampleThread(id = 200, title = "Solo Leveling - General Discussion", isLocked = false)
+        val unlockedLegacy = sampleThread(id = 150, title = "Solo Leveling | 光 Hikaru 151807", isLocked = false)
+        val episodeThread = sampleThread(id = 50, title = "[Spoilers] Solo Leveling - Episode 1 Discussion", isLocked = false)
+        val newsThread = sampleThread(id = 40, title = "Solo Leveling anime announced", isLocked = false)
 
         val picked = HikaruThreadFormula.pickCanonicalThread(
-            candidates = listOf(unlockedDuplicate, unrelated, lockedOldest, unlockedFirst),
-            mediaId = 151807,
+            candidates = listOf(episodeThread, newsThread, lockedExact, unlockedLegacy, unlockedExact),
+            media = media,
         )
         assertEquals(200, picked?.id)
+
+        // Falls back to surviving legacy thread if no organic thread exists yet
+        val legacyPicked = HikaruThreadFormula.pickCanonicalThread(
+            candidates = listOf(episodeThread, newsThread, unlockedLegacy),
+            media = media,
+        )
+        assertEquals(150, legacyPicked?.id)
+
+        // Never hijacks episode or news threads as general discussion
+        val nonePicked = HikaruThreadFormula.pickCanonicalThread(
+            candidates = listOf(episodeThread, newsThread),
+            media = media,
+        )
+        assertNull(nonePicked)
+    }
+
+    @Test
+    fun `thread creation rate limiter enforces per-user cooldown and rolling hourly cap`() {
+        val now = 10_000_000L
+        assertTrue(ThreadCreationRateLimiter.evaluate(emptyList(), now) is ThreadCreationGateResult.Allowed)
+
+        // Created 30s ago -> blocked for remaining 90s
+        val tooSoon = ThreadCreationRateLimiter.evaluate(listOf(now - 30_000L), now)
+        assertTrue(tooSoon is ThreadCreationGateResult.RateLimited)
+        assertEquals(90L, (tooSoon as ThreadCreationGateResult.RateLimited).retryAfterSeconds)
+
+        // Created 125s ago -> allowed again
+        assertTrue(
+            ThreadCreationRateLimiter.evaluate(listOf(now - 125_000L), now) is ThreadCreationGateResult.Allowed,
+        )
+
+        // 5 threads created in the last 40 minutes -> hourly cap reached
+        val fiveInHour = listOf(
+            now - 2_400_000L,
+            now - 1_800_000L,
+            now - 1_200_000L,
+            now - 600_000L,
+            now - 200_000L,
+        )
+        assertTrue(
+            ThreadCreationRateLimiter.evaluate(fiveInHour, now) is ThreadCreationGateResult.RateLimited,
+        )
     }
 
     @Test
@@ -76,12 +116,11 @@ class AniListCommentsModelsTest {
     }
 
     @Test
-    fun `hikaru thread formula trims overly long titles while preserving suffix`() {
-        val veryLongTitle = "A".repeat(200)
-        val built = HikaruThreadFormula.buildThreadTitle(veryLongTitle, 151807)
-        assertTrue(built.endsWith(" | 光 Hikaru 151807"))
+    fun `organic thread formula trims overly long titles while preserving general discussion suffix`() {
+        val veryLongTitle = "Ab".repeat(100)
+        val built = HikaruThreadFormula.buildThreadTitle(veryLongTitle)
+        assertTrue(built.endsWith(" - General Discussion"))
         assertTrue(built.length <= 120)
-        assertTrue(HikaruThreadFormula.matchesHikaruThread(built, 151807))
     }
 
     @Test
@@ -251,11 +290,12 @@ class AniListCommentsModelsTest {
     }
 
     @Test
-    fun `initial Hikaru thread body satisfies AniList minimum length without promo boilerplate`() {
+    fun `initial thread body is organic, meets AniList min length, and hides brand or raw id`() {
         val body = HikaruThreadFormula.buildInitialThreadBody("SAKAMOTO DAYS", 177709)
         assertTrue(body.length >= MIN_ANILIST_THREAD_BODY_LENGTH)
-        assertTrue(body.contains("SAKAMOTO DAYS"))
-        assertTrue(body.contains("177709"))
+        assertTrue(body.contains("Sakamoto Days"))
+        assertFalse(body.contains("177709"))
+        assertFalse(body.contains("Hikaru", ignoreCase = true))
         assertFalse(body.contains("created via", ignoreCase = true))
     }
 

@@ -40,7 +40,7 @@ class AniListCommentsPreferences(
         hiddenCommentIds().get().mapNotNull { it.toIntOrNull() }.toImmutableSet()
 
     fun getPinnedMedia(animeId: Long): AniListMatchedMedia? = synchronized(cacheLock) {
-        val raw = pinnedMediaPref().get()
+        val raw = jsonMapPref(KEY_PINNED_MEDIA).get()
         if (raw.isBlank() || raw == "{}") return@synchronized null
         val map = runCatching {
             json.decodeFromString<Map<String, SavedPinnedMedia>>(raw)
@@ -50,7 +50,7 @@ class AniListCommentsPreferences(
 
     fun savePinnedMedia(animeId: Long, media: AniListMatchedMedia) {
         synchronized(cacheLock) {
-            val raw = pinnedMediaPref().get()
+            val raw = jsonMapPref(KEY_PINNED_MEDIA).get()
             val map = if (raw.isBlank() || raw == "{}") {
                 mutableMapOf()
             } else {
@@ -62,12 +62,12 @@ class AniListCommentsPreferences(
                 map.keys.firstOrNull()?.let { map.remove(it) }
             }
             map[animeId.toString()] = SavedPinnedMedia.fromMatchedMedia(media)
-            pinnedMediaPref().set(json.encodeToString(map))
+            jsonMapPref(KEY_PINNED_MEDIA).set(json.encodeToString(map))
         }
     }
 
     fun getCanonicalThreadId(mediaId: Int): Int? = synchronized(cacheLock) {
-        val raw = canonicalThreadsPref().get()
+        val raw = jsonMapPref(KEY_CANONICAL_THREADS).get()
         if (raw.isBlank() || raw == "{}") return@synchronized null
         val map = runCatching {
             json.decodeFromString<Map<String, Int>>(raw)
@@ -77,7 +77,7 @@ class AniListCommentsPreferences(
 
     fun saveCanonicalThreadId(mediaId: Int, threadId: Int) {
         synchronized(cacheLock) {
-            val raw = canonicalThreadsPref().get()
+            val raw = jsonMapPref(KEY_CANONICAL_THREADS).get()
             val map = if (raw.isBlank() || raw == "{}") {
                 mutableMapOf()
             } else {
@@ -86,25 +86,25 @@ class AniListCommentsPreferences(
                 }.getOrDefault(mutableMapOf())
             }
             map[mediaId.toString()] = threadId
-            canonicalThreadsPref().set(json.encodeToString(map))
+            jsonMapPref(KEY_CANONICAL_THREADS).set(json.encodeToString(map))
         }
     }
 
     fun clearCanonicalThreadId(mediaId: Int) {
         synchronized(cacheLock) {
-            val raw = canonicalThreadsPref().get()
+            val raw = jsonMapPref(KEY_CANONICAL_THREADS).get()
             if (raw.isBlank() || raw == "{}") return@synchronized
             val map = runCatching {
                 json.decodeFromString<Map<String, Int>>(raw).toMutableMap()
             }.getOrDefault(mutableMapOf())
             if (map.remove(mediaId.toString()) != null) {
-                canonicalThreadsPref().set(json.encodeToString(map))
+                jsonMapPref(KEY_CANONICAL_THREADS).set(json.encodeToString(map))
             }
         }
     }
 
     fun getThreadSnapshot(threadId: Int): CachedThreadSnapshot? = synchronized(cacheLock) {
-        val raw = threadSnapshotsPref().get()
+        val raw = jsonMapPref(KEY_THREAD_SNAPSHOTS).get()
         if (raw.isBlank() || raw == "{}") return@synchronized null
         val map = runCatching {
             json.decodeFromString<Map<String, CachedThreadSnapshot>>(raw)
@@ -118,7 +118,7 @@ class AniListCommentsPreferences(
         totalCount: Int,
     ) {
         synchronized(cacheLock) {
-            val raw = threadSnapshotsPref().get()
+            val raw = jsonMapPref(KEY_THREAD_SNAPSHOTS).get()
             val map = if (raw.isBlank() || raw == "{}") {
                 mutableMapOf()
             } else {
@@ -141,12 +141,12 @@ class AniListCommentsPreferences(
                     .map { it.key }
                 keysToDrop.forEach { map.remove(it) }
             }
-            threadSnapshotsPref().set(json.encodeToString(map))
+            jsonMapPref(KEY_THREAD_SNAPSHOTS).set(json.encodeToString(map))
         }
     }
 
     fun getComposerDraft(animeId: Long): String = synchronized(cacheLock) {
-        val raw = composerDraftsPref().get()
+        val raw = jsonMapPref(KEY_COMPOSER_DRAFTS).get()
         if (raw.isBlank() || raw == "{}") return@synchronized ""
         val map = runCatching {
             json.decodeFromString<Map<String, String>>(raw)
@@ -156,7 +156,7 @@ class AniListCommentsPreferences(
 
     fun setComposerDraft(animeId: Long, draft: String) {
         synchronized(cacheLock) {
-            val raw = composerDraftsPref().get()
+            val raw = jsonMapPref(KEY_COMPOSER_DRAFTS).get()
             val map = if (raw.isBlank() || raw == "{}") {
                 mutableMapOf()
             } else {
@@ -172,7 +172,7 @@ class AniListCommentsPreferences(
                 }
                 map[animeId.toString()] = draft
             }
-            composerDraftsPref().set(json.encodeToString(map))
+            jsonMapPref(KEY_COMPOSER_DRAFTS).set(json.encodeToString(map))
         }
     }
 
@@ -206,30 +206,44 @@ class AniListCommentsPreferences(
         }
     }
 
-    private fun pinnedMediaPref() = preferenceStore.getString(
-        "anilist_comments_pinned_media_v2",
-        "{}",
-    )
+    fun getThreadCreationTimestamps(userId: Int): List<Long> = synchronized(cacheLock) {
+        val raw = jsonMapPref(KEY_THREAD_CREATIONS).get()
+        if (raw.isBlank() || raw == "{}") return@synchronized emptyList()
+        val map = runCatching {
+            json.decodeFromString<Map<String, List<Long>>>(raw)
+        }.getOrDefault(emptyMap())
+        map[userId.toString()].orEmpty()
+    }
 
-    private fun canonicalThreadsPref() = preferenceStore.getString(
-        "anilist_comments_canonical_threads_v1",
-        "{}",
-    )
+    fun recordThreadCreation(userId: Int, timestampMs: Long) {
+        synchronized(cacheLock) {
+            val raw = jsonMapPref(KEY_THREAD_CREATIONS).get()
+            val map = if (raw.isBlank() || raw == "{}") {
+                mutableMapOf()
+            } else {
+                runCatching {
+                    json.decodeFromString<Map<String, List<Long>>>(raw).toMutableMap()
+                }.getOrDefault(mutableMapOf())
+            }
+            val key = userId.toString()
+            val pruned = ThreadCreationRateLimiter.prune(map[key].orEmpty(), timestampMs) + timestampMs
+            map[key] = pruned.takeLast(MAX_THREAD_CREATION_HISTORY)
+            jsonMapPref(KEY_THREAD_CREATIONS).set(json.encodeToString(map))
+        }
+    }
 
-    private fun threadSnapshotsPref() = preferenceStore.getString(
-        "anilist_comments_thread_snapshots_v1",
-        "{}",
-    )
-
-    private fun composerDraftsPref() = preferenceStore.getString(
-        "anilist_comments_drafts_v1",
-        "{}",
-    )
+    private fun jsonMapPref(key: String) = preferenceStore.getString(key, "{}")
 
     companion object {
+        private const val KEY_PINNED_MEDIA = "anilist_comments_pinned_media_v2"
+        private const val KEY_CANONICAL_THREADS = "anilist_comments_canonical_threads_v1"
+        private const val KEY_THREAD_SNAPSHOTS = "anilist_comments_thread_snapshots_v1"
+        private const val KEY_COMPOSER_DRAFTS = "anilist_comments_drafts_v1"
+        private const val KEY_THREAD_CREATIONS = "anilist_comments_thread_creations_v1"
         private const val MAX_CACHED_THREAD_SNAPSHOTS = 25
         private const val MAX_CACHED_COMMENTS_PER_THREAD = 60
         private const val MAX_PINNED_MEDIA_ENTRIES = 120
         private const val MAX_COMPOSER_DRAFTS = 40
+        private const val MAX_THREAD_CREATION_HISTORY = 12
     }
 }

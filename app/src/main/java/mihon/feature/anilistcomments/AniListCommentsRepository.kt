@@ -31,6 +31,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import tachiyomi.core.common.util.lang.withIOContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.util.concurrent.ConcurrentHashMap
 
 class AniListCommentsApiException(
     message: String,
@@ -43,6 +44,16 @@ data class HikaruThreadLookupResult(
     val cachedIdWasStale: Boolean,
 )
 
+data class EnsureSharedThreadResult(
+    val thread: AniListForumThread,
+    val createdNew: Boolean,
+)
+
+private data class CachedThreadLookup(
+    val thread: AniListForumThread?,
+    val cachedAtMs: Long,
+)
+
 class AniListCommentsRepository(
     private val trackerManager: TrackerManager = Injekt.get(),
 ) {
@@ -50,6 +61,7 @@ class AniListCommentsRepository(
 
     @Volatile
     private var cachedViewer: AniListViewerProfile? = null
+    private val lookupCache = ConcurrentHashMap<Int, CachedThreadLookup>()
 
     val isLoggedIn: Boolean
         get() = trackerManager.aniList.isLoggedIn
@@ -144,26 +156,33 @@ class AniListCommentsRepository(
     }
 
     /**
-     * Read-only 4-pass deterministic discovery for `[Anime Title] | 光 Hikaru [AniList Media ID]`.
-     * NEVER calls `SaveThread` so merely opening Comments never creates empty threads on AniList.
-     *
-     * Pass 1: Verify `cachedThreadId` directly via `Thread(id)`.
-     * Pass 2: Pure ASCII search (`Hikaru <mediaId>` & `<mediaId>`, never sending CJK `光`).
-     * Pass 3: Full paginated scan on `mediaCategoryId` sorted ascending by `ID` (`perPage = 50`).
-     * Pass 4: Deterministic canonical winner (unlocked first, then oldest/lowest thread ID).
+     * Read-only single-pass deterministic discovery powered by AniList's authoritative
+     * `mediaCategoryId` index (1 request for nearly every anime, zero brittle text-search bursts).
+     * NEVER calls `SaveThread` so opening Comments never creates empty threads.
      */
     suspend fun findHikaruThread(
         media: AniListMatchedMedia,
         cachedThreadId: Int?,
+        forceRefresh: Boolean = false,
     ): HikaruThreadLookupResult = withIOContext {
-        var cachedWasStale = false
+        val nowMs = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val recent = lookupCache[media.mediaId]
+            if (recent != null && nowMs - recent.cachedAtMs <= LOOKUP_CACHE_TTL_MS) {
+                return@withIOContext HikaruThreadLookupResult(
+                    thread = recent.thread,
+                    cachedIdWasStale = false,
+                )
+            }
+        }
 
+        var cachedWasStale = false
         if (cachedThreadId != null && cachedThreadId > 0) {
             val cached = getThreadById(cachedThreadId)
             val isValidMatch = cached != null &&
-                HikaruThreadFormula.matchesHikaruThread(cached.title, media.mediaId) &&
-                (cached.mediaCategoryIds.isEmpty() || media.mediaId in cached.mediaCategoryIds)
+                HikaruThreadFormula.matchPriorityTier(cached, media) != null
             if (isValidMatch) {
+                lookupCache[media.mediaId] = CachedThreadLookup(cached, nowMs)
                 return@withIOContext HikaruThreadLookupResult(
                     thread = cached,
                     cachedIdWasStale = false,
@@ -173,13 +192,8 @@ class AniListCommentsRepository(
         }
 
         val candidates = mutableListOf<AniListForumThread>()
-
-        // Pass 2 (Primary): Authoritative paginated scan on mediaCategoryId sorted oldest-first
-        // (ID asc). Finds the thread in 1 single request for almost every anime, stays immune to
-        // AniList search indexing lag, and avoids burst queries that trip AniList's 30 req/min cap.
         var page = 1
         var hasNext = true
-        var foundUnlockedOldest = false
         while (hasNext && page <= MAX_MEDIA_SCAN_PAGES) {
             val pageResult = queryThreads(
                 mediaCategoryId = media.mediaId,
@@ -189,40 +203,17 @@ class AniListCommentsRepository(
                 sort = listOf("ID"),
             )
             candidates += pageResult.items
-            foundUnlockedOldest = pageResult.items.any { thread ->
+            val hasExactUnlocked = pageResult.items.any { thread ->
                 !thread.stats.isLocked &&
-                    HikaruThreadFormula.matchesHikaruThread(thread.title, media.mediaId)
+                    HikaruThreadFormula.matchPriorityTier(thread, media) == 0
             }
-            if (foundUnlockedOldest) break
+            if (hasExactUnlocked) break
             hasNext = pageResult.hasNextPage
             page += 1
         }
 
-        // Pass 3 (Fallback): Only query pure ASCII search tokens if the media scan did not find an
-        // unlocked match (catches threads missing mediaCategoryId or anime exceeding scan cap).
-        if (!foundUnlockedOldest) {
-            val primaryAscii = HikaruThreadFormula.buildAsciiSearchQueries(media.mediaId).first()
-            candidates += queryThreads(
-                mediaCategoryId = null,
-                search = primaryAscii,
-                page = 1,
-                perPage = HIKARU_SEARCH_PER_PAGE,
-                sort = listOf("ID"),
-            ).items
-            if (hasNext) {
-                for (query in HikaruThreadFormula.buildAsciiSearchQueries(media.mediaId)) {
-                    candidates += queryThreads(
-                        mediaCategoryId = media.mediaId,
-                        search = query,
-                        page = 1,
-                        perPage = HIKARU_SEARCH_PER_PAGE,
-                        sort = listOf("ID"),
-                    ).items
-                }
-            }
-        }
-
-        val winner = HikaruThreadFormula.pickCanonicalThread(candidates, media.mediaId)
+        val winner = HikaruThreadFormula.pickCanonicalThread(candidates, media)
+        lookupCache[media.mediaId] = CachedThreadLookup(winner, System.currentTimeMillis())
         HikaruThreadLookupResult(
             thread = winner,
             cachedIdWasStale = cachedWasStale,
@@ -230,19 +221,29 @@ class AniListCommentsRepository(
     }
 
     /**
-     * Lazy thread creation invoked ONLY when sending the very first comment if no shared thread
-     * exists. Runs an authoritative re-scan first to guarantee another user did not create it in
-     * the meantime, preventing duplicates across devices.
+     * Lazy thread creation invoked ONLY when sending the first comment if no shared general
+     * discussion exists yet. Runs a fresh authoritative `mediaCategoryId` check first so two users
+     * never create duplicates, and pauses briefly after creating a thread before the first comment
+     * mutation to avoid back-to-back write bursts.
      */
     suspend fun ensureHikaruThreadForPost(
         media: AniListMatchedMedia,
         fallbackAnimeTitle: String,
         cachedThreadId: Int?,
-    ): AniListForumThread = withIOContext {
-        val recheck = findHikaruThread(media = media, cachedThreadId = cachedThreadId)
-        recheck.thread?.let { return@withIOContext it }
+    ): EnsureSharedThreadResult = withIOContext {
+        val recheck = findHikaruThread(
+            media = media,
+            cachedThreadId = cachedThreadId,
+            forceRefresh = true,
+        )
+        recheck.thread?.let {
+            return@withIOContext EnsureSharedThreadResult(thread = it, createdNew = false)
+        }
         val displayTitle = media.bestTitle.ifBlank { fallbackAnimeTitle }
-        createHikaruThread(mediaId = media.mediaId, animeTitle = displayTitle)
+        val created = createHikaruThread(mediaId = media.mediaId, animeTitle = displayTitle)
+        lookupCache[media.mediaId] = CachedThreadLookup(created, System.currentTimeMillis())
+        delay(POST_CREATE_COMMENT_DELAY_MS)
+        EnsureSharedThreadResult(thread = created, createdNew = true)
     }
 
     suspend fun fetchFamousAnimeThreads(
@@ -419,7 +420,7 @@ class AniListCommentsRepository(
     }
 
     private suspend fun createHikaruThread(mediaId: Int, animeTitle: String): AniListForumThread {
-        val title = HikaruThreadFormula.buildThreadTitle(animeTitle, mediaId)
+        val title = HikaruThreadFormula.buildThreadTitle(animeTitle)
         val body = HikaruThreadFormula.buildInitialThreadBody(animeTitle, mediaId)
         val variables = buildJsonObject {
             put("title", title)
@@ -617,8 +618,9 @@ class AniListCommentsRepository(
         private const val COMMENTS_PER_PAGE = 25
         private const val MAX_ANILIST_COMMENT_PAGE = 200
         private const val DEFAULT_THREADS_PER_PAGE = 20
-        private const val HIKARU_SEARCH_PER_PAGE = 25
         private const val MEDIA_SCAN_PER_PAGE = 50
+        private const val LOOKUP_CACHE_TTL_MS = 30_000L
+        private const val POST_CREATE_COMMENT_DELAY_MS = 1_500L
         private const val MAX_MEDIA_SCAN_PAGES = 10
         private const val DEFAULT_MEDIA_SEARCH_LIMIT = 10
         private const val DEFAULT_GIF_FETCH_COUNT = 6

@@ -157,80 +157,247 @@ sealed interface CommentSegment {
 }
 
 /**
- * Canonical thread title formula shared by every Hikaru user so everyone converges on the exact
- * same AniList discussion thread:
- * `[Anime Title] | 光 Hikaru [AniList Media ID]` (e.g. `Solo Leveling | 光 Hikaru 151807`).
+ * Organic, AniList-guideline-compliant shared thread naming & deterministic multi-tier matcher.
  *
- * IMPORTANT: AniList's `threads(search: ...)` backend fails tokenization on the CJK character `光`,
- * returning 0 results. Therefore search queries MUST use pure ASCII tokens (`Hikaru <mediaId>` and
- * `<mediaId>`), backed by a full paginated `mediaCategoryId` scan sorted ascending by `ID`.
+ * Why this avoids AniList spam/moderation filtering:
+ * - Zero third-party app branding, zero non-English kanji, and zero raw database IDs in titles or
+ *   bodies (strictly following AniList's official Forum & Advertising Guidelines).
+ * - Converts ALL-CAPS anime titles (e.g. `SAKAMOTO DAYS`) into clean Title Case (`Sakamoto Days`).
+ * - Relies on AniList's authoritative `mediaCategoryId` index instead of brittle text search so
+ *   discovery takes 1 single GraphQL request for nearly every anime.
+ * - Adopts an existing organic general discussion thread for that anime if one already exists,
+ *   preventing duplicate-topic removals, and stays backwards-compatible with any surviving legacy
+ *   threads.
  */
 object HikaruThreadFormula {
-    const val BRAND_MARKER = "光 Hikaru"
-    const val ASCII_SEARCH_PREFIX = "Hikaru"
+    const val LEGACY_BRAND_MARKER = "光 Hikaru"
+    private const val LEGACY_ASCII_PREFIX = "Hikaru"
+    private const val GENERAL_DISCUSSION_SUFFIX = " - General Discussion"
     private const val MAX_THREAD_TITLE_LENGTH = 115
     private const val MIN_TITLE_PREFIX_LENGTH = 12
-    private val whitespaceRegex = Regex("\\s+")
+    private const val MIN_ALL_CAPS_LETTERS = 4
+    private const val TIER_EXACT_ORGANIC = 0
+    private const val TIER_COMMUNITY_GENERAL = 1
+    private const val TIER_LEGACY_BRANDED = 2
 
-    fun buildAsciiSearchQueries(mediaId: Int): List<String> = listOf(
-        "$ASCII_SEARCH_PREFIX $mediaId",
-        mediaId.toString(),
+    private val whitespaceRegex = Regex("\s+")
+    private val nonAlnumRegex = Regex("[^\p{L}\p{N}\s]")
+    private val excludedTopicKeywords = listOf(
+        "episode",
+        "ep ",
+        "ep.",
+        "chapter",
+        "ch ",
+        "ch.",
+        "trailer",
+        "teaser",
+        "pv",
+        "announced",
+        "announcement",
+        "adaptation",
+        "delayed",
+        "postponed",
+        "pre-release",
+        "prerelease",
+        "spoilers",
+        "spoiler",
+        "recommendation",
+        "recommendations",
     )
 
-    fun buildThreadTitle(animeTitle: String, mediaId: Int): String {
-        val suffix = " | $BRAND_MARKER $mediaId"
-        val cleaned = animeTitle.replace(whitespaceRegex, " ").trim().ifBlank { "Anime" }
-        val maxPrefix = (MAX_THREAD_TITLE_LENGTH - suffix.length).coerceAtLeast(MIN_TITLE_PREFIX_LENGTH)
-        val trimmedTitle = if (cleaned.length > maxPrefix) {
-            cleaned.take(maxPrefix).trimEnd()
-        } else {
-            cleaned
+    /**
+     * Converts ALL-CAPS titles (e.g. `SAKAMOTO DAYS`) into readable Title Case (`Sakamoto Days`)
+     * to satisfy AniList's "don't post thread titles all in caps" forum rule, while preserving
+     * normal mixed-case titles like `Solo Leveling` or `Re:ZERO`.
+     */
+    fun normalizeDisplayTitle(rawTitle: String): String {
+        val cleaned = rawTitle.replace(whitespaceRegex, " ").trim().ifBlank { "Anime" }
+        val letters = cleaned.filter { it.isLetter() }
+        val isAllCaps = letters.length >= MIN_ALL_CAPS_LETTERS && letters.all { it.isUpperCase() }
+        if (!isAllCaps) return cleaned
+        return cleaned.split(' ').joinToString(" ") { word ->
+            if (word.isEmpty()) {
+                word
+            } else {
+                word.lowercase().replaceFirstChar { ch -> ch.titlecase() }
+            }
         }
-        return "$trimmedTitle$suffix"
     }
 
     /**
-     * Checks exact formula membership with numeric boundaries around [mediaId] so `1518` never
-     * falsely matches `151807`. Matches both `| 光 Hikaru <mediaId>` and ASCII `Hikaru <mediaId>`.
+     * Builds an organic AniList forum title: `[Title] - General Discussion`.
      */
-    fun matchesHikaruThread(threadTitle: String, mediaId: Int): Boolean {
+    fun buildThreadTitle(animeTitle: String): String {
+        val normalized = normalizeDisplayTitle(animeTitle)
+        val maxPrefix = (MAX_THREAD_TITLE_LENGTH - GENERAL_DISCUSSION_SUFFIX.length)
+            .coerceAtLeast(MIN_TITLE_PREFIX_LENGTH)
+        val trimmedTitle = if (normalized.length > maxPrefix) {
+            normalized.take(maxPrefix).trimEnd()
+        } else {
+            normalized
+        }
+        return "$trimmedTitle$GENERAL_DISCUSSION_SUFFIX"
+    }
+
+    /**
+     * Produces a natural, non-promotional anime discussion opener (zero app name, zero raw ID,
+     * deterministic variety per [mediaId] so AniList never sees identical copy-paste spam).
+     */
+    fun buildInitialThreadBody(animeTitle: String, mediaId: Int): String {
+        val cleaned = normalizeDisplayTitle(animeTitle)
+        val variant = (mediaId.toLong() and Long.MAX_VALUE) % INITIAL_BODY_VARIANTS
+        return when (variant.toInt()) {
+            0 -> "What are your thoughts on **$cleaned** so far? Share your impressions, favorite " +
+                "scenes, or character moments below. Please use `~!spoiler!~` tags for plot spoilers."
+            1 -> "Opening a general discussion for **$cleaned**. Whether you're watching for the " +
+                "first time or rewatching, feel free to share your thoughts and wrap spoilers in `~!spoiler!~`."
+            2 -> "A general place to talk about **$cleaned** — story, animation, soundtrack, and " +
+                "theories are all welcome. Remember to hide major spoilers with `~!spoiler!~`."
+            else -> "Let's discuss **$cleaned**! Share what hooked you, standout episodes, or questions " +
+                "for fellow watchers. Please keep spoilers inside `~!spoiler!~` tags."
+        }
+    }
+
+    /**
+     * Returns the canonical match tier for [thread] under [media], or `null` if [thread] is not a
+     * shared general discussion thread for this anime:
+     * - `0`: Exact organic `<Title> - General Discussion` / `<Title> Discussion` match
+     * - `1`: Existing community general discussion thread tagged with [media.mediaId]
+     * - `2`: Legacy `光 Hikaru <mediaId>` / `Hikaru <mediaId>` thread (backwards compatibility)
+     */
+    fun matchPriorityTier(
+        thread: AniListForumThread,
+        media: AniListMatchedMedia,
+    ): Int? {
+        if (thread.mediaCategoryIds.isNotEmpty() && media.mediaId !in thread.mediaCategoryIds) {
+            return null
+        }
+        if (matchesLegacyHikaruThread(thread.title, media.mediaId)) {
+            return TIER_LEGACY_BRANDED
+        }
+        val normalizedTitle = normalizeForMatch(thread.title)
+        if (normalizedTitle.isEmpty() || containsExcludedTopic(normalizedTitle)) {
+            return null
+        }
+        val mediaTitles = collectNormalizedMediaTitles(media)
+        val isExactOrganic = mediaTitles.any { base ->
+            normalizedTitle == "$base general discussion" ||
+                normalizedTitle == "$base discussion" ||
+                normalizedTitle == "$base general discussion thread"
+        }
+        if (isExactOrganic) return TIER_EXACT_ORGANIC
+        if (normalizedTitle.contains("general discussion")) {
+            return TIER_COMMUNITY_GENERAL
+        }
+        return null
+    }
+
+    fun matchesLegacyHikaruThread(threadTitle: String, mediaId: Int): Boolean {
         val normalized = threadTitle.replace(whitespaceRegex, " ").trim()
         val escapedId = Regex.escape(mediaId.toString())
-        val formulaRegex = Regex(
-            "(?:^|\\|\\s*)(?:${Regex.escape("光")}\\s+)?$ASCII_SEARCH_PREFIX\\s+$escapedId(?=\\D|$)",
-            RegexOption.IGNORE_CASE,
-        )
         val tokenRegex = Regex(
-            "(?:${Regex.escape("光")}\\s+)?$ASCII_SEARCH_PREFIX\\s+$escapedId(?=\\D|$)",
+            "(?:${Regex.escape("光")}\s+)?$LEGACY_ASCII_PREFIX\s+$escapedId(?=\D|$)",
             RegexOption.IGNORE_CASE,
         )
-        return formulaRegex.containsMatchIn(normalized) || tokenRegex.containsMatchIn(normalized)
+        return tokenRegex.containsMatchIn(normalized)
     }
 
     /**
-     * Deterministically selects one canonical thread across all devices so users never split
-     * across duplicate threads: prefers unlocked threads first, then always the lowest/oldest
-     * AniList thread ID.
+     * Deterministically selects one canonical shared thread across every device:
+     * unlocked threads first -> highest match tier (0 > 1 > 2) -> lowest/oldest AniList thread ID.
      */
     fun pickCanonicalThread(
         candidates: List<AniListForumThread>,
-        mediaId: Int,
+        media: AniListMatchedMedia,
     ): AniListForumThread? = candidates
         .asSequence()
-        .filter { matchesHikaruThread(it.title, mediaId) }
-        .filter { it.mediaCategoryIds.isEmpty() || mediaId in it.mediaCategoryIds }
         .distinctBy { it.id }
+        .mapNotNull { thread ->
+            matchPriorityTier(thread, media)?.let { tier -> thread to tier }
+        }
         .sortedWith(
-            compareBy<AniListForumThread> { it.stats.isLocked }
-                .thenBy { it.id },
+            compareBy<Pair<AniListForumThread, Int>> { it.first.stats.isLocked }
+                .thenBy { it.second }
+                .thenBy { it.first.id },
         )
         .firstOrNull()
+        ?.first
 
-    fun buildInitialThreadBody(animeTitle: String, mediaId: Int): String {
-        val cleaned = animeTitle.replace(whitespaceRegex, " ").trim().ifBlank { "this anime" }
-        return "General anime discussion for **$cleaned** (AniList #$mediaId).\n\n" +
-            "Share your thoughts, favorite moments, and episode reactions below. " +
-            "Please tag spoilers using `~!spoiler!~` and follow AniList forum guidelines."
+    private fun normalizeForMatch(input: String): String =
+        input.lowercase()
+            .replace(nonAlnumRegex, " ")
+            .replace(whitespaceRegex, " ")
+            .trim()
+
+    private fun containsExcludedTopic(normalizedTitle: String): Boolean {
+        val padded = " $normalizedTitle "
+        return excludedTopicKeywords.any { keyword ->
+            val cleanKey = keyword.trim()
+            padded.contains(" $cleanKey ") || padded.startsWith(" $cleanKey ")
+        }
+    }
+
+    private fun collectNormalizedMediaTitles(media: AniListMatchedMedia): Set<String> =
+        listOfNotNull(
+            media.titleEnglish,
+            media.titleRomaji,
+            media.titleUserPreferred,
+            normalizeDisplayTitle(media.bestTitle),
+        )
+            .map(::normalizeForMatch)
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+    private const val INITIAL_BODY_VARIANTS = 4L
+}
+
+sealed interface ThreadCreationGateResult {
+    data object Allowed : ThreadCreationGateResult
+    data class RateLimited(val retryAfterSeconds: Long, val message: String) : ThreadCreationGateResult
+}
+
+/**
+ * Per-user safety limiter for `SaveThread` mutations so no AniList account can rapidly create
+ * multiple new threads and trip AniList's anti-spam cooldown (`Feature Blocked`).
+ *
+ * Limits: max 1 new thread every 2 minutes AND max 5 new threads per rolling 60-minute window.
+ */
+object ThreadCreationRateLimiter {
+    const val MIN_INTERVAL_MS = 120_000L
+    const val ROLLING_WINDOW_MS = 3_600_000L
+    const val MAX_THREADS_PER_HOUR = 5
+    private const val MILLIS_PER_SECOND = 1_000L
+
+    fun prune(timestampsMs: List<Long>, nowMs: Long): List<Long> =
+        timestampsMs
+            .filter { it in (nowMs - ROLLING_WINDOW_MS + 1L)..nowMs }
+            .sorted()
+
+    fun evaluate(recentTimestampsMs: List<Long>, nowMs: Long): ThreadCreationGateResult {
+        val active = prune(recentTimestampsMs, nowMs)
+        val latest = active.lastOrNull()
+        if (latest != null) {
+            val elapsed = nowMs - latest
+            if (elapsed < MIN_INTERVAL_MS) {
+                val waitSec = ((MIN_INTERVAL_MS - elapsed) + MILLIS_PER_SECOND - 1L) / MILLIS_PER_SECOND
+                return ThreadCreationGateResult.RateLimited(
+                    retryAfterSeconds = waitSec.coerceAtLeast(1L),
+                    message = "Safe thread cooldown active: wait ${waitSec}s before starting a new " +
+                        "discussion thread, or browse Famous threads.",
+                )
+            }
+        }
+        if (active.size >= MAX_THREADS_PER_HOUR) {
+            val oldestInWindow = active.first()
+            val remainingMs = (oldestInWindow + ROLLING_WINDOW_MS - nowMs).coerceAtLeast(MILLIS_PER_SECOND)
+            val waitSec = (remainingMs + MILLIS_PER_SECOND - 1L) / MILLIS_PER_SECOND
+            return ThreadCreationGateResult.RateLimited(
+                retryAfterSeconds = waitSec.coerceAtLeast(1L),
+                message = "Hourly safe thread limit reached ($MAX_THREADS_PER_HOUR/hr). Wait " +
+                    "${waitSec}s or join an existing Famous discussion.",
+            )
+        }
+        return ThreadCreationGateResult.Allowed
     }
 }
 

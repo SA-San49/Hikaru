@@ -68,6 +68,7 @@ class AnilistApi(val client: OkHttpClient, interceptor: AnilistInterceptor) {
                 .build()
             chain.proceed(request)
         }
+        .addInterceptor(AnilistPacingInterceptor())
         .rateLimit(permits = RATE_LIMIT_PERMITS, period = 1.minutes)
         .build()
 

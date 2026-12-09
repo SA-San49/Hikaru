@@ -876,14 +876,35 @@ class AniListCommentsStateHolder(
             matchedMedia != null
         if (existingThread == null && !canLazyCreate) return
 
+        if (existingThread == null && canLazyCreate) {
+            val viewerId = current.viewer?.id ?: 0
+            val nowMs = System.currentTimeMillis()
+            val gate = ThreadCreationRateLimiter.evaluate(
+                recentTimestampsMs = preferences.getThreadCreationTimestamps(viewerId),
+                nowMs = nowMs,
+            )
+            if (gate is ThreadCreationGateResult.RateLimited) {
+                _state.update { it.copy(statusNotice = gate.message) }
+                return
+            }
+        }
         _state.update { it.copy(composer = it.composer.copy(isPosting = true)) }
         scope.launch {
             try {
-                val targetThread = existingThread ?: repository.ensureHikaruThreadForPost(
-                    media = matchedMedia!!,
-                    fallbackAnimeTitle = animeTitle,
-                    cachedThreadId = preferences.getCanonicalThreadId(matchedMedia.mediaId),
-                )
+                val targetThread = if (existingThread != null) {
+                    existingThread
+                } else {
+                    val ensured = repository.ensureHikaruThreadForPost(
+                        media = matchedMedia!!,
+                        fallbackAnimeTitle = animeTitle,
+                        cachedThreadId = preferences.getCanonicalThreadId(matchedMedia.mediaId),
+                    )
+                    if (ensured.createdNew) {
+                        val viewerId = _state.value.viewer?.id ?: 0
+                        preferences.recordThreadCreation(viewerId, System.currentTimeMillis())
+                    }
+                    ensured.thread
+                }
                 if (current.discovery.mode == ThreadDiscoveryMode.HIKARU && matchedMedia != null) {
                     preferences.saveCanonicalThreadId(matchedMedia.mediaId, targetThread.id)
                 }
