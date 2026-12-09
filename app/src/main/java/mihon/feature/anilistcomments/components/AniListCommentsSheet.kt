@@ -654,8 +654,8 @@ private fun ThreadPickerPane(
             errorMessage != null -> {
                 CommentsEmptyOrError(
                     message = errorMessage,
-                    showRetry = true,
-                    onRetry = { onDiscoveryAction(DiscoveryAction.Refresh) },
+                    actionLabel = "Retry",
+                    onAction = { onDiscoveryAction(DiscoveryAction.Refresh) },
                 )
             }
             discovery.threads.isEmpty() -> {
@@ -664,7 +664,7 @@ private fun ThreadPickerPane(
                 } else {
                     "No AniList threads matched your search."
                 }
-                CommentsEmptyOrError(message = emptyText, showRetry = false, onRetry = {})
+                CommentsEmptyOrError(message = emptyText, actionLabel = null, onAction = {})
             }
             else -> {
                 LazyColumn(
