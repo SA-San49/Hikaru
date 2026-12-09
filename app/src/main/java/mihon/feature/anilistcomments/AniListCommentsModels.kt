@@ -180,8 +180,8 @@ object HikaruThreadFormula {
     private const val TIER_COMMUNITY_GENERAL = 1
     private const val TIER_LEGACY_BRANDED = 2
 
-    private val whitespaceRegex = Regex("\s+")
-    private val nonAlnumRegex = Regex("[^\p{L}\p{N}\s]")
+    private val whitespaceRegex = Regex("\\s+")
+    private val nonAlnumRegex = Regex("[^\\p{L}\\p{N}\\s]")
     private val excludedTopicKeywords = listOf(
         "episode",
         "ep ",
@@ -296,7 +296,7 @@ object HikaruThreadFormula {
         val normalized = threadTitle.replace(whitespaceRegex, " ").trim()
         val escapedId = Regex.escape(mediaId.toString())
         val tokenRegex = Regex(
-            "(?:${Regex.escape("光")}\s+)?$LEGACY_ASCII_PREFIX\s+$escapedId(?=\D|$)",
+            "(?:${Regex.escape("光")}\\s+)?$LEGACY_ASCII_PREFIX\\s+$escapedId(?=\\D|$)",
             RegexOption.IGNORE_CASE,
         )
         return tokenRegex.containsMatchIn(normalized)
