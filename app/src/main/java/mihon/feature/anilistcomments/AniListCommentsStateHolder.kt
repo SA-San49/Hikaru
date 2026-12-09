@@ -132,6 +132,7 @@ class AniListCommentsStateHolder(
 
     private var loadJob: Job? = null
     private var gifJob: Job? = null
+    private val pendingLikeIds = HashSet<Int>()
 
     init {
         hydrateFromLocalCache()
@@ -774,6 +775,7 @@ class AniListCommentsStateHolder(
     }
 
     private fun toggleLike(commentId: Int) {
+        if (!pendingLikeIds.add(commentId)) return
         scope.launch {
             try {
                 val (newLikeCount, nowLiked) = repository.toggleCommentLike(commentId)
@@ -793,6 +795,8 @@ class AniListCommentsStateHolder(
                 throw e
             } catch (e: Exception) {
                 _state.update { it.copy(statusNotice = e.message ?: "Failed to update like") }
+            } finally {
+                pendingLikeIds.remove(commentId)
             }
         }
     }
@@ -860,6 +864,10 @@ class AniListCommentsStateHolder(
         val current = _state.value
         val body = current.composer.text.trim()
         if (body.isEmpty() || current.composer.isPosting) return
+        if (!CommentContentParser.isValidCommentSubmission(body)) {
+            _state.update { it.copy(statusNotice = "Please enter a longer comment before posting.") }
+            return
+        }
 
         val existingThread = current.discovery.activeThread
         val matchedMedia = current.discovery.matchedMedia

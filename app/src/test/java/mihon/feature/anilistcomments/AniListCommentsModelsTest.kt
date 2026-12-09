@@ -11,6 +11,8 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
+private const val MIN_ANILIST_THREAD_BODY_LENGTH = 10
+
 class AniListCommentsModelsTest {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -234,6 +236,27 @@ class AniListCommentsModelsTest {
         assertEquals("Persistent comment", restoredComments.first().displayBody)
         assertEquals(1, restoredComments.first().childComments.size)
         assertTrue(restoredComments.first().childComments.first().votes.isDisliked)
+    }
+
+
+    @Test
+    fun `comment submission validator rejects punctuation-only text and accepts meaningful content`() {
+        assertFalse(CommentContentParser.isValidCommentSubmission(""))
+        assertFalse(CommentContentParser.isValidCommentSubmission("   "))
+        assertFalse(CommentContentParser.isValidCommentSubmission("."))
+        assertFalse(CommentContentParser.isValidCommentSubmission("...!?"))
+        assertTrue(CommentContentParser.isValidCommentSubmission("Peak episode"))
+        assertTrue(CommentContentParser.isValidCommentSubmission("神回"))
+        assertTrue(CommentContentParser.isValidCommentSubmission("img220(https://cdn.otakugifs.xyz/gifs/laugh/a.gif)"))
+    }
+
+    @Test
+    fun `initial Hikaru thread body satisfies AniList minimum length without promo boilerplate`() {
+        val body = HikaruThreadFormula.buildInitialThreadBody("SAKAMOTO DAYS", 177709)
+        assertTrue(body.length >= MIN_ANILIST_THREAD_BODY_LENGTH)
+        assertTrue(body.contains("SAKAMOTO DAYS"))
+        assertTrue(body.contains("177709"))
+        assertFalse(body.contains("created via", ignoreCase = true))
     }
 
     private fun sampleThread(

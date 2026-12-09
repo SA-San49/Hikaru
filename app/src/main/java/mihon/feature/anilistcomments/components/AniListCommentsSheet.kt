@@ -95,7 +95,7 @@ private const val DIVIDER_ALPHA = 0.25f
 private const val BORDER_ALPHA = 0.45f
 private const val SHEET_HEIGHT_FRACTION = 0.92f
 private const val LOCKED_HEIGHT_FRACTION = 0.56f
-private const val STATUS_NOTICE_DURATION_MS = 2800L
+private const val STATUS_NOTICE_DURATION_MS = 4800L
 private const val ACTIVE_FILTER_GOLD_HEX = 0xFFE5B84BL
 
 private data class SheetUiCallbacks(
@@ -382,6 +382,11 @@ private fun UnlockedAniListCommentsContent(
                     onCommentAction = stateHolder::onCommentAction,
                     onLoadMore = stateHolder::loadMoreComments,
                     onRetry = { stateHolder.onDiscoveryAction(DiscoveryAction.Refresh) },
+                    onBrowseFamous = {
+                        stateHolder.onDiscoveryAction(
+                            DiscoveryAction.SelectMode(ThreadDiscoveryMode.FAMOUS_DISCUSSIONS),
+                        )
+                    },
                 )
             }
         }
@@ -762,6 +767,7 @@ private fun CommentsListPane(
     onCommentAction: (CommentItemAction) -> Unit,
     onLoadMore: () -> Unit,
     onRetry: () -> Unit,
+    onBrowseFamous: () -> Unit,
 ) {
     when {
         uiState.comments.isLoading || uiState.discovery.isLoadingThreads -> {
@@ -777,15 +783,16 @@ private fun CommentsListPane(
         uiState.errorMessage != null -> {
             CommentsEmptyOrError(
                 message = uiState.errorMessage,
-                showRetry = true,
-                onRetry = onRetry,
+                actionLabel = "Retry",
+                onAction = onRetry,
             )
         }
         uiState.discovery.activeThread == null && uiState.discovery.mode == ThreadDiscoveryMode.HIKARU -> {
             CommentsEmptyOrError(
-                message = "No 光 Hikaru discussion yet.\nSend the first comment below to start the shared thread for everyone!",
-                showRetry = false,
-                onRetry = onRetry,
+                message = "No 光 Hikaru discussion yet.\nSend the first comment below to start the shared thread, " +
+                    "or browse existing Famous anime threads.",
+                actionLabel = "Browse Famous Threads",
+                onAction = onBrowseFamous,
             )
         }
         uiState.comments.visibleComments.isEmpty() -> {
@@ -796,8 +803,8 @@ private fun CommentsListPane(
             }
             CommentsEmptyOrError(
                 message = emptyMessage,
-                showRetry = false,
-                onRetry = onRetry,
+                actionLabel = null,
+                onAction = onRetry,
             )
         }
         else -> {
@@ -839,8 +846,8 @@ private fun CommentsListPane(
 @Composable
 private fun CommentsEmptyOrError(
     message: String,
-    showRetry: Boolean,
-    onRetry: () -> Unit,
+    actionLabel: String?,
+    onAction: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -856,16 +863,17 @@ private fun CommentsEmptyOrError(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        if (showRetry) {
+        if (actionLabel != null) {
             Spacer(modifier = Modifier.height(LargeGap))
-            OutlinedButton(onClick = onRetry) {
+            OutlinedButton(onClick = onAction) {
+                val icon = if (actionLabel == "Retry") Icons.Outlined.Refresh else Icons.Outlined.Forum
                 Icon(
-                    imageVector = Icons.Outlined.Refresh,
+                    imageVector = icon,
                     contentDescription = null,
                     modifier = Modifier.size(SmallIconSize),
                 )
                 Spacer(modifier = Modifier.width(SmallGap))
-                Text("Retry")
+                Text(actionLabel)
             }
         }
     }

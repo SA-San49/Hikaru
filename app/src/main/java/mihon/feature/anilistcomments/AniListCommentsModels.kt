@@ -228,8 +228,9 @@ object HikaruThreadFormula {
 
     fun buildInitialThreadBody(animeTitle: String, mediaId: Int): String {
         val cleaned = animeTitle.replace(whitespaceRegex, " ").trim().ifBlank { "this anime" }
-        return "Community discussion thread for **$cleaned** (AniList ID: $mediaId) created via **光 Hikaru**.\n\n" +
-            "Please tag spoilers using `~!spoiler!~` and keep the conversation respectful!"
+        return "General anime discussion for **$cleaned** (AniList #$mediaId).\n\n" +
+            "Share your thoughts, favorite moments, and episode reactions below. " +
+            "Please tag spoilers using `~!spoiler!~` and follow AniList forum guidelines."
     }
 }
 
@@ -349,6 +350,19 @@ object CommentContentParser {
         }
         val mentioned = inlineEpisodeMentionRegex.find(rawBody)?.groupValues?.getOrNull(1)?.toIntOrNull()
         return mentioned to trimmed
+    }
+
+    /**
+     * AniList rejects blank or punctuation-only comments (e.g. ".") with "Comment cannot be empty".
+     * Require at least one letter/digit or an embedded image/GIF/URL before sending a mutation.
+     */
+    private val mediaSubmissionMarkers = listOf("img(", "img220(", "http://", "https://")
+
+    fun isValidCommentSubmission(body: String): Boolean {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return false
+        val hasMediaMarker = mediaSubmissionMarkers.any { trimmed.contains(it, ignoreCase = true) }
+        return trimmed.any { it.isLetterOrDigit() } || hasMediaMarker
     }
 
     fun formatCommentForPost(body: String, episodeTag: Int?): String {

@@ -31,7 +31,18 @@ class CloudflareInterceptor(
 
     override fun shouldIntercept(response: Response): Boolean {
         // Check if Cloudflare anti-bot is on
-        return response.code in ERROR_CODES && response.header("Server") in SERVER_CHECK
+        if (response.code !in ERROR_CODES || response.header("Server") !in SERVER_CHECK) {
+            return false
+        }
+        // Always intercept explicit Cloudflare challenge responses
+        if (response.header("cf-mitigated").equals("challenge", ignoreCase = true)) {
+            return true
+        }
+        // Never hijack JSON/GraphQL API error responses (e.g. AniList 403/503 JSON) into a WebView
+        val contentType = response.header("Content-Type").orEmpty()
+        val isJsonApi = contentType.contains("application/json", ignoreCase = true) ||
+            contentType.contains("application/graphql-response+json", ignoreCase = true)
+        return !isJsonApi
     }
 
     override fun intercept(

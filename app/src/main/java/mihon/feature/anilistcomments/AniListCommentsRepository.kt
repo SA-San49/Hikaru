@@ -11,8 +11,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
@@ -30,6 +32,12 @@ import tachiyomi.core.common.util.lang.withIOContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
+class AniListCommentsApiException(
+    message: String,
+    val isFeatureBlocked: Boolean = false,
+    val statusCode: Int? = null,
+) : IllegalStateException(message)
+
 data class HikaruThreadLookupResult(
     val thread: AniListForumThread?,
     val cachedIdWasStale: Boolean,
@@ -40,6 +48,9 @@ class AniListCommentsRepository(
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
+    @Volatile
+    private var cachedViewer: AniListViewerProfile? = null
+
     val isLoggedIn: Boolean
         get() = trackerManager.aniList.isLoggedIn
 
@@ -47,9 +58,14 @@ class AniListCommentsRepository(
         get() = trackerManager.aniList.isLoggedInFlow
 
     suspend fun fetchViewer(): AniListViewerProfile? = withIOContext {
-        if (!isLoggedIn) return@withIOContext null
+        if (!isLoggedIn) {
+            cachedViewer = null
+            return@withIOContext null
+        }
+        cachedViewer?.let { return@withIOContext it }
         val data = executeGraphQl(query = VIEWER_QUERY, variables = buildJsonObject {})
         AniListCommentsJsonParser.parseViewer(data["Viewer"] as? JsonObject)
+            ?.also { cachedViewer = it }
     }
 
     suspend fun getMediaById(mediaId: Int): AniListMatchedMedia? = withIOContext {
@@ -158,32 +174,12 @@ class AniListCommentsRepository(
 
         val candidates = mutableListOf<AniListForumThread>()
 
-        // Pass 2: Pure ASCII search tokens (CJK '光' breaks AniList's search tokenizer and returns 0)
-        for (query in HikaruThreadFormula.buildAsciiSearchQueries(media.mediaId)) {
-            val scoped = queryThreads(
-                mediaCategoryId = media.mediaId,
-                search = query,
-                page = 1,
-                perPage = HIKARU_SEARCH_PER_PAGE,
-                sort = listOf("ID"),
-            )
-            candidates += scoped.items
-        }
-        for (query in HikaruThreadFormula.buildAsciiSearchQueries(media.mediaId)) {
-            val global = queryThreads(
-                mediaCategoryId = null,
-                search = query,
-                page = 1,
-                perPage = HIKARU_SEARCH_PER_PAGE,
-                sort = listOf("ID"),
-            )
-            candidates += global.items
-        }
-
-        // Pass 3: Authoritative paginated scan on mediaCategoryId sorted oldest-first (ID asc).
-        // Completely immune to AniList search indexing lag and relevance ordering.
+        // Pass 2 (Primary): Authoritative paginated scan on mediaCategoryId sorted oldest-first
+        // (ID asc). Finds the thread in 1 single request for almost every anime, stays immune to
+        // AniList search indexing lag, and avoids burst queries that trip AniList's 30 req/min cap.
         var page = 1
         var hasNext = true
+        var foundUnlockedOldest = false
         while (hasNext && page <= MAX_MEDIA_SCAN_PAGES) {
             val pageResult = queryThreads(
                 mediaCategoryId = media.mediaId,
@@ -193,13 +189,37 @@ class AniListCommentsRepository(
                 sort = listOf("ID"),
             )
             candidates += pageResult.items
-            val foundUnlockedOldest = pageResult.items.any { thread ->
+            foundUnlockedOldest = pageResult.items.any { thread ->
                 !thread.stats.isLocked &&
                     HikaruThreadFormula.matchesHikaruThread(thread.title, media.mediaId)
             }
             if (foundUnlockedOldest) break
             hasNext = pageResult.hasNextPage
             page += 1
+        }
+
+        // Pass 3 (Fallback): Only query pure ASCII search tokens if the media scan did not find an
+        // unlocked match (catches threads missing mediaCategoryId or anime exceeding scan cap).
+        if (!foundUnlockedOldest) {
+            val primaryAscii = HikaruThreadFormula.buildAsciiSearchQueries(media.mediaId).first()
+            candidates += queryThreads(
+                mediaCategoryId = null,
+                search = primaryAscii,
+                page = 1,
+                perPage = HIKARU_SEARCH_PER_PAGE,
+                sort = listOf("ID"),
+            ).items
+            if (hasNext) {
+                for (query in HikaruThreadFormula.buildAsciiSearchQueries(media.mediaId)) {
+                    candidates += queryThreads(
+                        mediaCategoryId = media.mediaId,
+                        search = query,
+                        page = 1,
+                        perPage = HIKARU_SEARCH_PER_PAGE,
+                        sort = listOf("ID"),
+                    ).items
+                }
+            }
         }
 
         val winner = HikaruThreadFormula.pickCanonicalThread(candidates, media.mediaId)
@@ -311,7 +331,7 @@ class AniListCommentsRepository(
                 put("parentCommentId", parentCommentId)
             }
         }
-        val data = executeGraphQl(query = SAVE_COMMENT_MUTATION, variables = variables)
+        val data = executeGraphQl(query = SAVE_COMMENT_MUTATION, variables = variables, isMutation = true)
         val commentObj = data["SaveThreadComment"] as? JsonObject
         AniListCommentsJsonParser.parseComment(
             obj = commentObj,
@@ -333,7 +353,7 @@ class AniListCommentsRepository(
             put("threadId", threadId)
             put("comment", formatted)
         }
-        val data = executeGraphQl(query = SAVE_COMMENT_MUTATION, variables = variables)
+        val data = executeGraphQl(query = SAVE_COMMENT_MUTATION, variables = variables, isMutation = true)
         val commentObj = data["SaveThreadComment"] as? JsonObject
         AniListCommentsJsonParser.parseComment(
             obj = commentObj,
@@ -344,14 +364,14 @@ class AniListCommentsRepository(
 
     suspend fun deleteComment(commentId: Int): Boolean = withIOContext {
         val variables = buildJsonObject { put("id", commentId) }
-        val data = executeGraphQl(query = DELETE_COMMENT_MUTATION, variables = variables)
+        val data = executeGraphQl(query = DELETE_COMMENT_MUTATION, variables = variables, isMutation = true)
         val resultObj = data["DeleteThreadComment"] as? JsonObject
         resultObj?.get("deleted")?.jsonPrimitive?.booleanOrNull == true
     }
 
     suspend fun toggleCommentLike(commentId: Int): Pair<Int, Boolean> = withIOContext {
         val variables = buildJsonObject { put("id", commentId) }
-        val data = executeGraphQl(query = TOGGLE_COMMENT_LIKE_MUTATION, variables = variables)
+        val data = executeGraphQl(query = TOGGLE_COMMENT_LIKE_MUTATION, variables = variables, isMutation = true)
         val resultObj = data["ToggleLikeV2"] as? JsonObject
         val likeCount = resultObj?.get("likeCount")?.jsonPrimitive?.intOrNull ?: 0
         val isLiked = resultObj?.get("isLiked")?.jsonPrimitive?.booleanOrNull ?: false
@@ -407,7 +427,7 @@ class AniListCommentsRepository(
             put("categories", buildJsonArray { add(ANIME_CATEGORY_ID) })
             put("mediaCategories", buildJsonArray { add(mediaId) })
         }
-        val data = executeGraphQl(query = CREATE_THREAD_MUTATION, variables = variables)
+        val data = executeGraphQl(query = CREATE_THREAD_MUTATION, variables = variables, isMutation = true, isThreadCreation = true)
         val threadObj = data["SaveThread"] as? JsonObject
         return AniListCommentsJsonParser.parseThread(threadObj)
             ?: error("Could not create the Hikaru discussion thread on AniList")
@@ -449,7 +469,12 @@ class AniListCommentsRepository(
         )
     }
 
-    private suspend fun executeGraphQl(query: String, variables: JsonObject): JsonObject {
+    private suspend fun executeGraphQl(
+        query: String,
+        variables: JsonObject,
+        isMutation: Boolean = false,
+        isThreadCreation: Boolean = false,
+    ): JsonObject {
         val payload = buildJsonObject {
             put("query", query)
             put("variables", variables)
@@ -458,38 +483,131 @@ class AniListCommentsRepository(
             url = ANILIST_GRAPHQL_URL,
             body = payload.toString().toRequestBody(jsonMime),
         )
-        val response = trackerManager.aniList.api.newAuthCall(request).await()
-        response.use { res ->
-            val rawBody = res.body.string()
-            if (res.code == HTTP_TOO_MANY_REQUESTS) {
-                error("AniList rate limit reached. Please wait a moment and retry.")
-            }
-            if (res.code == HTTP_UNAUTHORIZED) {
-                error("Your AniList session expired. Please sign in again.")
-            }
-            val root = try {
-                json.parseToJsonElement(rawBody).jsonObject
-            } catch (e: Exception) {
-                if (!res.isSuccessful) {
-                    error("AniList request failed (HTTP ${res.code})")
-                }
-                throw e
-            }
-            val errors = root["errors"]?.jsonArray
-            if (errors != null && errors.isNotEmpty()) {
-                val message = errors.firstOrNull()
-                    ?.jsonObject
-                    ?.get("message")
-                    ?.jsonPrimitive
-                    ?.contentOrNull
-                    ?: "AniList returned an error"
-                error(message)
-            }
-            if (!res.isSuccessful) {
-                error("AniList request failed (HTTP ${res.code})")
-            }
-            return root["data"] as? JsonObject ?: error("Empty response from AniList")
+        val firstAttempt = executeRawGraphQl(request)
+        val finalAttempt = if (!isMutation && firstAttempt.first in TRANSIENT_SERVER_CODES) {
+            delay(TRANSIENT_RETRY_DELAY_MS)
+            executeRawGraphQl(request)
+        } else {
+            firstAttempt
         }
+        return parseGraphQlResponse(
+            statusCode = finalAttempt.first,
+            retryAfterHeader = finalAttempt.second,
+            rawBody = finalAttempt.third,
+            isThreadCreation = isThreadCreation,
+        )
+    }
+
+    private suspend fun executeRawGraphQl(request: okhttp3.Request): Triple<Int, String?, String> {
+        val response = trackerManager.aniList.api.newAuthCall(request).await()
+        return response.use { res ->
+            Triple(res.code, res.header("Retry-After"), res.body.string())
+        }
+    }
+
+    private fun parseGraphQlResponse(
+        statusCode: Int,
+        retryAfterHeader: String?,
+        rawBody: String,
+        isThreadCreation: Boolean,
+    ): JsonObject {
+        if (statusCode == HTTP_TOO_MANY_REQUESTS) {
+            val retryAfter = retryAfterHeader?.trim()?.toLongOrNull()
+            val waitHint = if (retryAfter != null && retryAfter > 0L) {
+                " Please wait ${retryAfter}s and retry."
+            } else {
+                " Please wait a moment and retry."
+            }
+            throw AniListCommentsApiException(
+                message = "AniList rate limit reached.$waitHint",
+                statusCode = HTTP_TOO_MANY_REQUESTS,
+            )
+        }
+        if (statusCode == HTTP_UNAUTHORIZED) {
+            throw AniListCommentsApiException(
+                message = "Your AniList session expired. Please sign in again.",
+                statusCode = HTTP_UNAUTHORIZED,
+            )
+        }
+        val isSuccess = statusCode in HTTP_OK_MIN..HTTP_OK_MAX
+        val root = try {
+            json.parseToJsonElement(rawBody).jsonObject
+        } catch (e: Exception) {
+            if (!isSuccess) {
+                throw buildNonJsonHttpError(statusCode, isThreadCreation)
+            }
+            throw e
+        }
+        val errors = root["errors"]?.jsonArray
+        if (errors != null && errors.isNotEmpty()) {
+            throw buildGraphQlApiException(errors, statusCode, isThreadCreation)
+        }
+        if (!isSuccess) {
+            throw buildNonJsonHttpError(statusCode, isThreadCreation)
+        }
+        return root["data"] as? JsonObject
+            ?: throw AniListCommentsApiException("Empty response from AniList", statusCode = statusCode)
+    }
+
+    private fun buildGraphQlApiException(
+        errors: JsonArray,
+        httpStatus: Int,
+        isThreadCreation: Boolean,
+    ): AniListCommentsApiException {
+        val firstObj = errors.firstOrNull() as? JsonObject
+        val validationMessage = extractFirstValidationMessage(firstObj)
+        val rawMessage = firstObj?.get("message")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val bodyStatus = firstObj?.get("status")?.jsonPrimitive?.intOrNull ?: httpStatus
+        if (validationMessage != null) {
+            return AniListCommentsApiException(message = validationMessage, statusCode = bodyStatus)
+        }
+        val isBlocked = rawMessage.contains("Feature Blocked", ignoreCase = true) ||
+            bodyStatus == HTTP_FORBIDDEN
+        if (isBlocked) {
+            val friendly = if (isThreadCreation) {
+                "AniList blocked creating a new thread on this account (anti-spam or cooldown limit). " +
+                    "Switch to Famous discussions or try again later."
+            } else {
+                "AniList temporarily blocked this forum action on your account or IP " +
+                    "(anti-spam/cooldown limit). Wait a bit or disable VPN and retry."
+            }
+            return AniListCommentsApiException(
+                message = friendly,
+                isFeatureBlocked = true,
+                statusCode = bodyStatus,
+            )
+        }
+        val finalMessage = rawMessage.ifBlank { "AniList returned an error (HTTP $bodyStatus)" }
+        return AniListCommentsApiException(message = finalMessage, statusCode = bodyStatus)
+    }
+
+    private fun extractFirstValidationMessage(errorObj: JsonObject?): String? {
+        val validation = errorObj?.get("validation") as? JsonObject ?: return null
+        for (value in validation.values) {
+            val arr = value as? JsonArray ?: continue
+            val firstMsg = arr.firstOrNull()?.jsonPrimitive?.contentOrNull?.trim()
+            if (!firstMsg.isNullOrBlank()) return firstMsg
+        }
+        return null
+    }
+
+    private fun buildNonJsonHttpError(httpStatus: Int, isThreadCreation: Boolean): AniListCommentsApiException {
+        if (httpStatus == HTTP_FORBIDDEN) {
+            val msg = if (isThreadCreation) {
+                "AniList blocked thread creation (HTTP 403). Try Famous discussions or wait a bit."
+            } else {
+                "AniList rejected this request (HTTP 403). Please wait a moment or disable VPN and retry."
+            }
+            return AniListCommentsApiException(
+                message = msg,
+                isFeatureBlocked = true,
+                statusCode = httpStatus,
+            )
+        }
+        return AniListCommentsApiException(
+            message = "AniList request failed (HTTP $httpStatus)",
+            statusCode = httpStatus,
+        )
     }
 
     companion object {
@@ -504,9 +622,21 @@ class AniListCommentsRepository(
         private const val MAX_MEDIA_SCAN_PAGES = 10
         private const val DEFAULT_MEDIA_SEARCH_LIMIT = 10
         private const val DEFAULT_GIF_FETCH_COUNT = 6
+        private const val HTTP_OK_MIN = 200
+        private const val HTTP_OK_MAX = 299
+        private const val TRANSIENT_RETRY_DELAY_MS = 1200L
         private const val HTTP_UNAUTHORIZED = 401
+        private const val HTTP_FORBIDDEN = 403
         private const val HTTP_NOT_FOUND = 404
         private const val HTTP_TOO_MANY_REQUESTS = 429
+        private const val HTTP_BAD_GATEWAY = 502
+        private const val HTTP_SERVICE_UNAVAILABLE = 503
+        private const val HTTP_GATEWAY_TIMEOUT = 504
+        private val TRANSIENT_SERVER_CODES = setOf(
+            HTTP_BAD_GATEWAY,
+            HTTP_SERVICE_UNAVAILABLE,
+            HTTP_GATEWAY_TIMEOUT,
+        )
 
         private val nonAlphaRegex = Regex("[^a-z]")
 
