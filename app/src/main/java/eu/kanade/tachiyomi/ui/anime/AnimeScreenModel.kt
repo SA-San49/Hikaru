@@ -33,6 +33,8 @@ import eu.kanade.presentation.anime.components.EpisodeDownloadAction
 import eu.kanade.presentation.util.formattedMessage
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.model.Credit
+import eu.kanade.tachiyomi.data.comments.CommentsSessionController
+import eu.kanade.tachiyomi.data.comments.model.CommentEpisodeOption
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
@@ -2244,6 +2246,42 @@ class AnimeScreenModel(
     fun showTrackDialog() = updateSuccessState { it.copySuccess(dialog = Dialog.TrackSheet) }
     fun showCoverDialog() = updateSuccessState { it.copySuccess(dialog = Dialog.FullCover) }
     fun showEditAnimeInfoDialog() = updateSuccessState { it.copySuccess(dialog = Dialog.EditAnimeInfo(it.anime)) }
+
+    val commentsController: CommentsSessionController by lazy {
+        CommentsSessionController(
+            scope = screenModelScope,
+            api = Injekt.get(),
+            prefs = Injekt.get(),
+            mediaResolver = Injekt.get(),
+            imageUploader = Injekt.get(),
+            klipyGifClient = Injekt.get(),
+            trackerManager = trackerManager,
+        )
+    }
+
+    fun openCommentsOverlay() {
+        val state = successState ?: return
+        val ascendingEpisodes = state.processedEpisodes.sortedBy { it.episode.episodeNumber }
+        val episodeOptions = ascendingEpisodes.map { item ->
+            CommentEpisodeOption(
+                episodeNumber = kotlin.math.floor(item.episode.episodeNumber).toInt(),
+                title = item.episode.name,
+                seen = item.episode.seen,
+                episodeId = item.episode.id,
+            )
+        }.distinctBy { it.episodeNumber }
+        val currentEp = ascendingEpisodes
+            .firstOrNull { !it.episode.seen }
+            ?.let { kotlin.math.floor(it.episode.episodeNumber).toInt() }
+            ?: ascendingEpisodes.lastOrNull { it.episode.seen }
+                ?.let { kotlin.math.floor(it.episode.episodeNumber).toInt() }
+        commentsController.open(
+            anime = state.anime,
+            trackItems = state.trackItems,
+            episodeOptions = episodeOptions,
+            currentEpisode = currentEp,
+        )
+    }
     
     fun toggleExcludedScanlator(scanlator: String) {
         val state = successState ?: return

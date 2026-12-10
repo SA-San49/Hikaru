@@ -1,9 +1,7 @@
 package eu.kanade.tachiyomi.data.track.anilist
 
 import android.net.Uri
-import android.os.Build
 import androidx.core.net.toUri
-import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.animesource.model.Credit
 import eu.kanade.tachiyomi.data.database.models.Track
 import eu.kanade.tachiyomi.data.track.anilist.dto.ALAddAnimeResult
@@ -19,8 +17,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
-import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
-import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
 import eu.kanade.tachiyomi.network.interceptor.rateLimit
 import eu.kanade.tachiyomi.network.jsonMime
 import eu.kanade.tachiyomi.network.parseAs
@@ -30,7 +26,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
-import okhttp3.CookieJar
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import tachiyomi.core.common.util.lang.withIOContext
@@ -52,24 +47,7 @@ class AnilistApi(val client: OkHttpClient, interceptor: AnilistInterceptor) {
      * HTTP 429. Keep both clients on the same limiter instance.
      */
     private val rateLimitedClient = client.newBuilder()
-        .apply {
-            // Strip WebView Cloudflare & browser UA interceptors and cookies from the stateless
-            // AniList JSON GraphQL client so origin 403/503 errors are never hijacked as Cloudflare
-            // challenges and stale laravel_session cookies never collide with Bearer tokens.
-            interceptors().removeAll { it is CloudflareInterceptor || it is UserAgentInterceptor }
-        }
-        .cookieJar(CookieJar.NO_COOKIES)
-        .addInterceptor { chain ->
-            val request = chain.request().newBuilder()
-                .header("Accept", "application/json")
-                .header("Referer", ANILIST_REFERER)
-                .header("Origin", ANILIST_REFERER)
-                .header("User-Agent", anilistUserAgent())
-                .build()
-            chain.proceed(request)
-        }
-        .addInterceptor(AnilistPacingInterceptor())
-        .rateLimit(permits = RATE_LIMIT_PERMITS, period = 1.minutes)
+        .rateLimit(permits = 80, period = 1.minutes)
         .build()
 
     private val authClient = rateLimitedClient.newBuilder()
@@ -77,8 +55,6 @@ class AnilistApi(val client: OkHttpClient, interceptor: AnilistInterceptor) {
         .build()
 
     fun newPublicCall(request: okhttp3.Request) = rateLimitedClient.newCall(request)
-
-    fun newAuthCall(request: okhttp3.Request) = authClient.newCall(request)
 
     suspend fun addLibAnime(track: Track): Track {
         return withIOContext {
@@ -803,11 +779,6 @@ class AnilistApi(val client: OkHttpClient, interceptor: AnilistInterceptor) {
         private const val API_URL = "https://graphql.anilist.co/"
         private const val BASE_URL = "https://anilist.co/api/v2/"
         private const val BASE_ANIME_URL = "https://anilist.co/anime/"
-        private const val ANILIST_REFERER = "https://anilist.co"
-        private const val RATE_LIMIT_PERMITS = 28
-
-        private fun anilistUserAgent(): String =
-            "Hikaru/${BuildConfig.VERSION_NAME} (Android ${Build.VERSION.SDK_INT}; +https://github.com/SA-San49/Hikaru)"
 
         fun animeUrl(mediaId: Long): String {
             return BASE_ANIME_URL + mediaId

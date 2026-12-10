@@ -1,5 +1,11 @@
 package eu.kanade.presentation.anime.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.StartOffset
+import androidx.compose.animation.core.StartOffsetType
+import androidx.compose.animation.core.repeatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -97,6 +103,7 @@ fun AnimeEpisodeListItem(
     // AM (FILE_SIZE) -->
     fileSize: Long?,
     // <-- AM (FILE_SIZE)
+    highlighted: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val downloadState = downloadStateProvider()
@@ -162,6 +169,7 @@ fun AnimeEpisodeListItem(
                 onClick = onClick,
                 onDownloadClick = onDownloadClick,
                 fileSize = fileSize,
+                highlighted = highlighted,
             )
         }
     } else {
@@ -185,6 +193,7 @@ fun AnimeEpisodeListItem(
             onClick = onClick,
             onDownloadClick = onDownloadClick,
             fileSize = fileSize,
+            highlighted = highlighted,
             modifier = modifier,
         )
     }
@@ -211,12 +220,33 @@ private fun EpisodeItemRow(
     onClick: () -> Unit,
     onDownloadClick: ((EpisodeDownloadAction) -> Unit)?,
     fileSize: Long?,
+    highlighted: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
+    val highlightColor by animateColorAsState(
+        targetValue = if (highlighted) {
+            MaterialTheme.colorScheme.surfaceTint.copy(alpha = 0.16f)
+        } else {
+            Color.Transparent
+        },
+        animationSpec = if (highlighted) {
+            repeatable(
+                iterations = 5,
+                animation = tween(durationMillis = 200),
+                repeatMode = RepeatMode.Reverse,
+                initialStartOffset = StartOffset(offsetMillis = 350, offsetType = StartOffsetType.Delay),
+            )
+        } else {
+            tween(durationMillis = 200)
+        },
+        label = "episode_highlight",
+    )
+
     Row(
         modifier = modifier
             .tvListItemFocusHighlight()
             .selectedBackground(selected)
+            .background(highlightColor)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick,

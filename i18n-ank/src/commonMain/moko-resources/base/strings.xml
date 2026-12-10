@@ -228,4 +228,5 @@
 
     <string name="action_clear_anime">Clear anime</string>
     <string name="episodes_from_database">Episodes &amp; History from Database</string>
+    <string name="action_comments">Comments</string>
 </resources>

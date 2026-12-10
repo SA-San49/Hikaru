@@ -19,6 +19,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cafe.adriel.voyager.core.model.rememberScreenModel
@@ -29,6 +30,8 @@ import eu.kanade.core.util.ifSourcesLoaded
 import eu.kanade.domain.anime.model.hasCustomCover
 import tachiyomi.domain.anime.model.toSAnime
 import eu.kanade.presentation.anime.AnimeScreen
+import eu.kanade.presentation.anime.comments.AnimeCommentsOverlay
+import eu.kanade.presentation.anime.comments.AnimeCommentsOverlayActions
 import eu.kanade.presentation.theme.DynamicTachiyomiTheme
 import eu.kanade.tachiyomi.util.system.CoverColorObserver
 import tachiyomi.domain.anime.model.asAnimeCover
@@ -38,7 +41,13 @@ import eu.kanade.presentation.anime.EpisodeOptionsDialogScreen
 import eu.kanade.presentation.anime.EpisodeSettingsDialog
 import eu.kanade.domain.connections.service.ConnectionsPreferences
 import eu.kanade.presentation.anime.components.AnimeCoverDialog
+import eu.kanade.tachiyomi.data.comments.CommentAuthStep
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
+import eu.kanade.tachiyomi.data.track.TrackerManager
+import eu.kanade.tachiyomi.data.track.anilist.AnilistApi
+import eu.kanade.tachiyomi.util.system.openInBrowser
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import eu.kanade.presentation.anime.components.ClearAnimeDialog
 import eu.kanade.presentation.anime.components.DeleteEpisodesDialog
@@ -77,12 +86,6 @@ import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.setting.SettingsScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import eu.kanade.tachiyomi.util.system.copyToClipboard
-import mihon.feature.anilistcomments.components.AniListCommentsSheet
-import mihon.feature.anilistcomments.CommentEpisodeOption
-import kotlinx.collections.immutable.toImmutableList
-import eu.kanade.tachiyomi.util.system.openInBrowser
-import eu.kanade.tachiyomi.data.track.anilist.AnilistApi
-import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.launch
@@ -171,7 +174,63 @@ class AnimeScreen(
         val vibrantColor = vibrantColors[successState.anime.id] ?: successState.anime.asAnimeCover().vibrantCoverColor
 
         DynamicTachiyomiTheme(colorSeed = vibrantColor) {
-            var showCommentsSheet by remember { mutableStateOf(false) }
+            val commentsState by screenModel.commentsController.state.collectAsStateWithLifecycle()
+            val trackerManager: TrackerManager = remember { Injekt.get() }
+            var jumpToEpisodeNumber by remember { mutableStateOf<Int?>(null) }
+
+            LifecycleResumeEffect(commentsState.isOpen, commentsState.authStep) {
+                if (commentsState.isOpen &&
+                    commentsState.authStep == CommentAuthStep.NEEDS_ANILIST_LOGIN &&
+                    trackerManager.aniList.isLoggedIn
+                ) {
+                    screenModel.commentsController.syncAnilistAuth()
+                }
+                onPauseOrDispose { }
+            }
+
+            val commentsActions = remember(screenModel, context) {
+                AnimeCommentsOverlayActions(
+                    onDismiss = screenModel.commentsController::close,
+                    onAnilistLogin = {
+                        context.openInBrowser(
+                            AnilistApi.authUrl(),
+                            forceDefaultBrowser = true,
+                        )
+                    },
+                    onSyncAuth = screenModel.commentsController::syncAnilistAuth,
+                    onAcceptRules = screenModel.commentsController::acceptRules,
+                    onRefresh = screenModel.commentsController::refreshFeed,
+                    onLoadMore = screenModel.commentsController::loadNextPage,
+                    onRetryLoadMore = screenModel.commentsController::retryLoadMore,
+                    onApplyFilter = screenModel.commentsController::applyFilter,
+                    onSearchQuery = screenModel.commentsController::setSearchQuery,
+                    onSearchMedia = screenModel.commentsController::searchMediaCandidates,
+                    onSelectMedia = screenModel.commentsController::selectMediaOverride,
+                    onVote = screenModel.commentsController::vote,
+                    onReply = { screenModel.commentsController.setComposerContext(replyingTo = it) },
+                    onEdit = { screenModel.commentsController.setComposerContext(editingComment = it) },
+                    onDelete = screenModel.commentsController::deleteComment,
+                    onBan = screenModel.commentsController::banUser,
+                    onReport = screenModel.commentsController::reportComment,
+                    onToggleReplies = { screenModel.commentsController.loadReplies(it, loadNextPage = false) },
+                    onLoadMoreReplies = { screenModel.commentsController.loadReplies(it, loadNextPage = true) },
+                    onRetryReplies = screenModel.commentsController::retryReplies,
+                    onAttachImageUri = screenModel.commentsController::attachImageUri,
+                    onRetryAttachment = screenModel.commentsController::retryAttachmentUpload,
+                    onSearchGifs = screenModel.commentsController::searchGifs,
+                    onAttachGifUrl = screenModel.commentsController::attachGifUrl,
+                    onRemoveAttachment = screenModel.commentsController::removeAttachment,
+                    onCancelComposerContext = { screenModel.commentsController.setComposerContext() },
+                    onSetComposerEpisodeTag = screenModel.commentsController::setComposerEpisodeTag,
+                    onSubmit = screenModel.commentsController::submit,
+                    onDismissWarning = screenModel.commentsController::clearTransientAlerts,
+                    onClearStatusMessage = screenModel.commentsController::clearStatusMessage,
+                    onEpisodeJump = { epNumber ->
+                        screenModel.commentsController.close()
+                        jumpToEpisodeNumber = epNumber
+                    },
+                )
+            }
 
             AnimeScreen(
                 state = successState,
@@ -268,6 +327,17 @@ class AnimeScreen(
                 onEpisodeSelected = screenModel::toggleSelection,
                 onAllEpisodeSelected = screenModel::toggleAllSelection,
                 onInvertSelection = screenModel::invertSelection,
+                onCommentsClicked = screenModel::openCommentsOverlay,
+                jumpToEpisodeNumber = jumpToEpisodeNumber,
+                onJumpEpisodeConsumed = { jumpToEpisodeNumber = null },
+                commentsOverlay = {
+                    AnimeCommentsOverlay(
+                        animeTitle = successState.anime.title,
+                        uiState = commentsState,
+                        hasAnilistAccount = trackerManager.aniList.isLoggedIn,
+                        actions = commentsActions,
+                    )
+                },
                 onEditIntervalClicked = screenModel::showSetAnimeFetchIntervalDialog.takeIf { successState.anime.favorite },
                 onToggleDiscoveryExpansion = screenModel::toggleDiscoveryExpansion,
                 onSettingsClicked = {
@@ -277,53 +347,7 @@ class AnimeScreen(
                 // AY -->
                 onSeasonClicked = { navigator.push(AnimeScreen(it.anime.id)) },
                 // <-- AY
-                onCommentsClicked = { showCommentsSheet = true },
-            )
-
-            if (showCommentsSheet) {
-                val trackedAniListId = remember(successState.trackItems) {
-                    successState.trackItems
-                        .firstOrNull { it.tracker.id == TrackerManager.ANILIST }
-                        ?.track
-                        ?.remoteId
-                        ?.toInt()
-                        ?.takeIf { it > 0 }
-                }
-                val commentEpisodes = remember(successState.episodes) {
-                    successState.episodes
-                        .asSequence()
-                        .filter { it.episode.episodeNumber > 0f }
-                        .sortedBy { it.episode.episodeNumber }
-                        .distinctBy { it.episode.episodeNumber.toInt() }
-                        .map { item ->
-                            CommentEpisodeOption(
-                                number = item.episode.episodeNumber.toInt(),
-                                title = item.episode.name,
-                            )
-                        }
-                        .toList()
-                        .toImmutableList()
-                }
-                val currentEpisodeNumber = remember(successState.episodes) {
-                    val nextUnseen = successState.episodes
-                        .asSequence()
-                        .filter { !it.episode.seen && it.episode.episodeNumber > 0f }
-                        .minByOrNull { it.episode.episodeNumber }
-                    nextUnseen?.episode?.episodeNumber?.toInt()
-                        ?: commentEpisodes.lastOrNull()?.number
-                }
-                AniListCommentsSheet(
-                    animeId = successState.anime.id,
-                    animeTitle = successState.anime.title,
-                    trackedAniListId = trackedAniListId,
-                    currentEpisodeNumber = currentEpisodeNumber,
-                    episodes = commentEpisodes,
-                    onSignInClick = {
-                        context.openInBrowser(AnilistApi.authUrl(), forceDefaultBrowser = true)
-                    },
-                    onDismiss = { showCommentsSheet = false },
                 )
-            }
             var showScanlatorsDialog by remember { mutableStateOf(false) }
 
             if (showScanlatorsDialog) {

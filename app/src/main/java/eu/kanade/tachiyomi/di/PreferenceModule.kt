@@ -23,8 +23,6 @@ import eu.kanade.tachiyomi.ui.player.settings.TtsPreferences
 import eu.kanade.tachiyomi.util.LocalHttpServerHolder
 import eu.kanade.tachiyomi.util.system.isDebugBuildType
 import mihon.feature.airingschedule.SchedulePreferences
-import mihon.feature.anilistcomments.AniListCommentsPreferences
-import mihon.feature.anilistcomments.AniListCommentsSessionStore
 import mihon.feature.airingschedule.UploadDelayTracker
 import mihon.feature.announcements.AnnouncementsPreferences
 import tachiyomi.core.common.preference.AndroidPreferenceStore
@@ -118,8 +116,6 @@ class PreferenceModule(val app: Application) : InjektModule {
         // <-- AM (CONNECTIONS)
 
         addSingletonFactory { SchedulePreferences(get()) }
-        addSingletonFactory { AniListCommentsPreferences(get()) }
-        addSingletonFactory { AniListCommentsSessionStore(get()) }
         addSingletonFactory { UploadDelayTracker() }
         addSingletonFactory { AnnouncementsPreferences(get()) }
 
@@ -137,5 +133,8 @@ class PreferenceModule(val app: Application) : InjektModule {
             CastSubtitlePreferences(get())
         }
         // <-- Cast Server
+        addSingletonFactory {
+            eu.kanade.tachiyomi.data.comments.CommentsPreferences(get(), get())
+        }
     }
 }
