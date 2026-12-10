@@ -1071,7 +1071,7 @@ private fun SavedGifsPane(
 
     if (filteredFavorites.isEmpty() && filteredRecents.isEmpty()) {
         val emptyMsg = if (trimmed.isNotEmpty()) {
-            "No saved or recent GIFs match "$trimmed"."
+            "No saved or recent GIFs match \"$trimmed\"."
         } else {
             "No saved or recent GIFs yet.\nTap the heart on any GIF to save it here."
         }
