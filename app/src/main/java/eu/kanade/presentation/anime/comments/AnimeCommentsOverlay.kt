@@ -930,30 +930,31 @@ private fun CommentsSheetBody(
                                             modifier = Modifier.animateItem(),
                                         )
                                     }
-                                when {
-                                    uiState.isLoadingMore -> {
-                                        item(key = "comments_footer_skeleton") {
-                                            CommentFooterSkeleton()
+                                    when {
+                                        uiState.isLoadingMore -> {
+                                            item(key = "comments_footer_skeleton") {
+                                                CommentFooterSkeleton()
+                                            }
                                         }
-                                    }
-                                    uiState.loadMoreError != null -> {
-                                        item(key = "comments_footer_error") {
-                                            CommentLoadMoreErrorFooter(
-                                                message = uiState.loadMoreError.orEmpty(),
-                                                onRetry = actions.onRetryLoadMore,
-                                            )
+                                        uiState.loadMoreError != null -> {
+                                            item(key = "comments_footer_error") {
+                                                CommentLoadMoreErrorFooter(
+                                                    message = uiState.loadMoreError.orEmpty(),
+                                                    onRetry = actions.onRetryLoadMore,
+                                                )
+                                            }
                                         }
-                                    }
-                                    uiState.hasMorePages && uiState.filter.searchQuery.isNotBlank() -> {
-                                        item(key = "comments_footer_search_more") {
-                                            CommentSearchLoadMoreFooter(
-                                                onLoadMore = actions.onLoadMore,
-                                            )
+                                        uiState.hasMorePages && uiState.filter.searchQuery.isNotBlank() -> {
+                                            item(key = "comments_footer_search_more") {
+                                                CommentSearchLoadMoreFooter(
+                                                    onLoadMore = actions.onLoadMore,
+                                                )
+                                            }
                                         }
-                                    }
-                                    !uiState.hasMorePages && uiState.filter.searchQuery.isBlank() -> {
-                                        item(key = "comments_footer_end") {
-                                            CommentEndOfFeedFooter()
+                                        !uiState.hasMorePages && uiState.filter.searchQuery.isBlank() -> {
+                                            item(key = "comments_footer_end") {
+                                                CommentEndOfFeedFooter()
+                                            }
                                         }
                                     }
                                 }

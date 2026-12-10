@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.comments
 
 import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -223,22 +224,22 @@ class KlipyGifClient(
         val includeOtaku = shouldQueryOtaku(request, isFirstPage)
         val includeImgflip = shouldQueryImgflip(request, isFirstPage)
 
-        val klipyDeferred = if (includeKlipy) {
+        val klipyDeferred: Deferred<Result<GifSearchPage>>? = if (includeKlipy) {
             async { runCatching { fetchKlipyByType(request) } }
         } else {
             null
         }
-        val nekosDeferred = if (includeNekos) {
+        val nekosDeferred: Deferred<List<KlipyGifItem>>? = if (includeNekos) {
             async { runCatching { fetchNekosBest(request) }.getOrDefault(emptyList()) }
         } else {
             null
         }
-        val otakuDeferred = if (includeOtaku) {
+        val otakuDeferred: Deferred<List<KlipyGifItem>>? = if (includeOtaku) {
             async { runCatching { fetchOtakuGifs(request) }.getOrDefault(emptyList()) }
         } else {
             null
         }
-        val imgflipDeferred = if (includeImgflip) {
+        val imgflipDeferred: Deferred<List<KlipyGifItem>>? = if (includeImgflip) {
             async { runCatching { fetchImgflipMemes(request.query) }.getOrDefault(emptyList()) }
         } else {
             null
