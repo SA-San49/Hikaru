@@ -359,8 +359,7 @@ fun CommentFilterDialog(
                     if (episodeOptions.isNotEmpty()) {
                         OutlinedTextField(
                             value = episodeQuery,
-                            onValueChange = { episodeQuery = it.replace("
-", " ").replace("", "") },
+                            onValueChange = { episodeQuery = it.replace("\n", " ").replace("\n", "") },
                             singleLine = false,
                             minLines = 1,
                             maxLines = SEARCH_BAR_MAX_LINES,
@@ -442,8 +441,7 @@ fun CommentFilterDialog(
 
                 OutlinedTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it.replace("
-", " ").replace("", "") },
+                    onValueChange = { searchQuery = it.replace("\n", " ").replace("\n", "") },
                     singleLine = false,
                     minLines = 1,
                     maxLines = SEARCH_BAR_MAX_LINES,
@@ -576,10 +574,8 @@ fun CommentMediaPickerDialog(
                     OutlinedTextField(
                         value = query,
                         onValueChange = { updated ->
-                            if (updated.contains('
-')) {
-                                query = updated.replace("
-", " ").replace("", "")
+                            if (updated.contains('\n')) {
+                                query = updated.replace("\n", " ").replace("\n", "")
                                 triggerSearch()
                             } else {
                                 query = updated

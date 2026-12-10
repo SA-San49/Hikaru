@@ -417,10 +417,8 @@ fun CommentGifPickerModal(
                 OutlinedTextField(
                     value = activeSearchText,
                     onValueChange = { updated ->
-                        val hasNewline = updated.contains('
-')
-                        val cleaned = updated.replace("
-", "")
+                        val hasNewline = updated.contains('\n')
+                        val cleaned = updated.replace("\n", "")
                         if (isSavedTab) {
                             savedQuery = cleaned
                         } else {
@@ -473,8 +471,7 @@ fun CommentGifPickerModal(
                 ) {
                     DirectGifUrlBar(
                         value = directUrlInput,
-                        onValueChange = { directUrlInput = it.replace("
-", "") },
+                        onValueChange = { directUrlInput = it.replace("\n", "") },
                         onAttach = {
                             val trimmed = directUrlInput.trim()
                             if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
@@ -1076,8 +1073,7 @@ private fun SavedGifsPane(
         val emptyMsg = if (trimmed.isNotEmpty()) {
             "No saved or recent GIFs match "$trimmed"."
         } else {
-            "No saved or recent GIFs yet.
-Tap the heart on any GIF to save it here."
+            "No saved or recent GIFs yet.\nTap the heart on any GIF to save it here."
         }
         Text(
             text = emptyMsg,
