@@ -1,20 +1,30 @@
 package eu.kanade.presentation.anime.comments
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -56,6 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -73,8 +84,15 @@ import kotlin.coroutines.cancellation.CancellationException
 
 // ANZ -->
 private const val SEARCH_BAR_MAX_LINES = 3
+private const val FILTER_BACKDROP_ALPHA = 0.62f
+private const val FILTER_DIALOG_WIDTH_FRACTION = 0.92f
+private val FILTER_DIALOG_MAX_WIDTH = 440.dp
+private val FILTER_DIALOG_MAX_HEIGHT = 640.dp
+private val FILTER_DIALOG_CORNER = 24.dp
+private val FILTER_HEADER_ROW_HEIGHT = 36.dp
+private val FILTER_SECTION_HEADER_HEIGHT = 32.dp
 private val DIALOG_MEDIA_LIST_MAX_HEIGHT = 260.dp
-private val EPISODE_LIST_MAX_HEIGHT = 170.dp
+private val EPISODE_LIST_HEIGHT = 128.dp
 private val DIALOG_MEDIA_EMPTY_MIN_HEIGHT = 120.dp
 private val DIALOG_CARD_CORNER = 12.dp
 private const val DELETE_PREVIEW_MAX_LINES = 2
@@ -224,6 +242,7 @@ fun CommentFilterDialog(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val keyboardController = LocalSoftwareKeyboardController.current
     var selectedSort by remember { mutableStateOf(currentFilter.sort) }
     val selectedEpisodes = remember {
         mutableStateListOf<Int>().apply { addAll(currentFilter.selectedEpisodes) }
@@ -231,6 +250,9 @@ fun CommentFilterDialog(
     var episodeQuery by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf(currentFilter.searchQuery) }
     var blurProfanity by remember { mutableStateOf(currentFilter.blurProfanity) }
+
+    val bodyScrollState = rememberScrollState()
+    val episodeListState = rememberLazyListState()
 
     val filteredEpisodes = remember(episodeOptions, episodeQuery) {
         val q = episodeQuery.trim()
@@ -244,33 +266,67 @@ fun CommentFilterDialog(
         }
     }
 
+    LaunchedEffect(episodeQuery) {
+        if (episodeListState.firstVisibleItemIndex > 0 || episodeListState.firstVisibleItemScrollOffset > 0) {
+            episodeListState.scrollToItem(0)
+        }
+    }
+
     val isCurrentEpOnly = currentEpisode != null &&
         selectedEpisodes.size == 1 &&
         selectedEpisodes.first() == currentEpisode
+    val hasQueryChanges = episodeQuery.isNotEmpty() || searchQuery.isNotBlank()
     val hasChangesToReset = selectedSort != CommentSort.NEWEST ||
         selectedEpisodes.isNotEmpty() ||
-        searchQuery.isNotBlank()
+        hasQueryChanges
 
-    AlertDialog(
-        modifier = modifier,
-        onDismissRequest = onDismiss,
-        title = { Text("Filter & Sort Comments") },
-        text = {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = FILTER_BACKDROP_ALPHA))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(FILTER_DIALOG_WIDTH_FRACTION)
+                .widthIn(max = FILTER_DIALOG_MAX_WIDTH)
+                .heightIn(max = FILTER_DIALOG_MAX_HEIGHT)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+            shape = RoundedCornerShape(FILTER_DIALOG_CORNER),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 6.dp,
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(FILTER_HEADER_ROW_HEIGHT),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Sort by",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
+                        text = "Filter & Sort Comments",
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
                     if (hasChangesToReset) {
                         TextButton(
@@ -280,39 +336,238 @@ fun CommentFilterDialog(
                                 episodeQuery = ""
                                 searchQuery = ""
                             },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         ) {
                             Text("Reset")
                         }
                     }
                 }
 
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    CommentSort.entries.forEach { sortOption ->
-                        val isSelected = selectedSort == sortOption
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { selectedSort = sortOption },
-                            leadingIcon = if (isSelected) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Check,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            label = { Text(sortOption.filterLabel()) },
-                        )
-                    }
-                }
+                Spacer(modifier = Modifier.height(8.dp))
 
-                if (episodeOptions.isNotEmpty() || currentEpisode != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(bodyScrollState),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Sort by",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        CommentSort.entries.forEach { sortOption ->
+                            val isSelected = selectedSort == sortOption
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { selectedSort = sortOption },
+                                leadingIcon = if (isSelected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                label = { Text(sortOption.filterLabel()) },
+                            )
+                        }
+                    }
+
+                    if (episodeOptions.isNotEmpty() || currentEpisode != null) {
+                        HorizontalDivider()
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(FILTER_SECTION_HEADER_HEIGHT),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Episodes",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            if (selectedEpisodes.isNotEmpty()) {
+                                TextButton(
+                                    onClick = { selectedEpisodes.clear() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) {
+                                    Text("Clear (${selectedEpisodes.size})")
+                                }
+                            }
+                        }
+
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            FilterChip(
+                                selected = selectedEpisodes.isEmpty(),
+                                onClick = { selectedEpisodes.clear() },
+                                label = { Text("All episodes") },
+                            )
+                            if (currentEpisode != null) {
+                                FilterChip(
+                                    selected = isCurrentEpOnly,
+                                    onClick = {
+                                        selectedEpisodes.clear()
+                                        if (!isCurrentEpOnly) {
+                                            selectedEpisodes.add(currentEpisode)
+                                        }
+                                    },
+                                    label = { Text("Current (Ep $currentEpisode)") },
+                                )
+                            }
+                        }
+
+                        if (episodeOptions.isNotEmpty()) {
+                            OutlinedTextField(
+                                value = episodeQuery,
+                                onValueChange = { updated ->
+                                    val hasNewline = updated.contains('\n')
+                                    episodeQuery = updated.replace("\n", "")
+                                    if (hasNewline) keyboardController?.hide()
+                                },
+                                singleLine = false,
+                                minLines = 1,
+                                maxLines = SEARCH_BAR_MAX_LINES,
+                                placeholder = {
+                                    Text(
+                                        text = "Filter episode number or title",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                                trailingIcon = {
+                                    if (episodeQuery.isNotEmpty()) {
+                                        IconButton(onClick = { episodeQuery = "" }) {
+                                            Icon(Icons.Outlined.Close, contentDescription = "Clear episode search")
+                                        }
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = { keyboardController?.hide() }),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(EPISODE_LIST_HEIGHT),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (filteredEpisodes.isEmpty()) {
+                                    Text(
+                                        text = "No matching episodes",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    LazyColumn(
+                                        state = episodeListState,
+                                        modifier = Modifier.fillMaxSize(),
+                                    ) {
+                                        items(
+                                            items = filteredEpisodes,
+                                            key = { "ep_opt_${it.episodeNumber}" },
+                                        ) { ep ->
+                                            val checked = ep.episodeNumber in selectedEpisodes
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable {
+                                                        if (checked) {
+                                                            selectedEpisodes.remove(ep.episodeNumber)
+                                                        } else {
+                                                            selectedEpisodes.add(ep.episodeNumber)
+                                                        }
+                                                    }
+                                                    .padding(vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Checkbox(
+                                                    checked = checked,
+                                                    onCheckedChange = { isChecked ->
+                                                        if (isChecked) {
+                                                            if (!checked) selectedEpisodes.add(ep.episodeNumber)
+                                                        } else {
+                                                            selectedEpisodes.remove(ep.episodeNumber)
+                                                        }
+                                                    },
+                                                )
+                                                Text(
+                                                    text = if (ep.title.isNotBlank()) {
+                                                        "Ep ${ep.episodeNumber} · ${ep.title}"
+                                                    } else {
+                                                        "Episode ${ep.episodeNumber}"
+                                                    },
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = "Search comments",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { updated ->
+                            val hasNewline = updated.contains('\n')
+                            searchQuery = updated.replace("\n", "")
+                            if (hasNewline) keyboardController?.hide()
+                        },
+                        singleLine = false,
+                        minLines = 1,
+                        maxLines = SEARCH_BAR_MAX_LINES,
+                        placeholder = {
+                            Text(
+                                text = "Keyword or @username",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(Icons.Outlined.Close, contentDescription = "Clear search")
+                                }
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { keyboardController?.hide() }),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
                     HorizontalDivider()
 
                     Row(
@@ -321,188 +576,42 @@ fun CommentFilterDialog(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Episodes",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
+                            text = "Blur strong profanity",
+                            style = MaterialTheme.typography.bodyMedium,
                         )
-                        if (selectedEpisodes.isNotEmpty()) {
-                            TextButton(onClick = { selectedEpisodes.clear() }) {
-                                Text("Clear (${selectedEpisodes.size})")
-                            }
-                        }
-                    }
-
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        FilterChip(
-                            selected = selectedEpisodes.isEmpty(),
-                            onClick = { selectedEpisodes.clear() },
-                            label = { Text("All episodes") },
+                        Switch(
+                            checked = blurProfanity,
+                            onCheckedChange = { blurProfanity = it },
                         )
-                        if (currentEpisode != null) {
-                            FilterChip(
-                                selected = isCurrentEpOnly,
-                                onClick = {
-                                    selectedEpisodes.clear()
-                                    if (!isCurrentEpOnly) {
-                                        selectedEpisodes.add(currentEpisode)
-                                    }
-                                },
-                                label = { Text("Current (Ep $currentEpisode)") },
-                            )
-                        }
-                    }
-
-                    if (episodeOptions.isNotEmpty()) {
-                        OutlinedTextField(
-                            value = episodeQuery,
-                            onValueChange = { episodeQuery = it.replace("\n", " ").replace("\n", "") },
-                            singleLine = false,
-                            minLines = 1,
-                            maxLines = SEARCH_BAR_MAX_LINES,
-                            placeholder = {
-                                Text(
-                                    text = "Filter episode number or title",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                            leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                            trailingIcon = {
-                                if (episodeQuery.isNotEmpty()) {
-                                    IconButton(onClick = { episodeQuery = "" }) {
-                                        Icon(Icons.Outlined.Close, contentDescription = "Clear episode search")
-                                    }
-                                }
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .animateContentSize(),
-                        )
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = EPISODE_LIST_MAX_HEIGHT)
-                                .verticalScroll(rememberScrollState()),
-                        ) {
-                            filteredEpisodes.forEach { ep ->
-                                val checked = ep.episodeNumber in selectedEpisodes
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable {
-                                            if (checked) {
-                                                selectedEpisodes.remove(ep.episodeNumber)
-                                            } else {
-                                                selectedEpisodes.add(ep.episodeNumber)
-                                            }
-                                        }
-                                        .padding(vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Checkbox(
-                                        checked = checked,
-                                        onCheckedChange = { isChecked ->
-                                            if (isChecked) {
-                                                if (!checked) selectedEpisodes.add(ep.episodeNumber)
-                                            } else {
-                                                selectedEpisodes.remove(ep.episodeNumber)
-                                            }
-                                        },
-                                    )
-                                    Text(
-                                        text = if (ep.title.isNotBlank()) {
-                                            "Ep ${ep.episodeNumber} · ${ep.title}"
-                                        } else {
-                                            "Episode ${ep.episodeNumber}"
-                                        },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
                     }
                 }
 
-                HorizontalDivider()
-
-                Text(
-                    text = "Search comments",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it.replace("\n", " ").replace("\n", "") },
-                    singleLine = false,
-                    minLines = 1,
-                    maxLines = SEARCH_BAR_MAX_LINES,
-                    placeholder = {
-                        Text(
-                            text = "Keyword or @username",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Outlined.Close, contentDescription = "Clear search")
-                            }
-                        }
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .animateContentSize(),
-                )
-
-                HorizontalDivider()
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Blur strong profanity",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Switch(
-                        checked = blurProfanity,
-                        onCheckedChange = { blurProfanity = it },
-                    )
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel")
+                    }
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Button(
+                        onClick = {
+                            onApply(selectedSort, selectedEpisodes.toList(), blurProfanity)
+                            if (searchQuery.trim() != currentFilter.searchQuery) {
+                                onSearchQuery(searchQuery.trim())
+                            }
+                            onDismiss()
+                        },
+                    ) {
+                        Text("Apply")
+                    }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    onApply(selectedSort, selectedEpisodes.toList(), blurProfanity)
-                    if (searchQuery.trim() != currentFilter.searchQuery) {
-                        onSearchQuery(searchQuery.trim())
-                    }
-                    onDismiss()
-                },
-            ) {
-                Text("Apply")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
-    )
+        }
+    }
 }
 
 private fun CommentSort.filterLabel(): String = when (this) {
