@@ -27,6 +27,7 @@ import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.anime.model.Anime
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 enum class CommentAuthStep {
@@ -74,6 +75,8 @@ data class CommentsUiState(
     val composerClearNonce: Int = 0,
     val composerRestoreText: String? = null,
     val composerRestoreNonce: Int = 0,
+    val recentGifs: ImmutableList<KlipyGifItem> = persistentListOf(),
+    val favoriteGifs: ImmutableList<KlipyGifItem> = persistentListOf(),
     // ANZ <--
 )
 
@@ -107,9 +110,22 @@ class CommentsSessionController(
     private var loadMoreJob: Job? = null
     private var exhaustedEpisodeTags: Set<Int> = emptySet()
     private var hasExplicitComposerTag: Boolean = false
+    private val feedCache = ConcurrentHashMap<FeedCacheKey, FeedCacheEntry>()
+    private var lastUserVerifiedAtMs: Long = 0L
 
     // ANZ <--
     private val nextOptimisticId = AtomicLong(-1L)
+
+    private data class FeedCacheKey(
+        val mediaId: Long,
+        val sort: CommentSort,
+        val episodes: List<Int>,
+    )
+
+    private data class FeedCacheEntry(
+        val result: CommentPageFetchResult,
+        val cachedAtMs: Long,
+    )
 
     fun open(
         anime: Anime,
@@ -154,10 +170,12 @@ class CommentsSessionController(
                 episodeOptions = episodeOptions.toImmutableList(),
                 currentWatchingEpisode = currentEpisode,
                 filter = it.filter.copy(blurProfanity = prefs.blurProfanity().get()),
+                recentGifs = prefs.loadRecentGifs().map { g -> g.toGifItem() }.toImmutableList(),
+                favoriteGifs = prefs.loadFavoriteGifs().map { g -> g.toGifItem() }.toImmutableList(),
             )
             // ANZ <--
         }
-        evaluateSessionAndLoad()
+        evaluateSessionAndLoad(skipResolveIfReady = !switchingAnime && _state.value.resolvedMedia != null)
     }
 
     fun close() {
@@ -208,9 +226,13 @@ class CommentsSessionController(
 
     fun refreshFeed() {
         if (_state.value.authStep != CommentAuthStep.READY) {
-            evaluateSessionAndLoad()
+            evaluateSessionAndLoad(forceRefresh = true)
         } else {
-            resolveMediaAndLoadFirstPage()
+            _state.value.resolvedMedia?.mediaId?.let(::invalidateFeedCache)
+            resolveMediaAndLoadFirstPage(
+                skipResolve = _state.value.resolvedMedia != null,
+                forceRefresh = true,
+            )
         }
     }
 
@@ -361,6 +383,7 @@ class CommentsSessionController(
     fun selectMediaOverride(media: ResolvedCommentMedia) {
         val anime = currentAnime ?: return
         mediaResolver.saveManualOverride(anime.id, media)
+        invalidateFeedCache(media.mediaId)
         _state.update {
             it.copy(
                 resolvedMedia = media.copy(isManualOverride = true),
@@ -487,6 +510,25 @@ class CommentsSessionController(
         return klipyGifClient.loadGifs(query)
     }
 
+    suspend fun searchGifsCatalog(request: GifSearchRequest): Result<GifSearchPage> {
+        return klipyGifClient.searchCatalog(request)
+    }
+
+    suspend fun loadGifSuggestions(query: String): List<String> {
+        return klipyGifClient.loadSuggestions(query)
+    }
+
+    fun selectGifItem(item: KlipyGifItem) {
+        attachGifUrl(item.url)
+        val updated = prefs.recordRecentGif(item.toSavedEntry()).map { it.toGifItem() }.toImmutableList()
+        _state.update { it.copy(recentGifs = updated) }
+    }
+
+    fun toggleFavoriteGif(item: KlipyGifItem) {
+        val updated = prefs.toggleFavoriteGif(item.toSavedEntry()).map { it.toGifItem() }.toImmutableList()
+        _state.update { it.copy(favoriteGifs = updated) }
+    }
+
     fun removeAttachment(id: String) {
         _state.update { state ->
             state.copy(attachments = state.attachments.filterNot { it.id == id }.toImmutableList())
@@ -546,6 +588,7 @@ class CommentsSessionController(
                 runCatching {
                     api.editComment(token, editing.commentId, combinedContent)
                 }.onSuccess {
+                    invalidateFeedCache(mediaId)
                     _state.update { state ->
                         state.copy(
                             isSubmitting = false,
@@ -626,6 +669,7 @@ class CommentsSessionController(
                     parentCommentId = rootParentId,
                 )
             }.onSuccess { created ->
+                invalidateFeedCache(mediaId)
                 if (created != null) {
                     val confirmed = created.copy(
                         username = created.username?.takeIf { it.isNotBlank() } ?: user.username,
@@ -680,6 +724,7 @@ class CommentsSessionController(
             runCatching {
                 api.deleteComment(token, commentId)
             }.onSuccess {
+                _state.value.resolvedMedia?.mediaId?.let(::invalidateFeedCache)
                 _state.update { state ->
                     state.copy(threads = CommentThreadMutations.markDeleted(state.threads, commentId))
                 }
@@ -698,6 +743,7 @@ class CommentsSessionController(
             runCatching {
                 api.banUser(token, targetId)
             }.onSuccess {
+                _state.value.resolvedMedia?.mediaId?.let(::invalidateFeedCache)
                 val label = username?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "User"
                 _state.update { it.copy(statusMessage = "$label banned.") }
             }.onFailure { err ->
@@ -730,27 +776,39 @@ class CommentsSessionController(
         }
     }
 
-    private fun evaluateSessionAndLoad() {
+    private fun evaluateSessionAndLoad(
+        skipResolveIfReady: Boolean = false,
+        forceRefresh: Boolean = false,
+    ) {
         val cachedToken = prefs.authToken().get()
         val cachedUser = prefs.loadCachedUser()
         if (cachedToken.isNotBlank() && cachedUser != null) {
-            applyAuthenticatedUser(cachedUser)
-            scope.launch {
-                runCatching { api.getCurrentUser(cachedToken) }
-                    .onSuccess { fresh ->
-                        prefs.saveUser(fresh)
-                        if (fresh.banned) {
-                            _state.update { it.copy(currentUser = fresh, authStep = CommentAuthStep.BANNED) }
-                        } else {
-                            _state.update { it.copy(currentUser = fresh) }
+            applyAuthenticatedUser(
+                user = cachedUser,
+                skipResolve = skipResolveIfReady,
+                forceRefresh = forceRefresh,
+            )
+            val now = System.currentTimeMillis()
+            if (forceRefresh || now - lastUserVerifiedAtMs >= USER_VERIFY_INTERVAL_MS) {
+                lastUserVerifiedAtMs = now
+                scope.launch {
+                    runCatching { api.getCurrentUser(cachedToken) }
+                        .onSuccess { fresh ->
+                            prefs.saveUser(fresh)
+                            if (fresh.banned) {
+                                _state.update { it.copy(currentUser = fresh, authStep = CommentAuthStep.BANNED) }
+                            } else {
+                                _state.update { it.copy(currentUser = fresh) }
+                            }
                         }
-                    }
-                    .onFailure { err ->
-                        if (err is DantotsuUnauthorizedException) {
-                            prefs.clearSession()
-                            syncAnilistAuth()
+                        .onFailure { err ->
+                            if (err is DantotsuUnauthorizedException) {
+                                lastUserVerifiedAtMs = 0L
+                                prefs.clearSession()
+                                syncAnilistAuth()
+                            }
                         }
-                    }
+                }
             }
             return
         }
@@ -763,7 +821,11 @@ class CommentsSessionController(
         }
     }
 
-    private fun applyAuthenticatedUser(user: DantotsuUser) {
+    private fun applyAuthenticatedUser(
+        user: DantotsuUser,
+        skipResolve: Boolean = false,
+        forceRefresh: Boolean = false,
+    ) {
         val step = when {
             user.banned -> CommentAuthStep.BANNED
             !prefs.hasAcceptedCurrentRules() -> CommentAuthStep.NEEDS_RULES_ACCEPTANCE
@@ -771,33 +833,32 @@ class CommentsSessionController(
         }
         _state.update { it.copy(currentUser = user, authStep = step) }
         if (step == CommentAuthStep.READY) {
-            resolveMediaAndLoadFirstPage()
+            resolveMediaAndLoadFirstPage(skipResolve = skipResolve, forceRefresh = forceRefresh)
         }
     }
 
-    private fun resolveMediaAndLoadFirstPage(skipResolve: Boolean = false) {
+    private fun resolveMediaAndLoadFirstPage(
+        skipResolve: Boolean = false,
+        forceRefresh: Boolean = false,
+    ) {
         val anime = currentAnime ?: return
         loadJob?.cancel()
-        // ANZ -->
         loadMoreJob?.cancel()
         exhaustedEpisodeTags = emptySet()
-        // ANZ <--
         loadJob = scope.launch {
-            _state.update {
-                it.copy(
-                    isResolvingMedia = !skipResolve,
-                    isLoadingFeed = true,
-                    // ANZ -->
-                    isLoadingMore = false,
-                    mediaResolveFailed = false,
-                    feedError = null,
-                    loadMoreError = null,
-                    // ANZ <--
-                )
-            }
-            val resolved = if (skipResolve) {
+            val resolved = if (skipResolve && _state.value.resolvedMedia != null) {
                 _state.value.resolvedMedia
             } else {
+                _state.update {
+                    it.copy(
+                        isResolvingMedia = true,
+                        isLoadingFeed = true,
+                        isLoadingMore = false,
+                        mediaResolveFailed = false,
+                        feedError = null,
+                        loadMoreError = null,
+                    )
+                }
                 mediaResolver.resolve(anime, currentTrackItems)
             }
             if (resolved == null) {
@@ -807,10 +868,8 @@ class CommentsSessionController(
                         isLoadingFeed = false,
                         mediaResolveFailed = true,
                         resolvedMedia = null,
-                        // ANZ -->
                         hasMorePages = false,
                         isCountExact = false,
-                        // ANZ <--
                     )
                 }
                 return@launch
@@ -821,13 +880,47 @@ class CommentsSessionController(
                 _state.update { it.copy(isLoadingFeed = false, authStep = CommentAuthStep.NEEDS_ANILIST_LOGIN) }
                 return@launch
             }
-            // ANZ -->
             val activeFilter = _state.value.filter
             val isClientSideFiltered =
                 activeFilter.selectedEpisodes.size > CommentFeedLoader.MAX_DIRECT_MULTI_TAG_REQUESTS
+            val cacheKey = FeedCacheKey(resolved.mediaId, activeFilter.sort, activeFilter.selectedEpisodes)
+            val cached = if (forceRefresh) null else feedCache[cacheKey]
+            val now = System.currentTimeMillis()
+            if (cached != null && now - cached.cachedAtMs < FEED_CACHE_STALE_MS) {
+                val isFresh = now - cached.cachedAtMs < FEED_CACHE_FRESH_MS
+                exhaustedEpisodeTags = cached.result.perTagExhausted
+                _state.update {
+                    it.copy(
+                        isLoadingFeed = !isFresh,
+                        threads = cached.result.comments.map { c -> CommentThreadUi(comment = c) }.toImmutableList(),
+                        page = 1,
+                        totalPages = cached.result.totalPages.coerceAtLeast(1),
+                        hasMorePages = cached.result.hasMore,
+                        isCountExact = !cached.result.hasMore && !isClientSideFiltered,
+                        feedError = null,
+                        loadMoreError = null,
+                        scrollToTopNonce = it.scrollToTopNonce + 1,
+                    )
+                }
+                if (isFresh) return@launch
+            } else {
+                _state.update {
+                    it.copy(
+                        isLoadingFeed = true,
+                        isLoadingMore = false,
+                        feedError = null,
+                        loadMoreError = null,
+                    )
+                }
+            }
+
             runCatching {
                 feedLoader.fetchPageWithFilter(token, resolved.mediaId, page = 1, filter = activeFilter)
             }.onSuccess { result ->
+                if (feedCache.size >= MAX_FEED_CACHE_ENTRIES) {
+                    feedCache.clear()
+                }
+                feedCache[cacheKey] = FeedCacheEntry(result = result, cachedAtMs = System.currentTimeMillis())
                 exhaustedEpisodeTags = result.perTagExhausted
                 _state.update {
                     it.copy(
@@ -842,10 +935,17 @@ class CommentsSessionController(
                     )
                 }
             }.onFailure { err ->
-                handleApiError(err, isInitialLoad = true)
+                if (cached != null) {
+                    _state.update { it.copy(isLoadingFeed = false) }
+                } else {
+                    handleApiError(err, isInitialLoad = true)
+                }
             }
-            // ANZ <--
         }
+    }
+
+    private fun invalidateFeedCache(mediaId: Long) {
+        feedCache.keys.removeAll { it.mediaId == mediaId }
     }
 
     // ANZ -->
@@ -952,5 +1052,12 @@ class CommentsSessionController(
                 }.toImmutableList(),
             )
         }
+    }
+
+    companion object {
+        private const val FEED_CACHE_FRESH_MS = 90_000L
+        private const val FEED_CACHE_STALE_MS = 600_000L
+        private const val USER_VERIFY_INTERVAL_MS = 300_000L
+        private const val MAX_FEED_CACHE_ENTRIES = 24
     }
 }

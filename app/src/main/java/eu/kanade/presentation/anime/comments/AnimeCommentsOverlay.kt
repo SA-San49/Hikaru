@@ -61,7 +61,6 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FilterList
@@ -71,11 +70,11 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Snackbar
@@ -134,6 +133,8 @@ import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import eu.kanade.tachiyomi.data.comments.CommentAuthStep
 import eu.kanade.tachiyomi.data.comments.CommentsUiState
+import eu.kanade.tachiyomi.data.comments.GifSearchPage
+import eu.kanade.tachiyomi.data.comments.GifSearchRequest
 import eu.kanade.tachiyomi.data.comments.KlipyGifItem
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
 import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
@@ -155,7 +156,9 @@ private const val MAX_LIGHTBOX_ZOOM = 4f
 private const val DOUBLE_TAP_ZOOM = 2.5f
 private const val MIN_ACTIVE_ZOOM = 1.01f
 private const val DOUBLE_TAP_THRESHOLD = 1.05f
-private const val PREFETCH_REMAINING_ITEMS = 3
+private const val PREFETCH_REMAINING_ITEMS = 5
+private val FILTER_BADGE_DOT_SIZE = 7.dp
+private val FEED_PROGRESS_BAR_HEIGHT = 2.dp
 private val DISMISS_DRAG_THRESHOLD_DP = 64.dp
 private val COLLAPSE_DRAG_THRESHOLD_DP = 44.dp
 private val EXPAND_DRAG_THRESHOLD_DP = 40.dp
@@ -208,7 +211,10 @@ data class AnimeCommentsOverlayActions(
     // ANZ -->
     val onRetryAttachment: (String) -> Unit,
     // ANZ <--
-    val onSearchGifs: suspend (String) -> Result<List<KlipyGifItem>>,
+    val onSearchGifsCatalog: suspend (GifSearchRequest) -> Result<GifSearchPage>,
+    val onLoadGifSuggestions: suspend (String) -> List<String>,
+    val onSelectGifItem: (KlipyGifItem) -> Unit,
+    val onToggleFavoriteGif: (KlipyGifItem) -> Unit,
     val onAttachGifUrl: (String) -> Unit,
     val onRemoveAttachment: (String) -> Unit,
     val onCancelComposerContext: () -> Unit,
@@ -611,8 +617,8 @@ fun AnimeCommentsOverlay(
             if (showFilterDialog) {
                 CommentFilterDialog(
                     currentFilter = uiState.filter,
-                    episodeOptions = uiState.episodeOptions,
                     onApply = actions.onApplyFilter,
+                    onSearchQuery = actions.onSearchQuery,
                     onDismiss = { showFilterDialog = false },
                 )
             }
@@ -631,10 +637,22 @@ fun AnimeCommentsOverlay(
             }
 
             if (showGifPicker) {
+                val gifCallbacks = remember(actions) {
+                    CommentGifPickerCallbacks(
+                        onSearchCatalog = actions.onSearchGifsCatalog,
+                        onLoadSuggestions = actions.onLoadGifSuggestions,
+                        onSelectGif = actions.onSelectGifItem,
+                        onSelectDirectUrl = actions.onAttachGifUrl,
+                        onAttachDeviceUri = actions.onAttachImageUri,
+                        onToggleFavorite = actions.onToggleFavoriteGif,
+                        onDismiss = { showGifPicker = false },
+                    )
+                }
                 CommentGifPickerModal(
-                    onSearchGifs = actions.onSearchGifs,
-                    onSelectGif = actions.onAttachGifUrl,
-                    onDismiss = { showGifPicker = false },
+                    animeTitle = uiState.resolvedMedia?.title ?: animeTitle,
+                    recentGifs = uiState.recentGifs,
+                    favoriteGifs = uiState.favoriteGifs,
+                    callbacks = gifCallbacks,
                 )
             }
 
@@ -804,26 +822,12 @@ private fun CommentsSheetBody(
             triggers = triggers,
         )
 
-        if (isReady) {
+        val resolvedTitle = uiState.resolvedMedia?.title
+        if (isReady && (!resolvedTitle.isNullOrBlank() || uiState.filter.searchQuery.isNotBlank())) {
             QuickFilterBar(
-                resolvedTitle = uiState.resolvedMedia?.title,
-                uiState = uiState,
+                resolvedTitle = resolvedTitle,
+                searchQuery = uiState.filter.searchQuery,
                 onOpenMediaPicker = triggers.onOpenMediaPicker,
-                onOpenFilter = triggers.onOpenFilter,
-                onCycleSort = { nextSort ->
-                    actions.onApplyFilter(
-                        nextSort,
-                        uiState.filter.selectedEpisodes,
-                        uiState.filter.blurProfanity,
-                    )
-                },
-                onSetEpisodes = { episodes ->
-                    actions.onApplyFilter(
-                        uiState.filter.sort,
-                        episodes,
-                        uiState.filter.blurProfanity,
-                    )
-                },
                 onClearSearch = { actions.onSearchQuery("") },
             )
         }
@@ -875,15 +879,20 @@ private fun CommentsSheetBody(
                         onAction = null,
                     )
                     CommentAuthStep.READY -> {
+                        val canModerate = remember(uiState.currentUser) {
+                            uiState.currentUser?.let { it.moderator || it.admin } == true
+                        }
                         when {
-                            uiState.isLoadingFeed -> CommentFeedSkeleton(modifier = Modifier.padding(top = 12.dp))
+                            uiState.isLoadingFeed && visibleThreads.isEmpty() -> {
+                                CommentFeedSkeleton(modifier = Modifier.padding(top = 12.dp))
+                            }
                             uiState.mediaResolveFailed -> StatusPlaceholder(
                                 title = "Could not match \"$animeTitle\" on AniList",
                                 subtitle = "Pick the matching AniList title manually to load comments.",
                                 actionLabel = "Select AniList Entry",
                                 onAction = triggers.onOpenMediaPicker,
                             )
-                            uiState.feedError != null -> StatusPlaceholder(
+                            uiState.feedError != null && visibleThreads.isEmpty() -> StatusPlaceholder(
                                 title = "Unable to load comments",
                                 subtitle = uiState.feedError,
                                 actionLabel = "Retry",
@@ -901,24 +910,26 @@ private fun CommentsSheetBody(
                                     },
                                 )
                             }
-                            else -> LazyColumn(
-                                state = listState,
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(bottom = 12.dp),
-                            ) {
-                                items(
-                                    items = visibleThreads,
-                                    key = { it.comment.commentId },
-                                    contentType = { "comment_thread" },
-                                ) { thread ->
-                                    CommentThreadItem(
-                                        thread = thread,
-                                        currentUserId = uiState.currentUser?.userId,
-                                        canModerate = uiState.currentUser?.let { it.moderator || it.admin } == true,
-                                        blurProfanity = uiState.filter.blurProfanity,
-                                        callbacks = rowCallbacks,
-                                    )
-                                }
+                            else -> Box(modifier = Modifier.fillMaxSize()) {
+                                LazyColumn(
+                                    state = listState,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(bottom = 12.dp),
+                                ) {
+                                    items(
+                                        items = visibleThreads,
+                                        key = { it.comment.commentId },
+                                        contentType = { "comment_thread" },
+                                    ) { thread ->
+                                        CommentThreadItem(
+                                            thread = thread,
+                                            currentUserId = uiState.currentUser?.userId,
+                                            canModerate = canModerate,
+                                            blurProfanity = uiState.filter.blurProfanity,
+                                            callbacks = rowCallbacks,
+                                            modifier = Modifier.animateItem(),
+                                        )
+                                    }
                                 when {
                                     uiState.isLoadingMore -> {
                                         item(key = "comments_footer_skeleton") {
@@ -945,6 +956,14 @@ private fun CommentsSheetBody(
                                             CommentEndOfFeedFooter()
                                         }
                                     }
+                                }
+                                if (uiState.isLoadingFeed) {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .align(Alignment.TopCenter)
+                                            .fillMaxWidth()
+                                            .height(FEED_PROGRESS_BAR_HEIGHT),
+                                    )
                                 }
                             }
                         }
@@ -1077,6 +1096,56 @@ private fun SheetHeaderBar(
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (isReady) {
+                            val hasCustomFilter = !uiState.filter.isDefault || uiState.filter.searchQuery.isNotBlank()
+                            Surface(
+                                onClick = triggers.onOpenFilter,
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (hasCustomFilter) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                modifier = Modifier.padding(end = 2.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Box {
+                                        Icon(
+                                            imageVector = Icons.Outlined.FilterList,
+                                            contentDescription = "Filters and sort",
+                                            tint = if (hasCustomFilter) {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        if (hasCustomFilter) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .size(FILTER_BADGE_DOT_SIZE)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.primary),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "Filters",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (hasCustomFilter) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (hasCustomFilter) {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                             IconButton(
                                 onClick = actions.onRefresh,
                                 enabled = !uiState.isLoadingFeed,
@@ -1278,17 +1347,10 @@ private fun InlineSearchHeaderRow(
 @Composable
 private fun QuickFilterBar(
     resolvedTitle: String?,
-    uiState: CommentsUiState,
+    searchQuery: String,
     onOpenMediaPicker: () -> Unit,
-    onOpenFilter: () -> Unit,
-    onCycleSort: (CommentSort) -> Unit,
-    onSetEpisodes: (List<Int>) -> Unit,
     onClearSearch: () -> Unit,
 ) {
-    val currentEp = uiState.currentWatchingEpisode
-    val selectedEps = uiState.filter.selectedEpisodes
-    val isCurrentEpOnly = currentEp != null && selectedEps.size == 1 && selectedEps.first() == currentEp
-
     LazyRow(
         modifier = Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 16.dp),
@@ -1319,63 +1381,14 @@ private fun QuickFilterBar(
             }
         }
 
-        item(key = "chip_sort") {
-            FilterChip(
-                selected = uiState.filter.sort != CommentSort.NEWEST,
-                onClick = { onCycleSort(uiState.filter.sort.next()) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.Sort,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                },
-                label = { Text(uiState.filter.sort.displayLabel()) },
-            )
-        }
-
-        if (currentEp != null) {
-            item(key = "chip_current_ep") {
-                FilterChip(
-                    selected = isCurrentEpOnly,
-                    onClick = {
-                        onSetEpisodes(if (isCurrentEpOnly) emptyList() else listOf(currentEp))
-                    },
-                    label = { Text("Ep $currentEp") },
-                )
-            }
-        }
-
-        if (selectedEps.isNotEmpty() && !isCurrentEpOnly) {
-            item(key = "chip_selected_eps") {
-                val epLabel = if (selectedEps.size == 1) {
-                    "Ep ${selectedEps.first()}"
-                } else {
-                    "${selectedEps.size} eps"
-                }
-                InputChip(
-                    selected = true,
-                    onClick = { onSetEpisodes(emptyList()) },
-                    label = { Text(epLabel) },
-                    trailingIcon = {
-                        Icon(
-                            imageVector = Icons.Outlined.Close,
-                            contentDescription = "Clear episode filter",
-                            modifier = Modifier.size(14.dp),
-                        )
-                    },
-                )
-            }
-        }
-
-        if (uiState.filter.searchQuery.isNotBlank()) {
+        if (searchQuery.isNotBlank()) {
             item(key = "chip_search") {
                 InputChip(
                     selected = true,
                     onClick = onClearSearch,
                     label = {
                         Text(
-                            text = "\"${uiState.filter.searchQuery}\"",
+                            text = "\"$searchQuery\"",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.widthIn(max = SEARCH_CHIP_MAX_WIDTH),
@@ -1390,21 +1403,6 @@ private fun QuickFilterBar(
                     },
                 )
             }
-        }
-
-        item(key = "chip_filters") {
-            FilterChip(
-                selected = !uiState.filter.isDefault,
-                onClick = onOpenFilter,
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Outlined.FilterList,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                },
-                label = { Text("Filters") },
-            )
         }
     }
 }

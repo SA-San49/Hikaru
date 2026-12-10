@@ -7,6 +7,9 @@ import eu.kanade.tachiyomi.data.comments.model.DantotsuCommentsPage
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.data.track.anilist.Anilist
 import eu.kanade.tachiyomi.data.track.anilist.dto.isExpired
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 // ANZ -->
 internal data class CommentPageFetchResult(
@@ -130,8 +133,12 @@ internal class CommentFeedLoader(
         val nextExhausted = exhaustedTags.toMutableSet()
         var maxPages = page
 
-        for (ep in activeTags) {
-            val res = fetchCommentsOrNullOnNotFound(token, mediaId, page, tag = ep, sort = sort)
+        val fetched = coroutineScope {
+            activeTags.map { ep ->
+                async { ep to fetchCommentsOrNullOnNotFound(token, mediaId, page, tag = ep, sort = sort) }
+            }.awaitAll()
+        }
+        for ((ep, res) in fetched) {
             if (res == null || res.comments.isEmpty()) {
                 nextExhausted.add(ep)
                 continue

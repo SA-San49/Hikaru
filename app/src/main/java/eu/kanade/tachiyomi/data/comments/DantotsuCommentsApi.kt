@@ -15,6 +15,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.coroutines.CancellationException
+import okhttp3.ConnectionPool
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
@@ -53,6 +55,8 @@ class DantotsuCommentsApi(
         .connectTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .readTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .writeTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(MAX_IDLE_CONNECTIONS, KEEP_ALIVE_MINUTES, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true)
         .build()
 
     private val throttleMutex = Mutex()
@@ -222,6 +226,39 @@ class DantotsuCommentsApi(
     }
 
     private suspend fun executeWithGuards(request: Request): String {
+        val isIdempotentGet = request.method.equals("GET", ignoreCase = true)
+        val maxAttempts = if (isIdempotentGet) MAX_GET_ATTEMPTS else 1
+        var attempt = 0
+        var lastError: IOException? = null
+
+        while (attempt < maxAttempts) {
+            attempt++
+            try {
+                return executeSingleAttempt(request, isIdempotentGet)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DantotsuUnauthorizedException) {
+                throw e
+            } catch (e: DantotsuRateLimitException) {
+                throw e
+            } catch (e: DantotsuApiException) {
+                if (!isIdempotentGet || !isRetryableStatus(e.statusCode) || attempt >= maxAttempts) {
+                    throw e
+                }
+                lastError = e
+                delay(RETRY_BASE_DELAY_MS * attempt)
+            } catch (e: IOException) {
+                if (!isIdempotentGet || attempt >= maxAttempts) {
+                    throw e
+                }
+                lastError = e
+                delay(RETRY_BASE_DELAY_MS * attempt)
+            }
+        }
+        throw lastError ?: IOException("Comment server request failed.")
+    }
+
+    private suspend fun executeSingleAttempt(request: Request, isIdempotentGet: Boolean): String {
         val now = System.currentTimeMillis()
         val blockedUntil = rateLimitedUntilMs
         if (now < blockedUntil) {
@@ -229,10 +266,11 @@ class DantotsuCommentsApi(
             throw DantotsuRateLimitException(remainingSec)
         }
 
+        val minGapMs = if (isIdempotentGet) MIN_GET_GAP_MS else MIN_REQUEST_GAP_MS
         throttleMutex.withLock {
             val elapsed = System.currentTimeMillis() - lastRequestAtMs
-            if (elapsed in 0 until MIN_REQUEST_GAP_MS) {
-                delay(MIN_REQUEST_GAP_MS - elapsed)
+            if (elapsed in 0 until minGapMs) {
+                delay(minGapMs - elapsed)
             }
             lastRequestAtMs = System.currentTimeMillis()
         }
@@ -240,7 +278,6 @@ class DantotsuCommentsApi(
         val response: Response = client.newCall(request).execute()
         return response.use { res ->
             val responseBody = res.body.string()
-            // ANZ -->
             when (res.code) {
                 HTTP_UNAUTHORIZED -> throw DantotsuUnauthorizedException(
                     parseErrorMessage(res.code, responseBody, commentJson, fallback = "Unauthorized"),
@@ -257,15 +294,25 @@ class DantotsuCommentsApi(
                     message = parseErrorMessage(res.code, responseBody, commentJson),
                 )
             }
-            // ANZ <--
         }
     }
+
+    private fun isRetryableStatus(code: Int): Boolean =
+        code == HTTP_BAD_GATEWAY || code == HTTP_SERVICE_UNAVAILABLE || code == HTTP_GATEWAY_TIMEOUT
 
     companion object {
         private const val BASE_URL = "https://api.dantotsu.app"
         private const val APP_AUTH_KEY = "6*45Qp%W2RS@t38jkXoSKY588Ynj%n"
-        private const val TIMEOUT_SECONDS = 25L
-        private const val MIN_REQUEST_GAP_MS = 175L
+        private const val TIMEOUT_SECONDS = 20L
+        private const val MIN_GET_GAP_MS = 55L
+        private const val MIN_REQUEST_GAP_MS = 160L
+        private const val MAX_GET_ATTEMPTS = 3
+        private const val RETRY_BASE_DELAY_MS = 350L
+        private const val MAX_IDLE_CONNECTIONS = 5
+        private const val KEEP_ALIVE_MINUTES = 5L
+        private const val HTTP_BAD_GATEWAY = 502
+        private const val HTTP_SERVICE_UNAVAILABLE = 503
+        private const val HTTP_GATEWAY_TIMEOUT = 504
         private const val DEFAULT_RATE_LIMIT_SECONDS = 30
         private const val MILLIS_PER_SECOND = 1000L
         private const val HTTP_OK_START = 200
