@@ -35,6 +35,7 @@ data class KlipyGifItem(
     val title: String = "",
     val source: String = "KLIPY",
     val isSticker: Boolean = false,
+    val tags: String = "",
 )
 
 @Serializable
@@ -251,11 +252,21 @@ class KlipyGifClient(
         val otakuItems = otakuDeferred?.await().orEmpty()
         val imgflipItems = imgflipDeferred?.await().orEmpty()
 
-        val combined = interleaveResults(
-            primary = klipyPage?.items.orEmpty(),
-            secondary = nekosItems + otakuItems,
-            tertiary = imgflipItems,
-        )
+        val combined = if (request.query.isNotBlank()) {
+            val merged = (klipyPage?.items.orEmpty() + nekosItems + otakuItems + imgflipItems)
+                .distinctBy { it.url }
+            if (request.sortMode == GifSortMode.DISCOVER) {
+                merged
+            } else {
+                rankByRelevance(merged, request.query)
+            }
+        } else {
+            interleaveResults(
+                primary = klipyPage?.items.orEmpty(),
+                secondary = nekosItems + otakuItems,
+                tertiary = imgflipItems,
+            )
+        }
 
         if (combined.isEmpty() && klipyRes?.isFailure == true) {
             throw klipyRes.exceptionOrNull() ?: IOException("Unable to load GIFs.")
@@ -269,7 +280,8 @@ class KlipyGifClient(
 
         val hasMore = when (request.provider) {
             GifProviderFilter.ALL, GifProviderFilter.KLIPY -> klipyPage?.hasMore == true
-            GifProviderFilter.NEKOS_BEST, GifProviderFilter.OTAKU_GIFS -> finalItems.isNotEmpty()
+            GifProviderFilter.NEKOS_BEST, GifProviderFilter.OTAKU_GIFS ->
+                finalItems.isNotEmpty() && request.page < MAX_RANDOM_PROVIDER_PAGES
             GifProviderFilter.IMGFLIP -> false
         }
 
@@ -285,7 +297,10 @@ class KlipyGifClient(
             return false
         }
         if (request.provider == GifProviderFilter.NEKOS_BEST) return true
-        return request.provider == GifProviderFilter.ALL && isFirstPage
+        if (request.provider != GifProviderFilter.ALL || !isFirstPage) return false
+        val trimmed = request.query.trim()
+        if (trimmed.isEmpty()) return true
+        return trimmed.length >= MIN_SECONDARY_QUERY_LEN
     }
 
     private fun shouldQueryOtaku(request: GifSearchRequest, isFirstPage: Boolean): Boolean {
@@ -293,7 +308,10 @@ class KlipyGifClient(
             return false
         }
         if (request.provider == GifProviderFilter.OTAKU_GIFS) return true
-        return request.provider == GifProviderFilter.ALL && isFirstPage
+        if (request.provider != GifProviderFilter.ALL || !isFirstPage) return false
+        val trimmed = request.query.trim()
+        if (trimmed.isEmpty()) return true
+        return matchExactOtakuReaction(trimmed) != null
     }
 
     private fun shouldQueryImgflip(request: GifSearchRequest, isFirstPage: Boolean): Boolean {
@@ -308,7 +326,7 @@ class KlipyGifClient(
         GifContentType.STICKERS -> fetchKlipyV2(request, stickerOnly = true)
         GifContentType.GIFS -> fetchKlipyV2(request, stickerOnly = false)
         GifContentType.ALL -> {
-            if (request.page <= 1 && request.cursor.isNullOrBlank()) {
+            if (request.query.isBlank() && request.page <= 1 && request.cursor.isNullOrBlank()) {
                 coroutineScope {
                     val gifs = async { fetchKlipyV2(request, stickerOnly = false) }
                     val stickers = async {
@@ -391,11 +409,11 @@ class KlipyGifClient(
 
     private fun fetchNekosBest(request: GifSearchRequest): List<KlipyGifItem> {
         val trimmed = request.query.trim()
-        val lower = trimmed.lowercase()
-        val matchedCategory = NEKOS_CATEGORIES.firstOrNull { cat ->
-            lower == cat || lower.contains(cat)
-        }
+        val tokens = tokenizeQuery(trimmed)
+        val matchedCategory = matchExactNekosCategory(tokens)
         val amount = if (request.provider == GifProviderFilter.NEKOS_BEST) NEKOS_FULL_LIMIT else NEKOS_MIXED_LIMIT
+        val isAnimeSearch = trimmed.isNotEmpty() && matchedCategory == null
+
         val url = when {
             matchedCategory != null -> "$NEKOS_BASE_URL/$matchedCategory?amount=$amount"
             trimmed.isNotEmpty() -> {
@@ -413,7 +431,7 @@ class KlipyGifClient(
         }
         val body = executeGet(url)
         val results = json.parseToJsonElement(body).jsonObject["results"]?.jsonArray ?: return emptyList()
-        return results.mapIndexedNotNull { index, el ->
+        val parsed = results.mapIndexedNotNull { index, el ->
             val obj = el.jsonObject
             val gifUrl = obj["url"]?.jsonPrimitive?.contentOrNull
                 ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
@@ -430,26 +448,40 @@ class KlipyGifClient(
                 height = height,
                 title = animeName,
                 source = "Nekos.best",
+                tags = matchedCategory ?: animeName,
             )
+        }
+        if (!isAnimeSearch) return parsed
+        val significantTokens = tokens.filter { it.length >= MIN_SECONDARY_QUERY_LEN && it != "anime" }
+        if (significantTokens.isEmpty()) return emptyList()
+        return parsed.filter { item ->
+            val nameLower = item.title.lowercase()
+            significantTokens.all { token -> nameLower.contains(token) }
         }
     }
 
     private suspend fun fetchOtakuGifs(request: GifSearchRequest): List<KlipyGifItem> = coroutineScope {
-        val lower = request.query.trim().lowercase()
-        val matched = OTAKU_REACTIONS.filter { reaction ->
-            lower.isNotEmpty() && (lower.contains(reaction) || reaction.contains(lower))
-        }
+        val trimmed = request.query.trim()
+        val exactMatch = matchExactOtakuReaction(trimmed)
         val reactionsToFetch = when {
-            matched.isNotEmpty() -> matched.take(OTAKU_BATCH_COUNT)
-            request.provider == GifProviderFilter.OTAKU_GIFS -> {
-                val offset = ((request.page - 1).coerceAtLeast(0) * OTAKU_FULL_BATCH_COUNT) % OTAKU_REACTIONS.size
-                List(OTAKU_FULL_BATCH_COUNT) { idx -> OTAKU_REACTIONS[(offset + idx) % OTAKU_REACTIONS.size] }
+            exactMatch != null -> listOf(exactMatch)
+            trimmed.isEmpty() -> {
+                if (request.provider == GifProviderFilter.OTAKU_GIFS) {
+                    val offset = ((request.page - 1).coerceAtLeast(0) * OTAKU_FULL_BATCH_COUNT) % OTAKU_REACTIONS.size
+                    List(OTAKU_FULL_BATCH_COUNT) { idx -> OTAKU_REACTIONS[(offset + idx) % OTAKU_REACTIONS.size] }
+                } else {
+                    OTAKU_TRENDING_REACTIONS
+                }
             }
-            lower.isEmpty() -> OTAKU_TRENDING_REACTIONS
             else -> return@coroutineScope emptyList()
         }
 
-        val countPerReaction = if (request.provider == GifProviderFilter.OTAKU_GIFS) 2 else 1
+        val countPerReaction = when {
+            exactMatch != null && request.provider == GifProviderFilter.OTAKU_GIFS -> OTAKU_FULL_BATCH_COUNT
+            exactMatch != null -> OTAKU_BATCH_COUNT
+            request.provider == GifProviderFilter.OTAKU_GIFS -> 2
+            else -> 1
+        }
         val tasks = reactionsToFetch.flatMap { reaction ->
             List(countPerReaction) { attempt ->
                 async {
@@ -466,6 +498,7 @@ class KlipyGifClient(
                             height = DEFAULT_WIDE_H,
                             title = reaction.replaceFirstChar { it.uppercase() },
                             source = "OtakuGIFs",
+                            tags = "$reaction anime",
                         )
                     }.getOrNull()
                 }
@@ -498,6 +531,7 @@ class KlipyGifClient(
                     height = height,
                     title = name,
                     source = "Imgflip",
+                    tags = name,
                 )
             }
             cachedImgflipMemes = parsed
@@ -506,8 +540,12 @@ class KlipyGifClient(
 
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return allMemes.take(IMGFLIP_LIMIT)
+        val tokens = tokenizeQuery(trimmed)
         return allMemes
-            .filter { it.title.contains(trimmed, ignoreCase = true) }
+            .filter { meme ->
+                val lower = meme.title.lowercase()
+                tokens.all { token -> lower.contains(token) }
+            }
             .take(IMGFLIP_LIMIT)
     }
 
@@ -533,7 +571,8 @@ class KlipyGifClient(
 
     private fun buildCacheKey(request: GifSearchRequest): String =
         "${request.provider.name}|${request.contentType.name}|${request.aspectFilter.name}|" +
-            "${request.safeOnly}|${request.page}|${request.cursor.orEmpty()}|${request.query.trim().lowercase()}"
+            "${request.sortMode.name}|${request.safeOnly}|${request.page}|${request.cursor.orEmpty()}|" +
+            "${request.query.trim().lowercase()}"
 
     private fun filterByAspect(items: List<KlipyGifItem>, filter: GifAspectFilter): List<KlipyGifItem> {
         if (filter == GifAspectFilter.ANY) return items
@@ -548,6 +587,79 @@ class KlipyGifClient(
         }
         return filtered.ifEmpty { items }
     }
+
+    private fun rankByRelevance(items: List<KlipyGifItem>, query: String): List<KlipyGifItem> {
+        val normalizedQuery = query.trim().lowercase()
+        val tokens = tokenizeQuery(normalizedQuery)
+        if (tokens.isEmpty() || items.size <= 1) return items
+
+        return items
+            .mapIndexed { index, item ->
+                val score = computeRelevanceScore(item, normalizedQuery, tokens)
+                IndexedScoredItem(item = item, score = score, originalIndex = index)
+            }
+            .sortedWith(
+                compareByDescending<IndexedScoredItem> { it.score }
+                    .thenBy { it.originalIndex },
+            )
+            .map { it.item }
+    }
+
+    private fun computeRelevanceScore(
+        item: KlipyGifItem,
+        normalizedQuery: String,
+        tokens: List<String>,
+    ): Int {
+        val titleLower = item.title.lowercase()
+        val tagsLower = item.tags.lowercase()
+        val combined = "$titleLower $tagsLower"
+        val combinedWords = tokenizeQuery(combined).toHashSet()
+        var score = 0
+
+        if (titleLower.contains(normalizedQuery)) {
+            score += SCORE_EXACT_TITLE_MATCH
+        } else if (tagsLower.contains(normalizedQuery)) {
+            score += SCORE_EXACT_TAG_MATCH
+        }
+
+        var matchedTokens = 0
+        for (token in tokens) {
+            when {
+                token in combinedWords -> {
+                    score += SCORE_WHOLE_WORD_MATCH
+                    matchedTokens++
+                }
+                token.length >= MIN_SECONDARY_QUERY_LEN && combined.contains(token) -> {
+                    score += SCORE_PARTIAL_TOKEN_MATCH
+                    matchedTokens++
+                }
+            }
+        }
+
+        if (matchedTokens == tokens.size && tokens.size > 1) {
+            score += SCORE_ALL_TOKENS_BONUS
+        }
+        return score
+    }
+
+    private fun matchExactNekosCategory(tokens: List<String>): String? {
+        val meaningful = tokens.filterNot { it == "anime" || it == "gif" || it == "reaction" }
+        if (meaningful.size != 1) return null
+        val word = meaningful.first()
+        val canonical = REACTION_SYNONYMS[word] ?: word
+        return canonical.takeIf { it in NEKOS_CATEGORY_SET }
+    }
+
+    private fun matchExactOtakuReaction(query: String): String? {
+        val meaningful = tokenizeQuery(query).filterNot { it == "anime" || it == "gif" || it == "reaction" }
+        if (meaningful.size != 1) return null
+        val word = meaningful.first()
+        val canonical = REACTION_SYNONYMS[word] ?: word
+        return canonical.takeIf { it in OTAKU_REACTION_SET }
+    }
+
+    private fun tokenizeQuery(text: String): List<String> =
+        TOKEN_SPLIT_REGEX.split(text.lowercase()).filter { it.isNotBlank() }
 
     private fun interleaveResults(
         primary: List<KlipyGifItem>,
@@ -603,9 +715,16 @@ class KlipyGifClient(
                 height = height,
                 title = title,
                 source = "KLIPY",
+                tags = title,
             )
         }
     }
+
+    private data class IndexedScoredItem(
+        val item: KlipyGifItem,
+        val score: Int,
+        val originalIndex: Int,
+    )
 
     companion object {
         private const val BASE_URL = "https://api.klipy.com"
@@ -617,7 +736,7 @@ class KlipyGifClient(
         private const val DEFAULT_LIMIT = 24
         private const val PAGE_LIMIT = 36
         private const val MIXED_STICKER_LIMIT = 12
-        private const val NEKOS_MIXED_LIMIT = 12
+        private const val NEKOS_MIXED_LIMIT = 10
         private const val NEKOS_FULL_LIMIT = 20
         private const val OTAKU_BATCH_COUNT = 4
         private const val OTAKU_FULL_BATCH_COUNT = 6
@@ -628,6 +747,8 @@ class KlipyGifClient(
         private const val KEEP_ALIVE_MIN = 5L
         private const val CACHE_TTL_MS = 180_000L
         private const val MAX_CACHE_ENTRIES = 48
+        private const val MAX_RANDOM_PROVIDER_PAGES = 5
+        private const val MIN_SECONDARY_QUERY_LEN = 3
         private const val DEFAULT_DIM = 220
         private const val DEFAULT_WIDE_W = 480
         private const val DEFAULT_WIDE_H = 270
@@ -636,6 +757,48 @@ class KlipyGifClient(
         private const val SQUARE_RATIO_MIN = 0.8f
         private const val SQUARE_RATIO_MAX = 1.25f
         private const val TALL_RATIO_THRESHOLD = 0.85f
+        private const val SCORE_EXACT_TITLE_MATCH = 100
+        private const val SCORE_EXACT_TAG_MATCH = 70
+        private const val SCORE_WHOLE_WORD_MATCH = 25
+        private const val SCORE_PARTIAL_TOKEN_MATCH = 12
+        private const val SCORE_ALL_TOKENS_BONUS = 60
+
+        private val TOKEN_SPLIT_REGEX = Regex("[^a-z0-9]+")
+
+        private val REACTION_SYNONYMS = mapOf(
+            "crying" to "cry",
+            "cried" to "cry",
+            "tears" to "cry",
+            "laughing" to "laugh",
+            "lol" to "laugh",
+            "lmao" to "laugh",
+            "hugging" to "hug",
+            "hugs" to "hug",
+            "dancing" to "dance",
+            "clapping" to "clap",
+            "applause" to "clap",
+            "blushing" to "blush",
+            "smiling" to "smile",
+            "waving" to "wave",
+            "winking" to "wink",
+            "sleeping" to "sleep",
+            "sleepy" to "sleep",
+            "slapping" to "slap",
+            "punching" to "punch",
+            "shocked" to "surprised",
+            "wow" to "surprised",
+            "huh" to "confused",
+            "what" to "confused",
+            "angry" to "mad",
+            "rage" to "mad",
+            "celebrating" to "celebrate",
+            "hype" to "celebrate",
+            "scary" to "scared",
+            "afraid" to "scared",
+            "cute" to "blush",
+            "staring" to "stare",
+            "pouting" to "pout",
+        )
 
         private val NEKOS_CATEGORIES = listOf(
             "hug", "laugh", "cry", "slap", "dance", "smug", "blush", "stare",
@@ -644,6 +807,7 @@ class KlipyGifClient(
             "think", "yawn", "lurk", "yeet", "baka", "poke", "smile", "bite",
             "cuddle", "highfive", "kiss", "pat", "run", "sleep", "tickle",
         )
+        private val NEKOS_CATEGORY_SET = NEKOS_CATEGORIES.toHashSet()
 
         private val NEKOS_DEFAULT_ROTATION = listOf(
             "happy", "laugh", "smug", "dance", "thumbsup", "clap", "smile",
@@ -657,6 +821,7 @@ class KlipyGifClient(
             "sleep", "slowclap", "smack", "smile", "smug", "sorry", "stare",
             "surprised", "sweat", "thumbsup", "triggered", "wave", "wink", "yay", "yes",
         )
+        private val OTAKU_REACTION_SET = OTAKU_REACTIONS.toHashSet()
 
         private val OTAKU_TRENDING_REACTIONS = listOf("celebrate", "laugh", "smug", "surprised")
 
@@ -700,9 +865,13 @@ class KlipyGifClient(
                 val height = dims?.getOrNull(1)?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: DEFAULT_DIM
                 val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     ?: "${index}_$validUrl"
-                val title = obj["title"]?.jsonPrimitive?.contentOrNull
+                val title = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     ?: obj["content_description"]?.jsonPrimitive?.contentOrNull
                     ?: ""
+                val tagsJoined = obj["tags"]?.jsonArray
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.joinToString(" ")
+                    .orEmpty()
                 KlipyGifItem(
                     id = if (isSticker) "sticker_$id" else id,
                     url = validUrl,
@@ -712,6 +881,7 @@ class KlipyGifClient(
                     title = title,
                     source = if (isSticker) "KLIPY Sticker" else "KLIPY",
                     isSticker = isSticker,
+                    tags = tagsJoined,
                 )
             }
         }.getOrDefault(emptyList())

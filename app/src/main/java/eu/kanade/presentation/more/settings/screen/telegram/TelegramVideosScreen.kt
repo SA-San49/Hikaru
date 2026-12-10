@@ -1,5 +1,6 @@
 package eu.kanade.presentation.more.settings.screen.telegram
 
+import androidx.compose.animation.animateContentSize
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.util.Base64
@@ -288,9 +289,17 @@ internal fun TelegramChatVideos(
         if (searchOpen && selectedIds.isEmpty()) {
             OutlinedTextField(
                 value = query,
-                onValueChange = { query = it },
-                placeholder = { Text("Search videos or #tags in this chat") },
-                singleLine = true,
+                onValueChange = { query = it.replace("\n", "") },
+                placeholder = {
+                    Text(
+                        text = "Search videos or #tags in this chat",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                singleLine = false,
+                minLines = 1,
+                maxLines = TELEGRAM_VIDEOS_SEARCH_MAX_LINES,
                 leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
@@ -301,7 +310,8 @@ internal fun TelegramChatVideos(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = 16.dp)
+                    .animateContentSize(),
             )
             Row(
                 modifier = Modifier
@@ -1483,3 +1493,5 @@ internal fun playTelegramVideo(context: Context, video: TelegramVideo) {
         context.toast("Couldn't open the player")
     }
 }
+
+private const val TELEGRAM_VIDEOS_SEARCH_MAX_LINES = 3

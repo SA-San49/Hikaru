@@ -2,6 +2,15 @@ package eu.kanade.tachiyomi.data.comments
 
 import eu.kanade.tachiyomi.data.comments.model.DantotsuUser
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
 
@@ -63,24 +72,16 @@ class CommentsPreferences(
     fun favoriteGifsJson(): Preference<String> =
         preferenceStore.getString("hikaru_comments_favorite_gifs", "")
 
-    fun loadRecentGifs(): List<SavedGifEntry> {
-        val raw = recentGifsJson().get()
-        if (raw.isBlank()) return emptyList()
-        return runCatching { json.decodeFromString<List<SavedGifEntry>>(raw) }.getOrDefault(emptyList())
-    }
+    fun loadRecentGifs(): List<SavedGifEntry> = decodeGifEntries(recentGifsJson().get())
 
     fun recordRecentGif(entry: SavedGifEntry): List<SavedGifEntry> {
         val updated = (listOf(entry) + loadRecentGifs().filterNot { it.url == entry.url })
             .take(MAX_RECENT_GIFS)
-        recentGifsJson().set(json.encodeToString(updated))
+        recentGifsJson().set(encodeGifEntries(updated))
         return updated
     }
 
-    fun loadFavoriteGifs(): List<SavedGifEntry> {
-        val raw = favoriteGifsJson().get()
-        if (raw.isBlank()) return emptyList()
-        return runCatching { json.decodeFromString<List<SavedGifEntry>>(raw) }.getOrDefault(emptyList())
-    }
+    fun loadFavoriteGifs(): List<SavedGifEntry> = decodeGifEntries(favoriteGifsJson().get())
 
     fun toggleFavoriteGif(entry: SavedGifEntry): List<SavedGifEntry> {
         val current = loadFavoriteGifs()
@@ -89,13 +90,58 @@ class CommentsPreferences(
         } else {
             (listOf(entry) + current).take(MAX_FAVORITE_GIFS)
         }
-        favoriteGifsJson().set(json.encodeToString(updated))
+        favoriteGifsJson().set(encodeGifEntries(updated))
         return updated
+    }
+
+    private fun encodeGifEntries(entries: List<SavedGifEntry>): String {
+        val array = JsonArray(
+            entries.map { entry ->
+                JsonObject(
+                    mapOf(
+                        "id" to JsonPrimitive(entry.id),
+                        "url" to JsonPrimitive(entry.url),
+                        "previewUrl" to JsonPrimitive(entry.previewUrl),
+                        "width" to JsonPrimitive(entry.width),
+                        "height" to JsonPrimitive(entry.height),
+                        "title" to JsonPrimitive(entry.title),
+                        "source" to JsonPrimitive(entry.source),
+                        "isSticker" to JsonPrimitive(entry.isSticker),
+                    ),
+                )
+            },
+        )
+        return array.toString()
+    }
+
+    private fun decodeGifEntries(raw: String): List<SavedGifEntry> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val array = json.parseToJsonElement(raw).jsonArray
+            array.mapNotNull { el ->
+                val obj = el.jsonObject
+                val url = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                val preview = obj["previewUrl"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: url
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: url
+                SavedGifEntry(
+                    id = id,
+                    url = url,
+                    previewUrl = preview,
+                    width = obj["width"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: DEFAULT_SAVED_GIF_DIM,
+                    height = obj["height"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 } ?: DEFAULT_SAVED_GIF_DIM,
+                    title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    source = obj["source"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "KLIPY",
+                    isSticker = obj["isSticker"]?.jsonPrimitive?.booleanOrNull == true,
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 
     companion object {
         const val CURRENT_RULES_VERSION = 1
         private const val MAX_RECENT_GIFS = 40
         private const val MAX_FAVORITE_GIFS = 80
+        private const val DEFAULT_SAVED_GIF_DIM = 220
     }
 }

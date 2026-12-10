@@ -68,21 +68,25 @@ internal object CommentThreadMutations {
     fun markDeleted(
         threads: ImmutableList<CommentThreadUi>,
         targetId: Long,
-    ): ImmutableList<CommentThreadUi> = threads.map { thread ->
-        thread.copy(
-            comment = if (thread.comment.commentId == targetId) {
-                thread.comment.copy(deleted = 1, content = DantotsuComment.DELETED_PLACEHOLDER)
-            } else {
-                thread.comment
-            },
-            replies = thread.replies.map { reply ->
-                if (reply.commentId == targetId) {
-                    reply.copy(deleted = 1, content = DantotsuComment.DELETED_PLACEHOLDER)
-                } else {
-                    reply
-                }
-            }.toImmutableList(),
-        )
+    ): ImmutableList<CommentThreadUi> = removeComment(threads, targetId)
+
+    fun removeComment(
+        threads: ImmutableList<CommentThreadUi>,
+        targetId: Long,
+    ): ImmutableList<CommentThreadUi> = threads.mapNotNull { thread ->
+        when {
+            thread.comment.commentId == targetId -> null
+            thread.replies.any { it.commentId == targetId } -> {
+                val updatedReplies = thread.replies.filterNot { it.commentId == targetId }.toImmutableList()
+                val updatedReplyCount = (thread.comment.replyCount - 1).coerceAtLeast(updatedReplies.size)
+                thread.copy(
+                    comment = thread.comment.copy(replyCount = updatedReplyCount),
+                    replies = updatedReplies,
+                    repliesExpanded = if (updatedReplies.isEmpty()) false else thread.repliesExpanded,
+                )
+            }
+            else -> thread
+        }
     }.toImmutableList()
 
     fun sortClientSide(list: List<DantotsuComment>, sort: CommentSort): List<DantotsuComment> = when (sort) {

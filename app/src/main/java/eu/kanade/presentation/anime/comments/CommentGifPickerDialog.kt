@@ -1,12 +1,7 @@
 package eu.kanade.presentation.anime.comments
 
-import android.content.ContentUris
-import android.content.Context
-import android.net.Uri
-import android.provider.MediaStore
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -50,11 +45,9 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.LocalFireDepartment
 import androidx.compose.material.icons.outlined.Mood
-import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
@@ -75,13 +68,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -112,24 +105,31 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
-import tachiyomi.core.common.util.lang.withIOContext
 
 private const val GIF_SEARCH_DEBOUNCE_MS = 320L
 private const val SUGGESTION_DEBOUNCE_MS = 220L
+private const val MIN_SUGGESTION_LENGTH = 2
+private const val SEARCH_BAR_MAX_LINES = 3
 private const val SHEET_HEIGHT_FRACTION = 0.88f
 private const val BACKDROP_ALPHA = 0.62f
+private const val HANDLE_ALPHA = 0.36f
+private const val SUGGESTION_BG_ALPHA = 0.65f
+private const val DIVIDER_ALPHA = 0.45f
+private const val FOOTER_ALPHA = 0.72f
+private const val GRADIENT_END_ALPHA = 0.45f
+private const val TILE_BORDER_ALPHA = 0.35f
+private const val SKELETON_BG_ALPHA = 0.7f
 private const val MIN_ASPECT_RATIO = 0.65f
 private const val MAX_ASPECT_RATIO = 1.95f
 private const val PREFETCH_REMAINING_TILES = 6
 private const val SKELETON_COUNT = 8
-private const val MAX_DEVICE_GIFS = 120
 private const val STICKER_TILE_PADDING_DP = 6
 private const val BADGE_BG_ALPHA = 0.68f
-private const val HEART_BG_ALPHA = 0.56f
+private const val HEART_BG_ALPHA = 0.58f
 private const val SKELETON_TALL_RATIO = 0.95f
 private const val SKELETON_WIDE_RATIO = 1.35f
-private const val DEFAULT_DEVICE_GIF_DIM = 220
 
 private val QUICK_MOOD_TAGS = persistentListOf(
     "Anime",
@@ -157,7 +157,6 @@ private enum class GifLibraryTab(val label: String, val icon: ImageVector) {
     ANIME("Anime", Icons.Outlined.AutoAwesome),
     STICKERS("Stickers", Icons.Outlined.EmojiEmotions),
     MEMES("Memes", Icons.Outlined.Mood),
-    DEVICE("Android GIFs", Icons.Outlined.PhoneAndroid),
     SAVED("Saved", Icons.Outlined.FavoriteBorder),
 }
 
@@ -167,7 +166,6 @@ data class CommentGifPickerCallbacks(
     val onLoadSuggestions: suspend (String) -> List<String>,
     val onSelectGif: (KlipyGifItem) -> Unit,
     val onSelectDirectUrl: (String) -> Unit,
-    val onAttachDeviceUri: (Uri) -> Unit,
     val onToggleFavorite: (KlipyGifItem) -> Unit,
     val onDismiss: () -> Unit,
 )
@@ -189,12 +187,13 @@ private data class GifFilterOptions(
 }
 
 @Immutable
-private data class DeviceGifEntry(
-    val id: Long,
-    val uri: Uri,
-    val name: String,
-    val width: Int,
-    val height: Int,
+private data class CatalogGridUiState(
+    val gifs: ImmutableList<KlipyGifItem>,
+    val isLoading: Boolean,
+    val isLoadingMore: Boolean,
+    val errorMessage: String?,
+    val loadMoreError: String?,
+    val favoriteUrls: ImmutableSet<String>,
 )
 
 @Composable
@@ -205,12 +204,12 @@ fun CommentGifPickerModal(
     callbacks: CommentGifPickerCallbacks,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val coroutineScope = rememberCoroutineScope()
 
     var activeTab by remember { mutableStateOf(GifLibraryTab.TRENDING) }
-    var query by remember { mutableStateOf("") }
+    var catalogQuery by remember { mutableStateOf("") }
+    var savedQuery by remember { mutableStateOf("") }
     var filterOptions by remember { mutableStateOf(GifFilterOptions()) }
     var showFilters by remember { mutableStateOf(false) }
     var showUrlBar by remember { mutableStateOf(false) }
@@ -224,27 +223,37 @@ fun CommentGifPickerModal(
     var isLoading by remember { mutableStateOf(true) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var loadMoreError by remember { mutableStateOf<String?>(null) }
     var retryNonce by remember { mutableIntStateOf(0) }
+    var loadMoreNonce by remember { mutableIntStateOf(0) }
 
-    var deviceGifs by remember { mutableStateOf<ImmutableList<DeviceGifEntry>>(persistentListOf()) }
-    var isLoadingDevice by remember { mutableStateOf(false) }
-
-    val favoriteUrls = remember(favoriteGifs) { favoriteGifs.map { it.url }.toImmutableSet() }
-    val gridState = rememberLazyStaggeredGridState()
-
-    val deviceGifLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent(),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            callbacks.onAttachDeviceUri(uri)
-            callbacks.onDismiss()
-        }
+    var localFavorites by remember { mutableStateOf(favoriteGifs) }
+    LaunchedEffect(favoriteGifs) {
+        localFavorites = favoriteGifs
     }
 
-    // Fetch live autocomplete suggestions when user types
-    LaunchedEffect(query) {
-        val trimmed = query.trim()
-        if (trimmed.length < 2) {
+    val favoriteUrls = remember(localFavorites) {
+        localFavorites.map { it.url }.toImmutableSet()
+    }
+    val gridState = rememberLazyStaggeredGridState()
+
+    val handleToggleFavorite: (KlipyGifItem) -> Unit = { item ->
+        localFavorites = if (localFavorites.any { it.url == item.url }) {
+            localFavorites.filterNot { it.url == item.url }.toImmutableList()
+        } else {
+            (listOf(item) + localFavorites).toImmutableList()
+        }
+        callbacks.onToggleFavorite(item)
+    }
+
+    // Fetch live autocomplete suggestions when user searches the catalog
+    LaunchedEffect(catalogQuery, activeTab) {
+        if (activeTab == GifLibraryTab.SAVED) {
+            suggestions = persistentListOf()
+            return@LaunchedEffect
+        }
+        val trimmed = catalogQuery.trim()
+        if (trimmed.length < MIN_SUGGESTION_LENGTH) {
             suggestions = persistentListOf()
             return@LaunchedEffect
         }
@@ -252,98 +261,101 @@ fun CommentGifPickerModal(
         suggestions = callbacks.onLoadSuggestions(trimmed).toImmutableList()
     }
 
-    // Load local Android MediaStore GIFs when Device tab is opened
-    LaunchedEffect(activeTab, retryNonce) {
-        if (activeTab == GifLibraryTab.DEVICE) {
-            isLoadingDevice = true
-            deviceGifs = loadAndroidDeviceGifs(context).toImmutableList()
-            isLoadingDevice = false
-        }
-    }
-
-    // Primary catalog loader across KLIPY, Nekos.best, OtakuGIFs, Imgflip
-    LaunchedEffect(activeTab, query, filterOptions, retryNonce) {
-        if (activeTab == GifLibraryTab.DEVICE || activeTab == GifLibraryTab.SAVED) {
+    // Load page 1 from multi-provider GIF catalog
+    LaunchedEffect(activeTab, catalogQuery, filterOptions, retryNonce) {
+        if (activeTab == GifLibraryTab.SAVED) {
             isLoading = false
+            isLoadingMore = false
+            loadMoreError = null
             return@LaunchedEffect
         }
-        if (query.isNotBlank()) {
+        if (catalogQuery.isNotBlank()) {
             delay(GIF_SEARCH_DEBOUNCE_MS)
         }
         isLoading = true
         isLoadingMore = false
         errorMessage = null
+        loadMoreError = null
         currentPage = 1
         nextCursor = null
-        val req = buildCatalogRequest(
-            activeTab = activeTab,
-            query = query,
-            filter = filterOptions,
-            animeTitle = animeTitle,
-            page = 1,
-            cursor = null,
-        )
-        callbacks.onSearchCatalog(req)
-            .onSuccess { page ->
-                gifs = page.items.toImmutableList()
-                nextCursor = page.nextCursor
-                hasMore = page.hasMore
-                errorMessage = null
-            }
-            .onFailure { err ->
-                gifs = persistentListOf()
-                hasMore = false
-                errorMessage = err.message ?: "Unable to load GIFs."
-            }
-        isLoading = false
-    }
-
-    // Infinite scroll prefetch
-    val shouldLoadMore by remember(hasMore, isLoading, isLoadingMore, gifs.size, activeTab) {
-        derivedStateOf {
-            if (activeTab == GifLibraryTab.DEVICE || activeTab == GifLibraryTab.SAVED) {
-                false
-            } else if (!hasMore || gifs.isEmpty()) {
-                false
-            } else if (isLoading || isLoadingMore) {
-                false
-            } else {
-                val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= (gifs.size - PREFETCH_REMAINING_TILES).coerceAtLeast(0)
-            }
+        hasMore = false
+        try {
+            val req = buildCatalogRequest(
+                activeTab = activeTab,
+                query = catalogQuery,
+                filter = filterOptions,
+                animeTitle = animeTitle,
+                page = 1,
+                cursor = null,
+            )
+            callbacks.onSearchCatalog(req)
+                .onSuccess { page ->
+                    gifs = page.items.toImmutableList()
+                    nextCursor = page.nextCursor
+                    hasMore = page.hasMore && page.items.isNotEmpty()
+                }
+                .onFailure { err ->
+                    gifs = persistentListOf()
+                    hasMore = false
+                    errorMessage = err.message?.takeIf { it.isNotBlank() } ?: "Couldn't load GIFs right now."
+                }
+        } finally {
+            isLoading = false
         }
     }
 
-    LaunchedEffect(shouldLoadMore) {
-        if (!shouldLoadMore) return@LaunchedEffect
-        isLoadingMore = true
-        val targetPage = currentPage + 1
-        val req = buildCatalogRequest(
-            activeTab = activeTab,
-            query = query,
-            filter = filterOptions,
-            animeTitle = animeTitle,
-            page = targetPage,
-            cursor = nextCursor,
-        )
-        callbacks.onSearchCatalog(req)
-            .onSuccess { page ->
-                val seen = gifs.map { it.url }.toHashSet()
-                val appended = page.items.filter { seen.add(it.url) }
-                if (appended.isNotEmpty()) {
-                    gifs = (gifs + appended).toImmutableList()
-                    currentPage = targetPage
-                    nextCursor = page.nextCursor
-                    hasMore = page.hasMore
-                } else {
-                    hasMore = false
+    // Stable infinite scroll collector (does NOT cancel when isLoadingMore flips to true)
+    LaunchedEffect(activeTab, catalogQuery, filterOptions, retryNonce, loadMoreNonce) {
+        if (activeTab == GifLibraryTab.SAVED) return@LaunchedEffect
+        snapshotFlow {
+            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val total = gifs.size
+            val canLoad = hasMore && loadMoreError == null
+            val idle = !isLoading && !isLoadingMore
+            Triple(lastVisible, total, canLoad && idle)
+        }
+            .filter { (lastVisible, total, ready) ->
+                ready && total > 0 && lastVisible >= (total - PREFETCH_REMAINING_TILES).coerceAtLeast(0)
+            }
+            .collect {
+                if (isLoading || isLoadingMore || !hasMore) return@collect
+                isLoadingMore = true
+                loadMoreError = null
+                try {
+                    val targetPage = currentPage + 1
+                    val req = buildCatalogRequest(
+                        activeTab = activeTab,
+                        query = catalogQuery,
+                        filter = filterOptions,
+                        animeTitle = animeTitle,
+                        page = targetPage,
+                        cursor = nextCursor,
+                    )
+                    callbacks.onSearchCatalog(req)
+                        .onSuccess { page ->
+                            val seen = gifs.map { it.url }.toHashSet()
+                            val appended = page.items.filter { seen.add(it.url) }
+                            if (appended.isNotEmpty()) {
+                                gifs = (gifs + appended).toImmutableList()
+                                currentPage = targetPage
+                                nextCursor = page.nextCursor
+                                hasMore = page.hasMore
+                            } else {
+                                hasMore = false
+                            }
+                        }
+                        .onFailure { err ->
+                            loadMoreError = err.message?.takeIf { it.isNotBlank() }
+                                ?: "Couldn't load more GIFs."
+                        }
+                } finally {
+                    isLoadingMore = false
                 }
             }
-            .onFailure {
-                hasMore = false
-            }
-        isLoadingMore = false
     }
+
+    val isSavedTab = activeTab == GifLibraryTab.SAVED
+    val activeSearchText = if (isSavedTab) savedQuery else catalogQuery
 
     Box(
         modifier = modifier
@@ -388,7 +400,7 @@ fun CommentGifPickerModal(
                         modifier = Modifier
                             .size(width = 40.dp, height = 4.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.36f)),
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = HANDLE_ALPHA)),
                     )
                 }
 
@@ -401,19 +413,49 @@ fun CommentGifPickerModal(
                     onDismiss = callbacks.onDismiss,
                 )
 
-                // Modern search input
+                // Compact search input that stays 1 line when empty and expands smoothly as text grows
                 OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    singleLine = true,
+                    value = activeSearchText,
+                    onValueChange = { updated ->
+                        val hasNewline = updated.contains('
+')
+                        val cleaned = updated.replace("
+", "")
+                        if (isSavedTab) {
+                            savedQuery = cleaned
+                        } else {
+                            catalogQuery = cleaned
+                        }
+                        if (hasNewline) {
+                            keyboardController?.hide()
+                        }
+                    },
+                    singleLine = false,
+                    minLines = 1,
+                    maxLines = SEARCH_BAR_MAX_LINES,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    placeholder = { Text("Search GIFs, anime, stickers, memes...") },
+                        .padding(horizontal = 16.dp)
+                        .animateContentSize(),
+                    placeholder = {
+                        Text(
+                            text = if (isSavedTab) {
+                                "Search saved GIFs…"
+                            } else {
+                                "Search GIFs, anime, stickers, memes…"
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                     trailingIcon = {
-                        if (query.isNotEmpty()) {
-                            IconButton(onClick = { query = "" }) {
+                        if (activeSearchText.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    if (isSavedTab) savedQuery = "" else catalogQuery = ""
+                                },
+                            ) {
                                 Icon(Icons.Outlined.Close, contentDescription = "Clear search")
                             }
                         }
@@ -431,7 +473,8 @@ fun CommentGifPickerModal(
                 ) {
                     DirectGifUrlBar(
                         value = directUrlInput,
-                        onValueChange = { directUrlInput = it },
+                        onValueChange = { directUrlInput = it.replace("
+", "") },
                         onAttach = {
                             val trimmed = directUrlInput.trim()
                             if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
@@ -443,7 +486,7 @@ fun CommentGifPickerModal(
                 }
 
                 // Live autocomplete suggestion chips
-                AnimatedVisibility(visible = suggestions.isNotEmpty()) {
+                AnimatedVisibility(visible = !isSavedTab && suggestions.isNotEmpty()) {
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -454,9 +497,9 @@ fun CommentGifPickerModal(
                         items(suggestions, key = { "sug_$it" }) { suggestion ->
                             Surface(
                                 shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = SUGGESTION_BG_ALPHA),
                                 modifier = Modifier.clickable {
-                                    query = suggestion
+                                    catalogQuery = suggestion
                                     keyboardController?.hide()
                                 },
                             ) {
@@ -476,15 +519,18 @@ fun CommentGifPickerModal(
                 // Library Mode Tabs
                 GifLibraryTabsRow(
                     activeTab = activeTab,
+                    savedCount = localFavorites.size,
                     onSelectTab = { tab ->
                         activeTab = tab
-                        coroutineScope.launch { gridState.scrollToItem(0) }
+                        if (tab != GifLibraryTab.SAVED) {
+                            coroutineScope.launch { gridState.scrollToItem(0) }
+                        }
                     },
                 )
 
                 // Expandable Advanced Filters Panel
                 AnimatedVisibility(
-                    visible = showFilters && activeTab != GifLibraryTab.DEVICE && activeTab != GifLibraryTab.SAVED,
+                    visible = showFilters && !isSavedTab,
                     enter = expandVertically() + fadeIn(),
                     exit = shrinkVertically() + fadeOut(),
                 ) {
@@ -495,12 +541,12 @@ fun CommentGifPickerModal(
                 }
 
                 // Quick Reaction & Mood Chips (for online catalog tabs)
-                if (activeTab != GifLibraryTab.DEVICE && activeTab != GifLibraryTab.SAVED) {
+                if (!isSavedTab) {
                     QuickMoodChipsRow(
                         animeTitle = animeTitle,
-                        activeQuery = query,
+                        activeQuery = catalogQuery,
                         onSelectTag = { tag ->
-                            query = if (query.equals(tag, ignoreCase = true)) "" else tag
+                            catalogQuery = if (catalogQuery.equals(tag, ignoreCase = true)) "" else tag
                             keyboardController?.hide()
                         },
                     )
@@ -508,7 +554,7 @@ fun CommentGifPickerModal(
 
                 HorizontalDivider(
                     modifier = Modifier.padding(top = 6.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = DIVIDER_ALPHA),
                 )
 
                 // Main Content Area
@@ -518,52 +564,48 @@ fun CommentGifPickerModal(
                         .fillMaxWidth(),
                     contentAlignment = Alignment.Center,
                 ) {
-                    when (activeTab) {
-                        GifLibraryTab.DEVICE -> DeviceGifsPane(
-                            deviceGifs = deviceGifs,
-                            query = query,
-                            isLoading = isLoadingDevice,
-                            onPickFromAndroidSystem = { deviceGifLauncher.launch("image/gif") },
-                            onSelectDeviceGif = { entry ->
-                                callbacks.onAttachDeviceUri(entry.uri)
-                                callbacks.onDismiss()
-                            },
-                        )
-
-                        GifLibraryTab.SAVED -> SavedGifsPane(
-                            favoriteGifs = favoriteGifs,
+                    if (isSavedTab) {
+                        SavedGifsPane(
+                            favoriteGifs = localFavorites,
                             recentGifs = recentGifs,
-                            query = query,
+                            query = savedQuery,
                             favoriteUrls = favoriteUrls,
                             onSelectGif = { item ->
                                 callbacks.onSelectGif(item)
                                 callbacks.onDismiss()
                             },
-                            onToggleFavorite = callbacks.onToggleFavorite,
+                            onToggleFavorite = handleToggleFavorite,
                         )
-
-                        else -> CatalogGifsPane(
-                            gifs = gifs,
+                    } else {
+                        CatalogGifsPane(
+                            state = CatalogGridUiState(
+                                gifs = gifs,
+                                isLoading = isLoading,
+                                isLoadingMore = isLoadingMore,
+                                errorMessage = errorMessage,
+                                loadMoreError = loadMoreError,
+                                favoriteUrls = favoriteUrls,
+                            ),
                             gridState = gridState,
-                            isLoading = isLoading,
-                            isLoadingMore = isLoadingMore,
-                            errorMessage = errorMessage,
-                            favoriteUrls = favoriteUrls,
                             onRetry = { retryNonce++ },
+                            onRetryLoadMore = {
+                                loadMoreError = null
+                                loadMoreNonce++
+                            },
                             onSelectGif = { item ->
                                 callbacks.onSelectGif(item)
                                 callbacks.onDismiss()
                             },
-                            onToggleFavorite = callbacks.onToggleFavorite,
+                            onToggleFavorite = handleToggleFavorite,
                         )
                     }
                 }
 
                 // Multi-provider footer
                 Text(
-                    text = "KLIPY · Nekos.best · OtakuGIFs · Imgflip · Android GIFs",
+                    text = "KLIPY · Nekos.best · OtakuGIFs · Imgflip",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = FOOTER_ALPHA),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
@@ -598,7 +640,7 @@ private fun GifPickerHeaderRow(
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
             )
             Text(
-                text = "Multi-provider library & Android GIFs",
+                text = "Multi-provider GIF & sticker library",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -664,10 +706,20 @@ private fun DirectGifUrlBar(
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
-            singleLine = true,
-            placeholder = { Text("https://... direct GIF or WebP link") },
+            singleLine = false,
+            minLines = 1,
+            maxLines = SEARCH_BAR_MAX_LINES,
+            placeholder = {
+                Text(
+                    text = "https://… direct GIF or WebP link",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
             shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .animateContentSize(),
         )
         Button(
             onClick = onAttach,
@@ -681,6 +733,7 @@ private fun DirectGifUrlBar(
 @Composable
 private fun GifLibraryTabsRow(
     activeTab: GifLibraryTab,
+    savedCount: Int,
     onSelectTab: (GifLibraryTab) -> Unit,
 ) {
     LazyRow(
@@ -690,6 +743,11 @@ private fun GifLibraryTabsRow(
     ) {
         items(GifLibraryTab.entries, key = { it.name }) { tab ->
             val selected = tab == activeTab
+            val chipLabel = if (tab == GifLibraryTab.SAVED && savedCount > 0) {
+                "${tab.label} ($savedCount)"
+            } else {
+                tab.label
+            }
             FilterChip(
                 selected = selected,
                 onClick = { onSelectTab(tab) },
@@ -700,7 +758,7 @@ private fun GifLibraryTabsRow(
                         modifier = Modifier.size(16.dp),
                     )
                 },
-                label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
+                label = { Text(chipLabel, style = MaterialTheme.typography.labelMedium) },
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                     selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -895,28 +953,25 @@ private fun <T> FilterChipStrip(
 
 @Composable
 private fun CatalogGifsPane(
-    gifs: ImmutableList<KlipyGifItem>,
+    state: CatalogGridUiState,
     gridState: LazyStaggeredGridState,
-    isLoading: Boolean,
-    isLoadingMore: Boolean,
-    errorMessage: String?,
-    favoriteUrls: ImmutableSet<String>,
     onRetry: () -> Unit,
+    onRetryLoadMore: () -> Unit,
     onSelectGif: (KlipyGifItem) -> Unit,
     onToggleFavorite: (KlipyGifItem) -> Unit,
 ) {
     when {
-        isLoading && gifs.isEmpty() -> {
+        state.isLoading && state.gifs.isEmpty() -> {
             GifGridSkeleton()
         }
-        errorMessage != null && gifs.isEmpty() -> {
+        state.errorMessage != null && state.gifs.isEmpty() -> {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.padding(24.dp),
             ) {
                 Text(
-                    text = errorMessage,
+                    text = state.errorMessage,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -927,7 +982,7 @@ private fun CatalogGifsPane(
                 }
             }
         }
-        gifs.isEmpty() -> {
+        state.gifs.isEmpty() -> {
             Text(
                 text = "No GIFs found. Try another keyword or switch provider.",
                 style = MaterialTheme.typography.bodyMedium,
@@ -945,15 +1000,15 @@ private fun CatalogGifsPane(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalItemSpacing = 8.dp,
             ) {
-                items(gifs, key = { it.id }) { item ->
+                items(state.gifs, key = { it.id }) { item ->
                     GifMasonryTile(
                         item = item,
-                        isFavorite = item.url in favoriteUrls,
+                        isFavorite = item.url in state.favoriteUrls,
                         onSelect = { onSelectGif(item) },
                         onToggleFavorite = { onToggleFavorite(item) },
                     )
                 }
-                if (isLoadingMore) {
+                if (state.isLoadingMore) {
                     item(span = StaggeredGridItemSpan.FullLine, key = "gif_loading_more") {
                         Box(
                             modifier = Modifier
@@ -964,113 +1019,19 @@ private fun CatalogGifsPane(
                             CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DeviceGifsPane(
-    deviceGifs: ImmutableList<DeviceGifEntry>,
-    query: String,
-    isLoading: Boolean,
-    onPickFromAndroidSystem: () -> Unit,
-    onSelectDeviceGif: (DeviceGifEntry) -> Unit,
-) {
-    val filtered = remember(deviceGifs, query) {
-        val q = query.trim()
-        if (q.isEmpty()) deviceGifs else deviceGifs.filter { it.name.contains(q, ignoreCase = true) }.toImmutableList()
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                    Text(
-                        text = "Every Android GIF Supported",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                    Text(
-                        text = "Browse local GIFs or insert directly from Gboard / Samsung Keyboard.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                    )
-                }
-                OutlinedButton(onClick = onPickFromAndroidSystem) {
-                    Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text("Browse", modifier = Modifier.padding(start = 6.dp))
-                }
-            }
-        }
-
-        when {
-            isLoading -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
-            filtered.isEmpty() -> Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(16.dp),
-                ) {
-                    Text(
-                        text = "No GIF files found in MediaStore.\nTap Browse to pick any GIF from your phone.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
-                    Button(onClick = onPickFromAndroidSystem) {
-                        Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Text("Pick GIF from Android Files", modifier = Modifier.padding(start = 6.dp))
-                    }
-                }
-            }
-            else -> LazyVerticalStaggeredGrid(
-                columns = StaggeredGridCells.Adaptive(minSize = 148.dp),
-                modifier = Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalItemSpacing = 8.dp,
-            ) {
-                items(filtered, key = { "dev_${it.id}" }) { entry ->
-                    val ratio = (entry.width.toFloat() / entry.height.coerceAtLeast(1).toFloat())
-                        .coerceIn(MIN_ASPECT_RATIO, MAX_ASPECT_RATIO)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(ratio)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                            .clickable { onSelectDeviceGif(entry) },
-                    ) {
-                        AsyncImage(
-                            model = entry.uri,
-                            contentDescription = entry.name,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                        SourceBadgePill(
-                            label = "Device",
+                } else if (state.loadMoreError != null) {
+                    item(span = StaggeredGridItemSpan.FullLine, key = "gif_load_more_error") {
+                        Box(
                             modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(6.dp),
-                        )
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            OutlinedButton(onClick = onRetryLoadMore) {
+                                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Text("Load more failed · Retry", modifier = Modifier.padding(start = 6.dp))
+                            }
+                        }
                     }
                 }
             }
@@ -1093,7 +1054,9 @@ private fun SavedGifsPane(
             favoriteGifs
         } else {
             favoriteGifs.filter {
-                it.title.contains(trimmed, ignoreCase = true) || it.source.contains(trimmed, ignoreCase = true)
+                it.title.contains(trimmed, ignoreCase = true) ||
+                    it.source.contains(trimmed, ignoreCase = true) ||
+                    it.tags.contains(trimmed, ignoreCase = true)
             }.toImmutableList()
         }
     }
@@ -1102,14 +1065,22 @@ private fun SavedGifsPane(
             recentGifs
         } else {
             recentGifs.filter {
-                it.title.contains(trimmed, ignoreCase = true) || it.source.contains(trimmed, ignoreCase = true)
+                it.title.contains(trimmed, ignoreCase = true) ||
+                    it.source.contains(trimmed, ignoreCase = true) ||
+                    it.tags.contains(trimmed, ignoreCase = true)
             }.toImmutableList()
         }
     }
 
     if (filteredFavorites.isEmpty() && filteredRecents.isEmpty()) {
+        val emptyMsg = if (trimmed.isNotEmpty()) {
+            "No saved or recent GIFs match "$trimmed"."
+        } else {
+            "No saved or recent GIFs yet.
+Tap the heart on any GIF to save it here."
+        }
         Text(
-            text = "No saved or recent GIFs yet.\nTap the heart on any GIF to save it here.",
+            text = emptyMsg,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -1197,7 +1168,7 @@ private fun GifMasonryTile(
             )
             .border(
                 width = 0.5.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = TILE_BORDER_ALPHA),
                 shape = RoundedCornerShape(14.dp),
             )
             .clickable(onClick = onSelect),
@@ -1218,7 +1189,7 @@ private fun GifMasonryTile(
                 .height(32.dp)
                 .background(
                     Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f)),
+                        listOf(Color.Transparent, Color.Black.copy(alpha = GRADIENT_END_ALPHA)),
                     ),
                 ),
         )
@@ -1233,8 +1204,8 @@ private fun GifMasonryTile(
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(6.dp)
-                .size(28.dp)
+                .padding(4.dp)
+                .size(34.dp)
                 .clip(CircleShape)
                 .background(Color.Black.copy(alpha = HEART_BG_ALPHA))
                 .clickable(onClick = onToggleFavorite),
@@ -1244,7 +1215,7 @@ private fun GifMasonryTile(
                 imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
                 contentDescription = if (isFavorite) "Remove favorite GIF" else "Save favorite GIF",
                 tint = if (isFavorite) MaterialTheme.colorScheme.error else Color.White,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(18.dp),
             )
         }
     }
@@ -1287,7 +1258,7 @@ private fun GifGridSkeleton() {
                     .fillMaxWidth()
                     .aspectRatio(ratio)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)),
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = SKELETON_BG_ALPHA)),
             )
         }
     }
@@ -1324,40 +1295,4 @@ private fun buildCatalogRequest(
         cursor = cursor,
         animeHint = if (activeTab == GifLibraryTab.ANIME) animeTitle else "",
     )
-}
-
-private suspend fun loadAndroidDeviceGifs(context: Context): List<DeviceGifEntry> = withIOContext {
-    runCatching {
-        val result = ArrayList<DeviceGifEntry>()
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.WIDTH,
-            MediaStore.Images.Media.HEIGHT,
-        )
-        val selection = "${MediaStore.Images.Media.MIME_TYPE} = ?"
-        val selectionArgs = arrayOf("image/gif")
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
-        context.contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            projection,
-            selection,
-            selectionArgs,
-            sortOrder,
-        )?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-            val wCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
-            val hCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
-            while (cursor.moveToNext() && result.size < MAX_DEVICE_GIFS) {
-                val id = cursor.getLong(idCol)
-                val name = cursor.getString(nameCol).orEmpty()
-                val width = cursor.getInt(wCol).takeIf { it > 0 } ?: DEFAULT_DEVICE_GIF_DIM
-                val height = cursor.getInt(hCol).takeIf { it > 0 } ?: DEFAULT_DEVICE_GIF_DIM
-                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                result.add(DeviceGifEntry(id = id, uri = uri, name = name, width = width, height = height))
-            }
-        }
-        result
-    }.getOrDefault(emptyList())
 }

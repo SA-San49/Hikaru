@@ -1,5 +1,6 @@
 package eu.kanade.presentation.anime.comments
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -47,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -60,14 +63,18 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import eu.kanade.tachiyomi.data.comments.CommentProfanityFilter
+import eu.kanade.tachiyomi.data.comments.model.CommentEpisodeOption
 import eu.kanade.tachiyomi.data.comments.model.CommentFilterState
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
 import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
 import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
+import kotlinx.collections.immutable.ImmutableList
 import kotlin.coroutines.cancellation.CancellationException
 
 // ANZ -->
+private const val SEARCH_BAR_MAX_LINES = 3
 private val DIALOG_MEDIA_LIST_MAX_HEIGHT = 260.dp
+private val EPISODE_LIST_MAX_HEIGHT = 170.dp
 private val DIALOG_MEDIA_EMPTY_MIN_HEIGHT = 120.dp
 private val DIALOG_CARD_CORNER = 12.dp
 private const val DELETE_PREVIEW_MAX_LINES = 2
@@ -210,23 +217,50 @@ fun CommentRulesGateCard(
 @Composable
 fun CommentFilterDialog(
     currentFilter: CommentFilterState,
+    episodeOptions: ImmutableList<CommentEpisodeOption>,
+    currentEpisode: Int?,
     onApply: (CommentSort, List<Int>, Boolean) -> Unit,
     onSearchQuery: (String) -> Unit,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     var selectedSort by remember { mutableStateOf(currentFilter.sort) }
+    val selectedEpisodes = remember {
+        mutableStateListOf<Int>().apply { addAll(currentFilter.selectedEpisodes) }
+    }
+    var episodeQuery by remember { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf(currentFilter.searchQuery) }
     var blurProfanity by remember { mutableStateOf(currentFilter.blurProfanity) }
 
+    val filteredEpisodes = remember(episodeOptions, episodeQuery) {
+        val q = episodeQuery.trim()
+        if (q.isEmpty()) {
+            episodeOptions
+        } else {
+            episodeOptions.filter {
+                it.episodeNumber.toString().contains(q) ||
+                    it.title.contains(q, ignoreCase = true)
+            }
+        }
+    }
+
+    val isCurrentEpOnly = currentEpisode != null &&
+        selectedEpisodes.size == 1 &&
+        selectedEpisodes.first() == currentEpisode
+    val hasChangesToReset = selectedSort != CommentSort.NEWEST ||
+        selectedEpisodes.isNotEmpty() ||
+        searchQuery.isNotBlank()
+
     AlertDialog(
+        modifier = modifier,
         onDismissRequest = onDismiss,
-        title = { Text("Filters & Sort") },
+        title = { Text("Filter & Sort Comments") },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -238,10 +272,12 @@ fun CommentFilterDialog(
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
-                    if (selectedSort != CommentSort.TOP || searchQuery.isNotBlank()) {
+                    if (hasChangesToReset) {
                         TextButton(
                             onClick = {
-                                selectedSort = CommentSort.TOP
+                                selectedSort = CommentSort.NEWEST
+                                selectedEpisodes.clear()
+                                episodeQuery = ""
                                 searchQuery = ""
                             },
                         ) {
@@ -276,6 +312,126 @@ fun CommentFilterDialog(
                     }
                 }
 
+                if (episodeOptions.isNotEmpty() || currentEpisode != null) {
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Episodes",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        if (selectedEpisodes.isNotEmpty()) {
+                            TextButton(onClick = { selectedEpisodes.clear() }) {
+                                Text("Clear (${selectedEpisodes.size})")
+                            }
+                        }
+                    }
+
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        FilterChip(
+                            selected = selectedEpisodes.isEmpty(),
+                            onClick = { selectedEpisodes.clear() },
+                            label = { Text("All episodes") },
+                        )
+                        if (currentEpisode != null) {
+                            FilterChip(
+                                selected = isCurrentEpOnly,
+                                onClick = {
+                                    selectedEpisodes.clear()
+                                    if (!isCurrentEpOnly) {
+                                        selectedEpisodes.add(currentEpisode)
+                                    }
+                                },
+                                label = { Text("Current (Ep $currentEpisode)") },
+                            )
+                        }
+                    }
+
+                    if (episodeOptions.isNotEmpty()) {
+                        OutlinedTextField(
+                            value = episodeQuery,
+                            onValueChange = { episodeQuery = it.replace("
+", " ").replace("", "") },
+                            singleLine = false,
+                            minLines = 1,
+                            maxLines = SEARCH_BAR_MAX_LINES,
+                            placeholder = {
+                                Text(
+                                    text = "Filter episode number or title",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                            trailingIcon = {
+                                if (episodeQuery.isNotEmpty()) {
+                                    IconButton(onClick = { episodeQuery = "" }) {
+                                        Icon(Icons.Outlined.Close, contentDescription = "Clear episode search")
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateContentSize(),
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = EPISODE_LIST_MAX_HEIGHT)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            filteredEpisodes.forEach { ep ->
+                                val checked = ep.episodeNumber in selectedEpisodes
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            if (checked) {
+                                                selectedEpisodes.remove(ep.episodeNumber)
+                                            } else {
+                                                selectedEpisodes.add(ep.episodeNumber)
+                                            }
+                                        }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { isChecked ->
+                                            if (isChecked) {
+                                                if (!checked) selectedEpisodes.add(ep.episodeNumber)
+                                            } else {
+                                                selectedEpisodes.remove(ep.episodeNumber)
+                                            }
+                                        },
+                                    )
+                                    Text(
+                                        text = if (ep.title.isNotBlank()) {
+                                            "Ep ${ep.episodeNumber} · ${ep.title}"
+                                        } else {
+                                            "Episode ${ep.episodeNumber}"
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 HorizontalDivider()
 
                 Text(
@@ -286,9 +442,18 @@ fun CommentFilterDialog(
 
                 OutlinedTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    singleLine = true,
-                    placeholder = { Text("Keyword or @username") },
+                    onValueChange = { searchQuery = it.replace("
+", " ").replace("", "") },
+                    singleLine = false,
+                    minLines = 1,
+                    maxLines = SEARCH_BAR_MAX_LINES,
+                    placeholder = {
+                        Text(
+                            text = "Keyword or @username",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                     trailingIcon = {
                         if (searchQuery.isNotEmpty()) {
@@ -298,7 +463,9 @@ fun CommentFilterDialog(
                         }
                     },
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateContentSize(),
                 )
 
                 HorizontalDivider()
@@ -322,7 +489,7 @@ fun CommentFilterDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onApply(selectedSort, emptyList(), blurProfanity)
+                    onApply(selectedSort, selectedEpisodes.toList(), blurProfanity)
                     if (searchQuery.trim() != currentFilter.searchQuery) {
                         onSearchQuery(searchQuery.trim())
                     }
@@ -408,10 +575,29 @@ fun CommentMediaPickerDialog(
                 ) {
                     OutlinedTextField(
                         value = query,
-                        onValueChange = { query = it },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        placeholder = { Text("Search AniList title") },
+                        onValueChange = { updated ->
+                            if (updated.contains('
+')) {
+                                query = updated.replace("
+", " ").replace("", "")
+                                triggerSearch()
+                            } else {
+                                query = updated
+                            }
+                        },
+                        singleLine = false,
+                        minLines = 1,
+                        maxLines = SEARCH_BAR_MAX_LINES,
+                        modifier = Modifier
+                            .weight(1f)
+                            .animateContentSize(),
+                        placeholder = {
+                            Text(
+                                text = "Search AniList title",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                         trailingIcon = {
                             if (query.isNotEmpty()) {
                                 IconButton(onClick = { query = "" }) {

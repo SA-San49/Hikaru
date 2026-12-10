@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
@@ -141,6 +142,8 @@ import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
 import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
 import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
 import eu.kanade.tachiyomi.util.system.copyToClipboard
+import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -157,6 +160,7 @@ private const val DOUBLE_TAP_ZOOM = 2.5f
 private const val MIN_ACTIVE_ZOOM = 1.01f
 private const val DOUBLE_TAP_THRESHOLD = 1.05f
 private const val PREFETCH_REMAINING_ITEMS = 5
+private const val INLINE_SEARCH_MAX_LINES = 3
 private val FILTER_BADGE_DOT_SIZE = 7.dp
 private val FEED_PROGRESS_BAR_HEIGHT = 2.dp
 private val DISMISS_DRAG_THRESHOLD_DP = 64.dp
@@ -617,6 +621,8 @@ fun AnimeCommentsOverlay(
             if (showFilterDialog) {
                 CommentFilterDialog(
                     currentFilter = uiState.filter,
+                    episodeOptions = uiState.episodeOptions,
+                    currentEpisode = uiState.currentWatchingEpisode,
                     onApply = actions.onApplyFilter,
                     onSearchQuery = actions.onSearchQuery,
                     onDismiss = { showFilterDialog = false },
@@ -643,7 +649,6 @@ fun AnimeCommentsOverlay(
                         onLoadSuggestions = actions.onLoadGifSuggestions,
                         onSelectGif = actions.onSelectGifItem,
                         onSelectDirectUrl = actions.onAttachGifUrl,
-                        onAttachDeviceUri = actions.onAttachImageUri,
                         onToggleFavorite = actions.onToggleFavoriteGif,
                         onDismiss = { showGifPicker = false },
                     )
@@ -823,11 +828,22 @@ private fun CommentsSheetBody(
         )
 
         val resolvedTitle = uiState.resolvedMedia?.title
-        if (isReady && (!resolvedTitle.isNullOrBlank() || uiState.filter.searchQuery.isNotBlank())) {
+        val hasQuickChips = !resolvedTitle.isNullOrBlank() ||
+            uiState.filter.selectedEpisodes.isNotEmpty() ||
+            uiState.filter.searchQuery.isNotBlank()
+        if (isReady && hasQuickChips) {
             QuickFilterBar(
                 resolvedTitle = resolvedTitle,
+                selectedEpisodes = uiState.filter.selectedEpisodes,
                 searchQuery = uiState.filter.searchQuery,
                 onOpenMediaPicker = triggers.onOpenMediaPicker,
+                onClearEpisodes = {
+                    actions.onApplyFilter(
+                        uiState.filter.sort,
+                        emptyList(),
+                        uiState.filter.blurProfanity,
+                    )
+                },
                 onClearSearch = { actions.onSearchQuery("") },
             )
         }
@@ -1259,7 +1275,8 @@ private fun InlineSearchHeaderRow(
         Surface(
             modifier = Modifier
                 .weight(1f)
-                .heightIn(min = SEARCH_PILL_MIN_HEIGHT),
+                .heightIn(min = SEARCH_PILL_MIN_HEIGHT)
+                .animateContentSize(),
             shape = RoundedCornerShape(SEARCH_PILL_MIN_HEIGHT / 2),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
@@ -1280,10 +1297,15 @@ private fun InlineSearchHeaderRow(
                     BasicTextField(
                         value = searchDraft,
                         onValueChange = { updated ->
-                            searchDraft = updated
-                            onQueryChange(updated)
+                            val hasNewline = updated.contains('\n')
+                            val cleaned = updated.replace("\n", "")
+                            searchDraft = cleaned
+                            onQueryChange(cleaned)
+                            if (hasNewline) keyboardController?.hide()
                         },
-                        singleLine = true,
+                        singleLine = false,
+                        minLines = 1,
+                        maxLines = INLINE_SEARCH_MAX_LINES,
                         textStyle = MaterialTheme.typography.bodyMedium.copy(
                             color = MaterialTheme.colorScheme.onSurface,
                         ),
@@ -1348,8 +1370,10 @@ private fun InlineSearchHeaderRow(
 @Composable
 private fun QuickFilterBar(
     resolvedTitle: String?,
+    selectedEpisodes: ImmutableList<Int>,
     searchQuery: String,
     onOpenMediaPicker: () -> Unit,
+    onClearEpisodes: () -> Unit,
     onClearSearch: () -> Unit,
 ) {
     LazyRow(
@@ -1375,6 +1399,34 @@ private fun QuickFilterBar(
                         Icon(
                             imageVector = Icons.Outlined.Tune,
                             contentDescription = "Change matched AniList entry",
+                            modifier = Modifier.size(14.dp),
+                        )
+                    },
+                )
+            }
+        }
+
+        if (selectedEpisodes.isNotEmpty()) {
+            val epLabel = if (selectedEpisodes.size == 1) {
+                "Ep ${selectedEpisodes.first()}"
+            } else {
+                "${selectedEpisodes.size} episodes"
+            }
+            item(key = "chip_episodes") {
+                InputChip(
+                    selected = true,
+                    onClick = onClearEpisodes,
+                    label = {
+                        Text(
+                            text = epLabel,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    trailingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Clear episode filter",
                             modifier = Modifier.size(14.dp),
                         )
                     },
@@ -1753,8 +1805,17 @@ private fun filterThreadsByQuery(
     threads: List<CommentThreadUi>,
     query: String,
 ): List<CommentThreadUi> {
-    if (query.isBlank()) return threads
-    return threads.filter { thread ->
+    val visibleThreads = threads
+        .filterNot { it.comment.isDeleted }
+        .map { thread ->
+            if (thread.replies.any { it.isDeleted }) {
+                thread.copy(replies = thread.replies.filterNot { it.isDeleted }.toImmutableList())
+            } else {
+                thread
+            }
+        }
+    if (query.isBlank()) return visibleThreads
+    return visibleThreads.filter { thread ->
         thread.comment.content.contains(query, ignoreCase = true) ||
             thread.comment.resolvedUsername.contains(query, ignoreCase = true) ||
             thread.replies.any {

@@ -98,6 +98,8 @@ class CommentsSessionController(
     private val _state = MutableStateFlow(
         CommentsUiState(
             filter = CommentFilterState(blurProfanity = prefs.blurProfanity().get()),
+            recentGifs = prefs.loadRecentGifs().map { it.toGifItem() }.toImmutableList(),
+            favoriteGifs = prefs.loadFavoriteGifs().map { it.toGifItem() }.toImmutableList(),
         ),
     )
     val state: StateFlow<CommentsUiState> = _state.asStateFlow()
@@ -267,12 +269,14 @@ class CommentsSessionController(
                 exhaustedEpisodeTags = result.perTagExhausted
                 val isClientSideFiltered =
                     snapshot.filter.selectedEpisodes.size > CommentFeedLoader.MAX_DIRECT_MULTI_TAG_REQUESTS
-                val merged = (latest.threads + result.comments.map { CommentThreadUi(comment = it) })
+                val visibleComments = result.comments.filterNot { it.isDeleted }
+                val merged = (latest.threads + visibleComments.map { CommentThreadUi(comment = it) })
                     .distinctBy { it.comment.commentId }
                     .toImmutableList()
                 val hasNewItems = merged.size > latest.threads.size
-                if (result.comments.isEmpty() || !hasNewItems) {
-                    if (isClientSideFiltered && result.hasMore) {
+                val allDeletedOnPage = result.comments.isNotEmpty() && visibleComments.isEmpty()
+                if (visibleComments.isEmpty() || !hasNewItems) {
+                    if ((isClientSideFiltered || allDeletedOnPage) && result.hasMore) {
                         _state.update {
                             it.copy(
                                 isLoadingMore = false,
@@ -892,7 +896,10 @@ class CommentsSessionController(
                 _state.update {
                     it.copy(
                         isLoadingFeed = !isFresh,
-                        threads = cached.result.comments.map { c -> CommentThreadUi(comment = c) }.toImmutableList(),
+                        threads = cached.result.comments
+                            .filterNot { c -> c.isDeleted }
+                            .map { c -> CommentThreadUi(comment = c) }
+                            .toImmutableList(),
                         page = 1,
                         totalPages = cached.result.totalPages.coerceAtLeast(1),
                         hasMorePages = cached.result.hasMore,
@@ -925,7 +932,10 @@ class CommentsSessionController(
                 _state.update {
                     it.copy(
                         isLoadingFeed = false,
-                        threads = result.comments.map { c -> CommentThreadUi(comment = c) }.toImmutableList(),
+                        threads = result.comments
+                            .filterNot { c -> c.isDeleted }
+                            .map { c -> CommentThreadUi(comment = c) }
+                            .toImmutableList(),
                         page = 1,
                         totalPages = result.totalPages.coerceAtLeast(1),
                         hasMorePages = result.hasMore,
@@ -958,6 +968,7 @@ class CommentsSessionController(
             runCatching {
                 api.getReplies(token, parentCommentId, page)
             }.onSuccess { res ->
+                val visibleReplies = res.comments.filterNot { it.isDeleted }
                 updateThread(parentCommentId) { thread ->
                     if (res.comments.isEmpty()) {
                         thread.copy(
@@ -969,11 +980,16 @@ class CommentsSessionController(
                             repliesExhausted = true,
                         )
                     } else {
-                        val combined = (if (page == 1) res.comments else thread.replies + res.comments)
+                        val combined = (if (page == 1) visibleReplies else thread.replies + visibleReplies)
                             .distinctBy { it.commentId }
                             .toImmutableList()
                         val hasNewReplies = page == 1 || combined.size > thread.replies.size
-                        val resolvedTotal = if (hasNewReplies) res.totalPages.coerceAtLeast(page) else page
+                        val hasMoreOnServer = page < res.totalPages
+                        val resolvedTotal = if (hasNewReplies || hasMoreOnServer) {
+                            res.totalPages.coerceAtLeast(page)
+                        } else {
+                            page
+                        }
                         thread.copy(
                             replies = combined,
                             repliesExpanded = true,
@@ -981,7 +997,7 @@ class CommentsSessionController(
                             repliesPage = page,
                             repliesTotalPages = resolvedTotal,
                             repliesError = null,
-                            repliesExhausted = !hasNewReplies || page >= resolvedTotal,
+                            repliesExhausted = (!hasNewReplies && !hasMoreOnServer) || page >= resolvedTotal,
                         )
                     }
                 }

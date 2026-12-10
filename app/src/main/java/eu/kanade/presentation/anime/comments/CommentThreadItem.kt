@@ -59,16 +59,20 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
-import eu.kanade.presentation.components.relativeDateTimeText
+import eu.kanade.tachiyomi.util.lang.toRelativeString
 import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
 import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
 import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @Immutable
 data class CommentRowCallbacks(
@@ -949,10 +953,19 @@ private fun EpisodePill(
     // ANZ <--
 }
 
+private val COMMENT_DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("dd/MM/yy")
+
 @Composable
 private fun rememberCommentTimestamp(isoTimestamp: String): String {
-    val epochMillis = remember(isoTimestamp) {
-        runCatching { Instant.parse(isoTimestamp).toEpochMilli() }.getOrDefault(0L)
+    val context = LocalContext.current
+    val localDateTime = remember(isoTimestamp) {
+        runCatching {
+            LocalDateTime.ofInstant(Instant.parse(isoTimestamp), ZoneId.systemDefault())
+        }.getOrNull()
     }
-    return if (epochMillis > 0L) relativeDateTimeText(epochMillis) else ""
+    return localDateTime?.toRelativeString(
+        context = context,
+        relative = true,
+        dateFormat = COMMENT_DATE_FORMATTER,
+    ).orEmpty()
 }

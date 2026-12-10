@@ -1,5 +1,6 @@
 package eu.kanade.presentation.more.settings.screen.telegram
 
+import androidx.compose.animation.animateContentSize
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -860,9 +861,17 @@ private fun TelegramHome(
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedTextField(
                                         value = query,
-                                        onValueChange = { query = it },
-                                        placeholder = { Text("Search your channels, bots & chats") },
-                                        singleLine = true,
+                                        onValueChange = { query = it.replace("\n", "") },
+                                        placeholder = {
+                                            Text(
+                                                text = "Search your channels, bots & chats",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        },
+                                        singleLine = false,
+                                        minLines = 1,
+                                        maxLines = TELEGRAM_SEARCH_MAX_LINES,
                                         leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                                         trailingIcon = {
                                             if (query.isNotEmpty()) {
@@ -871,7 +880,9 @@ private fun TelegramHome(
                                                 }
                                             }
                                         },
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .animateContentSize(),
                                     )
                                     Row(
                                         modifier = Modifier
@@ -1873,3 +1884,5 @@ private fun generateQrBitmap(content: String): ImageBitmap? {
         }.asImageBitmap()
     }.getOrNull()
 }
+
+private const val TELEGRAM_SEARCH_MAX_LINES = 3
