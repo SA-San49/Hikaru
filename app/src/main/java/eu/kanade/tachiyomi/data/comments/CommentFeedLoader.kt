@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
 import eu.kanade.tachiyomi.data.comments.model.DantotsuCommentsPage
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.data.track.anilist.Anilist
+import eu.kanade.tachiyomi.data.track.anilist.dto.isExpired
 
 // ANZ -->
 internal data class CommentPageFetchResult(
