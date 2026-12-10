@@ -224,7 +224,7 @@ class KlipyGifClient(
         val includeOtaku = shouldQueryOtaku(request, isFirstPage)
         val includeImgflip = shouldQueryImgflip(request, isFirstPage)
 
-        val klipyDeferred: Deferred<Result<GifSearchPage>>? = if (includeKlipy) {
+        val klipyDeferred: Deferred<Result<KlipyPageResult>>? = if (includeKlipy) {
             async { runCatching { fetchKlipyByType(request) } }
         } else {
             null
