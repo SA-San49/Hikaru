@@ -133,5 +133,8 @@ class PreferenceModule(val app: Application) : InjektModule {
             CastSubtitlePreferences(get())
         }
         // <-- Cast Server
+        addSingletonFactory {
+            eu.kanade.tachiyomi.data.comments.CommentsPreferences(get(), get())
+        }
     }
 }

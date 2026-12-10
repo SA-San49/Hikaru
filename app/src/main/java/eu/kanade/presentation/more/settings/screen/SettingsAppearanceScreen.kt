@@ -249,6 +249,11 @@ object SettingsAppearanceScreen : SearchableSettings {
                     subtitle = "Expand anime description by default",
                 ),
                 Preference.PreferenceItem.SwitchPreference(
+                    pref = uiPreferences.showComments(),
+                    title = "Show comments",
+                    subtitle = "Display the comments button on the anime page",
+                ),
+                Preference.PreferenceItem.SwitchPreference(
                     pref = uiPreferences.hazeEnabled(),
                     title = "Glassmorphism (Haze)",
                     subtitle = "Applies blur effect to Top Bar and Bottom Bar (Can cause lag)",

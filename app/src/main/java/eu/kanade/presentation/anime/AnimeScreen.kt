@@ -41,7 +41,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.automirrored.outlined.Comment
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.draw.clip
+import tachiyomi.i18n.ank.AMR
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -205,6 +210,10 @@ fun AnimeScreen(
     // AY -->
     onSeasonClicked: (tachiyomi.domain.anime.model.SeasonAnime) -> Unit,
     // <-- AY
+    onCommentsClicked: (() -> Unit)? = null,
+    jumpToEpisodeNumber: Int? = null,
+    onJumpEpisodeConsumed: () -> Unit = {},
+    commentsOverlay: @Composable () -> Unit = {},
 ) {
     val sourcePreferences: SourcePreferences by injectLazy()
     val context = LocalContext.current
@@ -283,6 +292,10 @@ fun AnimeScreen(
             onToggleDiscoveryExpansion = onToggleDiscoveryExpansion,
             combinedItems = combinedItems,
             onCastClick = { credit -> activeCreditIndex = state.anime.cast?.indexOf(credit)?.takeIf { it >= 0 } },
+            onCommentsClicked = onCommentsClicked,
+            jumpToEpisodeNumber = jumpToEpisodeNumber,
+            onJumpEpisodeConsumed = onJumpEpisodeConsumed,
+            commentsOverlay = commentsOverlay,
         )
     } else {
         AnimeScreenLargeImpl(
@@ -341,6 +354,10 @@ fun AnimeScreen(
             onSettingsClicked = onSettingsClicked,
             combinedItems = combinedItems,
             onCastClick = { credit -> activeCreditIndex = state.anime.cast?.indexOf(credit)?.takeIf { it >= 0 } },
+            onCommentsClicked = onCommentsClicked,
+            jumpToEpisodeNumber = jumpToEpisodeNumber,
+            onJumpEpisodeConsumed = onJumpEpisodeConsumed,
+            commentsOverlay = commentsOverlay,
         )
     }
 
@@ -413,10 +430,15 @@ private fun AnimeScreenSmallImpl(
     // <-- AY
     combinedItems: List<tachiyomi.domain.anime.model.Anime>,
     onCastClick: (Credit) -> Unit,
+    onCommentsClicked: (() -> Unit)? = null,
+    jumpToEpisodeNumber: Int? = null,
+    onJumpEpisodeConsumed: () -> Unit = {},
+    commentsOverlay: @Composable () -> Unit = {},
 ) {
     val navigator = LocalNavigator.currentOrThrow
     val episodeListState = rememberLazyListState()
     val episodes = state.processedEpisodes
+    var highlightedEpisodeId by remember { mutableStateOf<Long?>(null) }
     val listItem = remember(state.episodeListItems, state.selectedSeason, state.anime.seasonGroupingMode, state.availableSeasons) {
         if (state.anime.seasonGroupingMode != LibraryPreferences.SeasonGrouping.Tabs || state.selectedSeason == null || state.availableSeasons.size <= 1) {
             state.episodeListItems
@@ -495,9 +517,32 @@ private fun AnimeScreenSmallImpl(
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background),
         ) {
+            val uiPreferences = remember { Injekt.get<UiPreferences>() }
+            val showComments by uiPreferences.showComments().collectAsStatePref() as androidx.compose.runtime.State<Boolean>
+            val effectiveOnCommentsClicked = onCommentsClicked.takeIf { showComments }
+
+            EpisodeJumpEffect(
+                jumpToEpisodeNumber = jumpToEpisodeNumber,
+                state = state,
+                listItem = listItem,
+                episodeListState = episodeListState,
+                headerCount = 4 +
+                    (if (!state.anime.cast.isNullOrEmpty()) 1 else 0) +
+                    (if (showSuggestions && !suggestionsInOverflow) 1 else 0) +
+                    (if (state.anime.seasonGroupingMode == LibraryPreferences.SeasonGrouping.Tabs && state.availableSeasons.size > 1) 1 else 0) +
+                    1 +
+                    (if (state.airingTime > 0L) 1 else 0),
+                onSeasonSelected = onSeasonSelected,
+                onHighlightEpisode = { highlightedEpisodeId = it },
+                onJumpConsumed = onJumpEpisodeConsumed,
+            )
+
             val scaffoldInsets = WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
-            val isFABVisible = remember(state.anime.fetchType, episodes, isAnySelected) {
-                state.anime.fetchType != FetchType.Seasons && !isAnySelected && episodes.fastAny { !it.episode.seen }
+            val showPlayButton = remember(state.anime.fetchType, episodes) {
+                state.anime.fetchType != FetchType.Seasons && episodes.fastAny { !it.episode.seen }
+            }
+            val isFABVisible = remember(showPlayButton, isAnySelected, effectiveOnCommentsClicked) {
+                !isAnySelected && (showPlayButton || effectiveOnCommentsClicked != null)
             }
             Scaffold(
                 hazeEnabled = false,
@@ -516,6 +561,8 @@ private fun AnimeScreenSmallImpl(
                             isWatching = isWatching,
                             onContinueWatching = { onContinueWatching(null) },
                             shouldExpand = episodeListState.shouldExpandFAB(),
+                            showPlayButton = showPlayButton,
+                            onCommentsClicked = effectiveOnCommentsClicked,
                         )
                     }
                 },
@@ -859,6 +906,7 @@ private fun AnimeScreenSmallImpl(
                                         onDownloadEpisode = onDownloadEpisode,
                                         onEpisodeSelected = onEpisodeSelected,
                                         onEpisodeSwipe = onEpisodeSwipe,
+                                        highlightedEpisodeId = highlightedEpisodeId,
                                     )
                                 }
                             }
@@ -866,8 +914,8 @@ private fun AnimeScreenSmallImpl(
                     }
                 }
             }
+            commentsOverlay()
         }
-        
     }
 }
 @OptIn(ExperimentalMaterial3Api::class)
@@ -928,11 +976,16 @@ fun AnimeScreenLargeImpl(
     // <-- AY
     combinedItems: List<tachiyomi.domain.anime.model.Anime>,
     onCastClick: (Credit) -> Unit,
+    onCommentsClicked: (() -> Unit)? = null,
+    jumpToEpisodeNumber: Int? = null,
+    onJumpEpisodeConsumed: () -> Unit = {},
+    commentsOverlay: @Composable () -> Unit = {},
 ) {
     val navigator = LocalNavigator.currentOrThrow
     val layoutDirection = LocalLayoutDirection.current
     val density = LocalDensity.current
     val episodes = state.processedEpisodes
+    var highlightedEpisodeId by remember { mutableStateOf<Long?>(null) }
     val listItem = remember(state.episodeListItems, state.selectedSeason, state.anime.seasonGroupingMode, state.availableSeasons) {
         if (state.anime.seasonGroupingMode != LibraryPreferences.SeasonGrouping.Tabs || state.selectedSeason == null || state.availableSeasons.size <= 1) {
             state.episodeListItems
@@ -999,9 +1052,31 @@ fun AnimeScreenLargeImpl(
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background),
         ) {
+            val uiPreferences = remember { Injekt.get<UiPreferences>() }
+            val showComments by uiPreferences.showComments().collectAsStatePref() as androidx.compose.runtime.State<Boolean>
+            val effectiveOnCommentsClicked = onCommentsClicked.takeIf { showComments }
+
+            EpisodeJumpEffect(
+                jumpToEpisodeNumber = jumpToEpisodeNumber,
+                state = state,
+                listItem = listItem,
+                episodeListState = episodeListState,
+                headerCount = (
+                    if (state.anime.seasonGroupingMode == LibraryPreferences.SeasonGrouping.Tabs && state.availableSeasons.size > 1) 1 else 0
+                    ) +
+                    1 +
+                    (if (state.airingTime > 0L) 1 else 0),
+                onSeasonSelected = onSeasonSelected,
+                onHighlightEpisode = { highlightedEpisodeId = it },
+                onJumpConsumed = onJumpEpisodeConsumed,
+            )
+
             val scaffoldInsets = WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
-            val isFABVisible = remember(state.anime.fetchType, episodes, isAnySelected) {
-                state.anime.fetchType != FetchType.Seasons && !isAnySelected && episodes.fastAny { !it.episode.seen }
+            val showPlayButton = remember(state.anime.fetchType, episodes) {
+                state.anime.fetchType != FetchType.Seasons && episodes.fastAny { !it.episode.seen }
+            }
+            val isFABVisible = remember(showPlayButton, isAnySelected, effectiveOnCommentsClicked) {
+                !isAnySelected && (showPlayButton || effectiveOnCommentsClicked != null)
             }
             Scaffold(
                 hazeEnabled = false,
@@ -1020,6 +1095,8 @@ fun AnimeScreenLargeImpl(
                             isWatching = isWatching,
                             onContinueWatching = { onContinueWatching(null) },
                             shouldExpand = episodeListState.shouldExpandFAB(),
+                            showPlayButton = showPlayButton,
+                            onCommentsClicked = effectiveOnCommentsClicked,
                         )
                     }
                 },
@@ -1367,6 +1444,7 @@ fun AnimeScreenLargeImpl(
                                                 onDownloadEpisode = onDownloadEpisode,
                                                 onEpisodeSelected = onEpisodeSelected,
                                                 onEpisodeSwipe = onEpisodeSwipe,
+                                                highlightedEpisodeId = highlightedEpisodeId,
                                             )
                                         }
                                     }
@@ -1376,6 +1454,7 @@ fun AnimeScreenLargeImpl(
                     }
                 }
             }
+            commentsOverlay()
         }
     }
 }
@@ -1396,6 +1475,7 @@ private fun EpisodeItemWrapper(
     onDownloadEpisode: ((List<EpisodeList.Item>, EpisodeDownloadAction) -> Unit)?,
     onEpisodeSelected: (EpisodeList.Item, Boolean, Boolean, Boolean) -> Unit,
     onEpisodeSwipe: (EpisodeList.Item, LibraryPreferences.EpisodeSwipeAction) -> Unit,
+    highlightedEpisodeId: Long? = null,
 ) {
     when (item) {
         is EpisodeList.Season -> {
@@ -1447,6 +1527,7 @@ private fun EpisodeItemWrapper(
                 isAutoFiller = fillerEpisodes.contains(item.episode.episodeNumber.toFloat()),
                 summary = item.episode.summary.takeIf { showEpisodeSummary },
                 previewUrl = item.episode.previewUrl.takeIf { showEpisodeThumbnail },
+                highlighted = item.id == highlightedEpisodeId,
                 selected = item.selected,
                 isAnyEpisodeSelected = isAnyEpisodeSelected,
                 downloadIndicatorEnabled = !isAnyEpisodeSelected && !anime.isLocal(),
@@ -1647,6 +1728,47 @@ private fun DiscoveryHeader(
     }
 }
 
+@Composable
+private fun EpisodeJumpEffect(
+    jumpToEpisodeNumber: Int?,
+    state: AnimeScreenModel.State.Success,
+    listItem: List<EpisodeList>,
+    episodeListState: androidx.compose.foundation.lazy.LazyListState,
+    headerCount: Int,
+    onSeasonSelected: (String?) -> Unit,
+    onHighlightEpisode: (Long?) -> Unit,
+    onJumpConsumed: () -> Unit,
+) {
+    LaunchedEffect(jumpToEpisodeNumber) {
+        val targetEpNum = jumpToEpisodeNumber ?: return@LaunchedEffect
+        val targetEpisodeItem = state.processedEpisodes.firstOrNull {
+            kotlin.math.floor(it.episode.episodeNumber).toInt() == targetEpNum
+        }
+        if (targetEpisodeItem != null) {
+            val hasTabs = state.anime.seasonGroupingMode == LibraryPreferences.SeasonGrouping.Tabs &&
+                state.availableSeasons.size > 1
+            if (hasTabs) {
+                val targetSeason = state.episodeToSeason[targetEpisodeItem.id]
+                if (targetSeason != null && targetSeason != state.selectedSeason) {
+                    onSeasonSelected(targetSeason)
+                    delay(80L)
+                }
+            }
+            val indexInEpisodes = listItem.indexOfFirst {
+                it is EpisodeList.Item && it.id == targetEpisodeItem.id
+            }
+            if (indexInEpisodes >= 0) {
+                delay(320L)
+                episodeListState.animateScrollToItem(headerCount + indexInEpisodes)
+                onHighlightEpisode(targetEpisodeItem.id)
+                delay(2400L)
+                onHighlightEpisode(null)
+            }
+        }
+        onJumpConsumed()
+    }
+}
+
 private fun LazyListScope.sharedEpisodeItems(
     anime: Anime,
     source: Source,
@@ -1662,6 +1784,7 @@ private fun LazyListScope.sharedEpisodeItems(
     onDownloadEpisode: ((List<EpisodeList.Item>, EpisodeDownloadAction) -> Unit)?,
     onEpisodeSelected: (EpisodeList.Item, Boolean, Boolean, Boolean) -> Unit,
     onEpisodeSwipe: (EpisodeList.Item, LibraryPreferences.EpisodeSwipeAction) -> Unit,
+    highlightedEpisodeId: Long? = null,
 ) {
     itemsIndexed(
         items = episodes,
@@ -1695,6 +1818,7 @@ private fun LazyListScope.sharedEpisodeItems(
             onDownloadEpisode = onDownloadEpisode,
             onEpisodeSelected = onEpisodeSelected,
             onEpisodeSwipe = onEpisodeSwipe,
+            highlightedEpisodeId = highlightedEpisodeId,
         )
     }
 }
@@ -1738,96 +1862,169 @@ private fun DraggableAnimeFAB(
     isWatching: Boolean,
     onContinueWatching: () -> Unit,
     shouldExpand: Boolean,
+    showPlayButton: Boolean = true,
+    onCommentsClicked: (() -> Unit)? = null,
 ) {
     val uiPreferences = remember { Injekt.get<UiPreferences>() }
     val fabOnLeftPref = remember { uiPreferences.animeDetailsFabOnLeft() }
     val isFabOnLeft by fabOnLeftPref.collectAsStatePref()
 
-    var containerWidth by remember { mutableStateOf(0f) }
-    var fabWidth by remember { mutableStateOf(0f) }
-    var dragOffset by remember { mutableStateOf(0f) }
+    var containerWidth by remember { mutableFloatStateOf(0f) }
+    var fabWidth by remember { mutableFloatStateOf(0f) }
+    var dragOffset by remember { mutableFloatStateOf(0f) }
     var isDragging by remember { mutableStateOf(false) }
-    var isInitialized by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val paddingPx = remember { with(density) { 16.dp.toPx() } }
+    val paddingPx = remember(density) { with(density) { 16.dp.toPx() } }
 
-    val targetOffset = if (isFabOnLeft) {
-        0f
-    } else {
-        (containerWidth - 2 * paddingPx - fabWidth).coerceAtLeast(0f)
-    }
-
-    if (containerWidth > 0f && fabWidth > 0f) {
-        LaunchedEffect(Unit) {
-            delay(50)
-            isInitialized = true
-        }
-    }
-
-    val animatedOffset by animateFloatAsState(
-        targetValue = targetOffset + dragOffset,
-        animationSpec = if (!isInitialized || isDragging) snap() else spring(stiffness = Spring.StiffnessMediumLow),
-        label = "FAB Position"
+    val animatedDragOffset by animateFloatAsState(
+        targetValue = dragOffset,
+        animationSpec = if (isDragging) snap() else spring(stiffness = Spring.StiffnessMediumLow),
+        label = "FAB Drag Offset",
     )
+
+    val dragModifier = Modifier
+        .onSizeChanged { fabWidth = it.width.toFloat() }
+        .offset { IntOffset(x = animatedDragOffset.roundToInt(), y = 0) }
+        .tvFocusHighlight(
+            shape = RoundedCornerShape(16.dp),
+            focusedScale = 1.08f,
+            borderWidth = 3.dp,
+            focusedBackgroundAlpha = 0.2f,
+        )
+        .pointerInput(isFabOnLeft, containerWidth, fabWidth) {
+            detectHorizontalDragGestures(
+                onDragStart = {
+                    isDragging = true
+                },
+                onDragEnd = {
+                    isDragging = false
+                    val maxTravel = (containerWidth - 2 * paddingPx - fabWidth).coerceAtLeast(0f)
+                    val threshold = if (maxTravel > 0f) maxTravel / 3f else 100.dp.toPx()
+                    val toggled = if (isFabOnLeft) {
+                        dragOffset > threshold
+                    } else {
+                        dragOffset < -threshold
+                    }
+                    if (toggled) {
+                        scope.launch {
+                            fabOnLeftPref.set(!isFabOnLeft)
+                        }
+                    }
+                    dragOffset = 0f
+                },
+                onDragCancel = {
+                    isDragging = false
+                    dragOffset = 0f
+                },
+                onHorizontalDrag = { change, dragAmount ->
+                    change.consume()
+                    dragOffset += dragAmount
+                },
+            )
+        }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .onSizeChanged { containerWidth = it.width.toFloat() }
             .padding(horizontal = 16.dp),
-        contentAlignment = Alignment.BottomStart
+        contentAlignment = if (isFabOnLeft) Alignment.BottomStart else Alignment.BottomEnd,
     ) {
-        ExtendedFloatingActionButton(
-            modifier = Modifier
-                .onSizeChanged { fabWidth = it.width.toFloat() }
-                .offset { IntOffset(x = animatedOffset.roundToInt(), y = 0) }
-                .tvFocusHighlight(
-                    shape = RoundedCornerShape(16.dp),
-                    focusedScale = 1.08f,
-                    borderWidth = 3.dp,
-                    focusedBackgroundAlpha = 0.2f,
-                )
-                .pointerInput(isFabOnLeft, containerWidth, fabWidth) {
-                    detectHorizontalDragGestures(
-                        onDragStart = {
-                            isDragging = true
-                        },
-                        onDragEnd = {
-                            isDragging = false
-                            val threshold = (containerWidth - 2 * paddingPx - fabWidth) / 3f
-                            val toggled = if (isFabOnLeft) {
-                                dragOffset > threshold
-                            } else {
-                                dragOffset < -threshold
-                            }
-                            if (toggled) {
-                                scope.launch {
-                                    fabOnLeftPref.set(!isFabOnLeft)
+        when {
+            showPlayButton && onCommentsClicked != null -> {
+                Surface(
+                    modifier = dragModifier,
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shadowElevation = 6.dp,
+                    tonalElevation = 3.dp,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(
+                                    RoundedCornerShape(
+                                        topStart = 20.dp,
+                                        bottomStart = 20.dp,
+                                        topEnd = 6.dp,
+                                        bottomEnd = 6.dp,
+                                    ),
+                                )
+                                .clickable(onClick = onCommentsClicked)
+                                .padding(start = 16.dp, end = 12.dp, top = 16.dp, bottom = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.Comment,
+                                contentDescription = stringResource(AMR.strings.action_comments),
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Surface(
+                            onClick = onContinueWatching,
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = null,
+                                )
+                                AnimatedVisibility(visible = shouldExpand) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = stringResource(
+                                                if (isWatching) MR.strings.action_resume else MR.strings.action_start,
+                                            ),
+                                            style = MaterialTheme.typography.labelLarge,
+                                        )
+                                    }
                                 }
                             }
-                            dragOffset = 0f
-                        },
-                        onDragCancel = {
-                            isDragging = false
-                            dragOffset = 0f
-                        },
-                        onHorizontalDrag = { change, dragAmount ->
-                            change.consume()
-                            dragOffset += dragAmount
                         }
+                    }
+                }
+            }
+            !showPlayButton && onCommentsClicked != null -> {
+                FloatingActionButton(
+                    modifier = dragModifier,
+                    onClick = onCommentsClicked,
+                    shape = RoundedCornerShape(16.dp),
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.Comment,
+                        contentDescription = stringResource(AMR.strings.action_comments),
                     )
-                },
-            text = {
-                Text(text = stringResource(if (isWatching) MR.strings.action_resume else MR.strings.action_start))
-            },
-            icon = {
-                Icon(imageVector = Icons.Filled.PlayArrow, contentDescription = null)
-            },
-            onClick = { onContinueWatching() },
-            expanded = shouldExpand,
-        )
+                }
+            }
+            else -> {
+                ExtendedFloatingActionButton(
+                    modifier = dragModifier,
+                    text = {
+                        Text(
+                            text = stringResource(
+                                if (isWatching) MR.strings.action_resume else MR.strings.action_start,
+                            ),
+                        )
+                    },
+                    icon = { Icon(imageVector = Icons.Filled.PlayArrow, contentDescription = null) },
+                    onClick = onContinueWatching,
+                    expanded = shouldExpand,
+                )
+            }
+        }
     }
 }
-
