@@ -1,6 +1,5 @@
 package eu.kanade.presentation.more.settings.screen.cloud
 
-import androidx.compose.animation.animateContentSize
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -1222,17 +1221,9 @@ private fun CloudBrowserContent(
         if (entries.size > 6 || searchQuery.isNotBlank()) {
             OutlinedTextField(
                 value = searchQuery,
-                onValueChange = { onSearchQueryChange(it.replace("\n", "")) },
-                placeholder = {
-                    Text(
-                        text = "Filter in this folder…",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                singleLine = false,
-                minLines = 1,
-                maxLines = CLOUD_SEARCH_MAX_LINES,
+                onValueChange = onSearchQueryChange,
+                placeholder = { Text("Filter in this folder…") },
+                singleLine = true,
                 leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
                 trailingIcon = {
                     if (searchQuery.isNotBlank()) {
@@ -1244,8 +1235,7 @@ private fun CloudBrowserContent(
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .animateContentSize(),
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
 
@@ -1553,5 +1543,3 @@ private fun formatBytes(bytes: Long): String {
 private fun formatDate(ms: Long): String = runCatching {
     SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date(ms))
 }.getOrDefault("")
-
-private const val CLOUD_SEARCH_MAX_LINES = 3

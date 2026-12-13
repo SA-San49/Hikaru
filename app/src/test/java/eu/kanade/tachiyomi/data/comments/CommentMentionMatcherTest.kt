@@ -2,7 +2,7 @@ package eu.kanade.tachiyomi.data.comments
 
 import eu.kanade.tachiyomi.data.comments.model.CommentEpisodeOption
 import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
-import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
+import eu.kanade.tachiyomi.data.comments.model.CommentItem
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
@@ -19,7 +19,7 @@ class CommentMentionMatcherTest {
 
     private val threads = listOf(
         CommentThreadUi(
-            comment = DantotsuComment(
+            comment = CommentItem(
                 commentId = 10L,
                 username = "thermalx",
                 content = "Great scene",

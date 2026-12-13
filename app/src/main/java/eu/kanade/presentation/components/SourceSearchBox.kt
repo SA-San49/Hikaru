@@ -1,6 +1,5 @@
 package eu.kanade.presentation.components
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -112,15 +111,10 @@ fun SourcesSearchBox(
 
     BasicTextField(
         value = searchQuery ?: "",
-        onValueChange = { updated ->
-            val hasNewline = updated.contains('\n')
-            onChangeSearchQuery(updated.replace("\n", ""))
-            if (hasNewline) searchAndClearFocus()
-        },
+        onValueChange = onChangeSearchQuery,
         modifier = modifier
             .onGloballyPositioned(onGloballyPositioned)
             .fillMaxWidth()
-            .animateContentSize()
             .tvFocusHighlight(
                 shape = RoundedCornerShape(24.dp),
                 borderWidth = 2.dp,
@@ -136,16 +130,14 @@ fun SourcesSearchBox(
         ),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { searchAndClearFocus() }),
-        singleLine = false,
-        minLines = 1,
-        maxLines = SOURCE_SEARCH_MAX_LINES,
+        singleLine = true,
         cursorBrush = SolidColor(MaterialTheme.colorScheme.onBackground),
         decorationBox = { innerTextField ->
             TextFieldDefaults.DecorationBox(
                 value = searchQuery ?: "",
                 innerTextField = innerTextField,
                 enabled = true,
-                singleLine = false,
+                singleLine = true,
                 visualTransformation = VisualTransformation.None,
                 interactionSource = remember { MutableInteractionSource() },
                 placeholder = {
@@ -227,5 +219,3 @@ fun SearchBoxTrailingIcon(
 }
 
 internal val SOURCE_SEARCH_BOX_HEIGHT = 65.dp
-
-private const val SOURCE_SEARCH_MAX_LINES = 3

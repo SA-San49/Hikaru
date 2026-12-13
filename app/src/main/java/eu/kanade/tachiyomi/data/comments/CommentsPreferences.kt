@@ -1,6 +1,6 @@
 package eu.kanade.tachiyomi.data.comments
 
-import eu.kanade.tachiyomi.data.comments.model.DantotsuUser
+import eu.kanade.tachiyomi.data.comments.model.CommentumProvider
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -18,18 +18,14 @@ class CommentsPreferences(
     private val preferenceStore: PreferenceStore,
     private val json: Json,
 ) {
-
-    fun authToken(): Preference<String> =
-        preferenceStore.getString(Preference.privateKey("dantotsu_comments_auth_token"), "")
-
-    fun cachedUserJson(): Preference<String> =
-        preferenceStore.getString(Preference.privateKey("dantotsu_comments_user_json"), "")
-
     fun acceptedRulesVersion(): Preference<Int> =
-        preferenceStore.getInt("dantotsu_comments_rules_version", 0)
+        preferenceStore.getInt("hikaru_commentum_rules_version", 0)
 
     fun blurProfanity(): Preference<Boolean> =
-        preferenceStore.getBoolean("dantotsu_comments_blur_profanity", true)
+        preferenceStore.getBoolean("hikaru_commentum_blur_profanity", true)
+
+    fun preferredProvider(): Preference<String> =
+        preferenceStore.getString("hikaru_commentum_provider", CommentumProvider.ANILIST.apiValue)
 
     fun imageUploadEndpoint(): Preference<String> =
         preferenceStore.getString("hikaru_comments_image_upload_url", "")
@@ -39,26 +35,6 @@ class CommentsPreferences(
 
     fun mediaOverride(animeId: Long): Preference<String> =
         preferenceStore.getString("hikaru_comments_media_override_$animeId", "")
-
-    fun loadCachedUser(): DantotsuUser? {
-        val raw = cachedUserJson().get()
-        if (raw.isBlank()) return null
-        return runCatching { json.decodeFromString<DantotsuUser>(raw) }.getOrNull()
-    }
-
-    fun saveSession(token: String, user: DantotsuUser) {
-        authToken().set(token)
-        cachedUserJson().set(json.encodeToString(user))
-    }
-
-    fun saveUser(user: DantotsuUser) {
-        cachedUserJson().set(json.encodeToString(user))
-    }
-
-    fun clearSession() {
-        authToken().delete()
-        cachedUserJson().delete()
-    }
 
     fun hasAcceptedCurrentRules(): Boolean = acceptedRulesVersion().get() >= CURRENT_RULES_VERSION
 

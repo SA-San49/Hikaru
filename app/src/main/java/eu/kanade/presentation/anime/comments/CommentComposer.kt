@@ -329,7 +329,7 @@ fun CommentComposerArea(
                     verticalAlignment = if (isExpanded) Alignment.Top else Alignment.CenterVertically,
                 ) {
                     CommentAvatar(
-                        avatarUrl = uiState.currentUser?.profilePictureUrl,
+                        avatarUrl = uiState.currentIdentity?.avatarUrl,
                         size = 32.dp,
                         modifier = Modifier.padding(top = if (isExpanded) 6.dp else 0.dp),
                     )

@@ -1,20 +1,22 @@
 package eu.kanade.tachiyomi.data.comments
 
 import eu.kanade.tachiyomi.data.comments.model.CommentFilterState
+import eu.kanade.tachiyomi.data.comments.model.CommentItem
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
 import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
-import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
-import eu.kanade.tachiyomi.data.comments.model.DantotsuCommentsPage
+import eu.kanade.tachiyomi.data.comments.model.CommentumIdentity
+import eu.kanade.tachiyomi.data.comments.model.CommentumProvider
+import eu.kanade.tachiyomi.data.comments.model.CommentumRole
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class CommentModelsTest {
-    private val commentJson = Json {
+
+    private val json = Json {
         ignoreUnknownKeys = true
         explicitNulls = false
         coerceInputValues = true
@@ -22,101 +24,126 @@ class CommentModelsTest {
     }
 
     @Test
-    fun `decodes live Dantotsu comments payload with null and boolean flags`() {
+    fun `parses Commentum v2 media page with nested replies roles and provider-qualified votes`() {
         val payload = """
             {
+              "media": { "mediaId": "16498", "mediaTitle": "Attack on Titan" },
               "comments": [
                 {
-                  "comment_id": 48210,
-                  "user_id": "123456",
-                  "media_id": 16498,
-                  "parent_comment_id": null,
+                  "id": 48210,
+                  "client_type": "anilist",
+                  "user_id": "7681631",
+                  "media_id": "16498",
+                  "parent_id": null,
                   "content": "Peak episode",
-                  "timestamp": "2026-07-04T16:21:42.000Z",
-                  "deleted": null,
-                  "tag": null,
-                  "upvotes": 3,
-                  "downvotes": null,
-                  "user_vote_type": null,
-                  "username": "Eren",
-                  "profile_picture_url": null,
-                  "is_mod": null,
-                  "is_admin": true,
-                  "reply_count": null,
-                  "total_votes": null
+                  "created_at": "2026-07-04T16:21:42.000Z",
+                  "deleted": false,
+                  "pinned": true,
+                  "locked": false,
+                  "edited": true,
+                  "upvotes": 5,
+                  "downvotes": 1,
+                  "vote_score": 4,
+                  "username": "OwnerUser",
+                  "user_avatar": "https://cdn.example/a.png",
+                  "user_role": "owner",
+                  "tags": ["12"],
+                  "user_votes": {
+                    "anilist:7681631": "upvote",
+                    "mal:7681631": "downvote"
+                  },
+                  "replies": [
+                    {
+                      "id": 48211,
+                      "client_type": "mal",
+                      "user_id": "7681631",
+                      "media_id": "16498",
+                      "parent_id": 48210,
+                      "content": "Agreed!",
+                      "created_at": "2026-07-04T16:25:00.000Z",
+                      "username": "MalUser",
+                      "user_role": "super_admin",
+                      "upvotes": 2,
+                      "downvotes": 0,
+                      "vote_score": 2,
+                      "replies": []
+                    }
+                  ]
                 }
               ],
-              "totalPages": null
+              "stats": { "commentCount": 2 },
+              "pagination": { "page": 1, "limit": 20, "total": 1, "totalPages": 1 }
             }
         """.trimIndent()
 
-        val page = commentJson.decodeFromString<DantotsuCommentsPage>(payload)
-        assertEquals(1, page.comments.size)
-        val comment = page.comments.first()
-        assertEquals(0, comment.deleted)
-        assertFalse(comment.isDeleted)
-        assertEquals(3, comment.upvotes)
-        assertEquals(0, comment.downvotes)
-        assertEquals(0, comment.isMod)
-        assertTrue(comment.admin)
-        assertEquals(1, page.totalPages)
-    }
-
-    @Test
-    fun `parsePostedComment decodes Dantotsu ReturnedComment shape using id field`() {
-        val raw = """
-            {
-              "id": 99421,
-              "comment_id": null,
-              "user_id": "123456",
-              "media_id": 20,
-              "parent_comment_id": null,
-              "content": "Instant comment!",
-              "timestamp": "2026-12-06T05:30:00.000Z",
-              "deleted": 0,
-              "tag": 12
-            }
-        """.trimIndent()
-
-        val parsed = DantotsuCommentsApi.parsePostedComment(raw, commentJson)
-        assertNotNull(parsed)
-        assertEquals(99421L, parsed?.commentId)
-        assertEquals("Instant comment!", parsed?.content)
-        assertEquals(12, parsed?.tag)
-    }
-
-    @Test
-    fun `default filter sort is NEWEST and optimistic mutations replace and remove cleanly`() {
-        val defaultFilter = CommentFilterState()
-        assertEquals(CommentSort.NEWEST, defaultFilter.sort)
-        assertTrue(defaultFilter.isDefault)
-
-        val temp = DantotsuComment(commentId = -1L, content = "Sending")
-        val confirmed = DantotsuComment(commentId = 555L, content = "Sending")
-        val initial = persistentListOf(CommentThreadUi(comment = temp))
-
-        val replaced = CommentThreadMutations.replaceOptimisticComment(initial, -1L, confirmed)
-        assertEquals(555L, replaced.single().comment.commentId)
-
-        val removed = CommentThreadMutations.removeOptimisticComment(initial, -1L)
-        assertTrue(removed.isEmpty())
-    }
-
-    // ANZ -->
-    @Test
-    fun `CommentThreadUi hasMoreReplies respects repliesExhausted even when replyCount is stale`() {
-        val thread = CommentThreadUi(
-            comment = DantotsuComment(commentId = 1L, replyCount = 4),
-            replies = persistentListOf(DantotsuComment(commentId = 2L, parentCommentId = 1L)),
-            repliesExpanded = true,
-            repliesPage = 1,
-            repliesTotalPages = 1,
-            repliesExhausted = false,
+        val anilistIdentity = CommentumIdentity(
+            provider = CommentumProvider.ANILIST,
+            userId = "7681631",
+            username = "OwnerUser",
+            role = CommentumRole.OWNER,
         )
-        assertTrue(thread.hasMoreReplies)
+        val malIdentity = CommentumIdentity(
+            provider = CommentumProvider.MAL,
+            userId = "7681631",
+            username = "MalUser",
+            role = CommentumRole.SUPER_ADMIN,
+        )
 
-        val exhausted = thread.copy(repliesExhausted = true)
-        assertFalse(exhausted.hasMoreReplies)
+        val pageAsAl = CommentumApiParser.parseMediaPage(payload, json, anilistIdentity)
+        val parent = pageAsAl.comments.single()
+        assertEquals(48210L, parent.commentId)
+        assertEquals(CommentumRole.OWNER, parent.userRole)
+        assertTrue(parent.pinned)
+        assertTrue(parent.edited)
+        assertEquals(12, parent.tag)
+        assertEquals(CommentItem.VOTE_UP, parent.userVoteType)
+        assertTrue(parent.isAuthoredBy(anilistIdentity))
+        // Same numeric ID on MAL MUST NOT match AniList author!
+        assertFalse(parent.isAuthoredBy(malIdentity))
+
+        val reply = parent.replies.single()
+        assertEquals(CommentumRole.SUPER_ADMIN, reply.userRole)
+        assertFalse(reply.isAuthoredBy(anilistIdentity))
+        assertTrue(reply.isAuthoredBy(malIdentity))
+
+        val pageAsMal = CommentumApiParser.parseMediaPage(payload, json, malIdentity)
+        assertEquals(CommentItem.VOTE_DOWN, pageAsMal.comments.single().userVoteType)
     }
-    // ANZ <--
+
+    @Test
+    fun `legacy bare user_votes key only applies when provider matches comment client_type`() {
+        val votes = mapOf("42" to "upvote")
+        val alUser = CommentumIdentity(CommentumProvider.ANILIST, "42", "al")
+        val malUser = CommentumIdentity(CommentumProvider.MAL, "42", "mal")
+
+        assertEquals(CommentItem.VOTE_UP, CommentItem.resolveUserVote(votes, "anilist", alUser))
+        assertEquals(CommentItem.VOTE_NONE, CommentItem.resolveUserVote(votes, "anilist", malUser))
+    }
+
+    @Test
+    fun `CommentThreadMutations flattens nested replies and handles pin lock and remove`() {
+        val grandChild = CommentItem(commentId = 3L, parentCommentId = 2L, content = "Level 2")
+        val child = CommentItem(commentId = 2L, parentCommentId = 1L, content = "Level 1", replies = listOf(grandChild))
+        val parent = CommentItem(commentId = 1L, content = "Root", replies = listOf(child))
+
+        val ui = CommentThreadMutations.toThreadUi(parent)
+        assertEquals(2, ui.replies.size)
+        assertEquals(listOf(2L, 3L), ui.replies.map { it.commentId })
+
+        val pinned = CommentThreadMutations.updatePinned(persistentListOf(ui), 1L, pinned = true)
+        assertTrue(pinned.single().comment.pinned)
+
+        val locked = CommentThreadMutations.updateLocked(pinned, 1L, locked = true)
+        assertTrue(locked.single().comment.locked)
+
+        val afterDelete = CommentThreadMutations.removeComment(locked, 2L)
+        assertEquals(listOf(3L), afterDelete.single().replies.map { it.commentId })
+    }
+
+    @Test
+    fun `CommentFilterState defaults cleanly`() {
+        val filter = CommentFilterState()
+        assertTrue(filter.isDefault)
+        assertEquals(CommentSort.NEWEST, filter.sort)
+    }
 }

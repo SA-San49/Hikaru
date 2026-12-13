@@ -77,7 +77,8 @@ import eu.kanade.tachiyomi.data.comments.CommentProfanityFilter
 import eu.kanade.tachiyomi.data.comments.model.CommentEpisodeOption
 import eu.kanade.tachiyomi.data.comments.model.CommentFilterState
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
-import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
+import eu.kanade.tachiyomi.data.comments.model.CommentItem
+import eu.kanade.tachiyomi.data.comments.model.CommentReportReason
 import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
 import kotlinx.collections.immutable.ImmutableList
 import kotlin.coroutines.cancellation.CancellationException
@@ -99,7 +100,7 @@ private const val DELETE_PREVIEW_MAX_LINES = 2
 private val MARKDOWN_IMAGE_PREVIEW_REGEX = Regex("""!\[[^\]]*]\([^)]+\)""")
 // ANZ <--
 
-private val DANTOTSU_RULES = listOf(
+private val COMMUNITY_RULES = listOf(
     "No racism, discrimination, or hate speech.",
     "No spamming, duplicate flooding, or self-promotion.",
     "Absolutely no NSFW, explicit, or gore content.",
@@ -139,9 +140,9 @@ fun CommentAnilistAuthCard(
         )
         Text(
             text = if (hasAnilistToken) {
-                "Comments are hosted on Dantotsu Comment DB and use your AniList account for identity and moderation."
+                "Comments are hosted on Commentum and use your AniList, MyAnimeList, or Simkl account for verified identity."
             } else {
-                "Dantotsu Comment DB requires an AniList account to view, vote, and post comments."
+                "Sign in with AniList, MyAnimeList, or Simkl to post, vote, report, or moderate comments."
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -190,7 +191,7 @@ fun CommentRulesGateCard(
             )
         }
         Text(
-            text = "Violations result in comment removal or a permanent ban across Dantotsu Comment DB.",
+            text = "Violations result in comment removal or a permanent ban across Commentum.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -201,7 +202,7 @@ fun CommentRulesGateCard(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            DANTOTSU_RULES.forEachIndexed { index, rule ->
+            COMMUNITY_RULES.forEachIndexed { index, rule ->
                 Text(
                     text = "${index + 1}. $rule",
                     style = MaterialTheme.typography.bodyMedium,
@@ -890,7 +891,7 @@ fun CommentPreSubmitWarningDialog(
                         shape = RoundedCornerShape(DIALOG_CARD_CORNER),
                     ) {
                         Text(
-                            text = "Mentioning or requesting extension repositories violates Dantotsu Rule #7 and cannot be posted.",
+                            text = "Mentioning or requesting extension repositories violates Community Rule #7 and cannot be posted.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.padding(12.dp),
@@ -905,7 +906,7 @@ fun CommentPreSubmitWarningDialog(
                     }
                 } else {
                     Text(
-                        text = "Strong profanity may trigger an automatic ban on Dantotsu Comment DB. " +
+                        text = "Strong profanity may trigger an automatic ban on Commentum. " +
                             "Please review your wording before posting.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -929,7 +930,7 @@ fun CommentPreSubmitWarningDialog(
 
 @Composable
 fun CommentDeleteDialog(
-    comment: DantotsuComment,
+    comment: CommentItem,
     // ANZ -->
     isOwnComment: Boolean = true,
     // ANZ <--
@@ -958,9 +959,9 @@ fun CommentDeleteDialog(
                 Text(
                     // ANZ -->
                     text = if (isOwnComment) {
-                        "This permanently removes your comment from Dantotsu Comment DB."
+                        "This permanently removes your comment from Commentum."
                     } else {
-                        "This permanently removes @${comment.resolvedUsername}'s comment from Dantotsu Comment DB."
+                        "This permanently removes @${comment.resolvedUsername}'s comment from Commentum."
                     },
                     // ANZ <--
                     style = MaterialTheme.typography.bodyMedium,
@@ -1008,12 +1009,82 @@ fun CommentDeleteDialog(
 
 // ANZ -->
 @Composable
-fun CommentBanDialog(
-    comment: DantotsuComment,
-    onConfirmBan: () -> Unit,
+@Suppress("LongMethod")
+fun CommentWarnDialog(
+    comment: CommentItem,
+    onConfirmWarn: (reason: String, deleteComment: Boolean) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var reason by remember { mutableStateOf("Community guideline violation") }
+    var deleteComment by remember { mutableStateOf(false) }
+    AlertDialog(
+        modifier = modifier,
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Outlined.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.tertiary,
+            )
+        },
+        title = { Text("Warn @${comment.resolvedUsername}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = reason,
+                    onValueChange = { reason = it },
+                    label = { Text("Reason") },
+                    singleLine = false,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { deleteComment = !deleteComment },
+                ) {
+                    Checkbox(
+                        checked = deleteComment,
+                        onCheckedChange = { deleteComment = it },
+                    )
+                    Text(
+                        text = "Also delete this comment",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onConfirmWarn(reason.trim().ifBlank { "Community guideline violation" }, deleteComment)
+                    onDismiss()
+                },
+            ) {
+                Text("Issue Warning")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+@Composable
+@Suppress("LongMethod")
+fun CommentMuteDialog(
+    comment: CommentItem,
+    onConfirmMute: (reason: String, durationHours: Int?, deleteComment: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var reason by remember { mutableStateOf("Repeated rule violation") }
+    var durationHoursText by remember { mutableStateOf("24") }
+    var deleteComment by remember { mutableStateOf(false) }
     AlertDialog(
         modifier = modifier,
         onDismissRequest = onDismiss,
@@ -1024,25 +1095,49 @@ fun CommentBanDialog(
                 tint = MaterialTheme.colorScheme.error,
             )
         },
-        title = { Text("Ban user?") },
+        title = { Text("Mute @${comment.resolvedUsername}") },
         text = {
-            Text(
-                text = "Ban @${comment.resolvedUsername} from Dantotsu Comment DB? They will no longer be able to post comments.",
-                style = MaterialTheme.typography.bodyMedium,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = reason,
+                    onValueChange = { reason = it },
+                    label = { Text("Reason") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = durationHoursText,
+                    onValueChange = { durationHoursText = it.filter(Char::isDigit) },
+                    label = { Text("Duration in hours (blank = permanent)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { deleteComment = !deleteComment },
+                ) {
+                    Checkbox(
+                        checked = deleteComment,
+                        onCheckedChange = { deleteComment = it },
+                    )
+                    Text(
+                        text = "Also delete this comment",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    onConfirmBan()
+                    val hours = durationHoursText.toIntOrNull()?.takeIf { it > 0 }
+                    onConfirmMute(reason.trim().ifBlank { "Repeated rule violation" }, hours, deleteComment)
                     onDismiss()
                 },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.error,
-                    contentColor = MaterialTheme.colorScheme.onError,
-                ),
             ) {
-                Text("Ban")
+                Text("Mute")
             }
         },
         dismissButton = {
@@ -1052,28 +1147,153 @@ fun CommentBanDialog(
         },
     )
 }
-// ANZ <--
 
 @Composable
-fun CommentReportDialog(
-    comment: DantotsuComment,
-    onConfirmReport: () -> Unit,
+@Suppress("LongMethod")
+fun CommentBanDialog(
+    comment: CommentItem,
+    onConfirmBan: (reason: String, durationHours: Int?, shadowBan: Boolean, deleteAll: Boolean) -> Unit,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
+    var reason by remember { mutableStateOf("Severe guideline violation") }
+    var durationHoursText by remember { mutableStateOf("") }
+    var shadowBan by remember { mutableStateOf(false) }
+    var deleteAllComments by remember { mutableStateOf(false) }
     AlertDialog(
+        modifier = modifier,
         onDismissRequest = onDismiss,
-        title = { Text("Report comment?") },
+        icon = {
+            Icon(
+                imageVector = Icons.Outlined.Block,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        title = { Text("Ban @${comment.resolvedUsername}?") },
         text = {
-            Text("Report @${comment.resolvedUsername}'s comment to Dantotsu Comment DB moderators for rule review?")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = reason,
+                    onValueChange = { reason = it },
+                    label = { Text("Reason") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = durationHoursText,
+                    onValueChange = { durationHoursText = it.filter(Char::isDigit) },
+                    label = { Text("Duration in hours (blank = permanent)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { shadowBan = !shadowBan },
+                ) {
+                    Checkbox(checked = shadowBan, onCheckedChange = { shadowBan = it })
+                    Text("Shadow ban (hide user's future posts)", style = MaterialTheme.typography.bodyMedium)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { deleteAllComments = !deleteAllComments },
+                ) {
+                    Checkbox(checked = deleteAllComments, onCheckedChange = { deleteAllComments = it })
+                    Text("Delete all comments by user", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    onConfirmReport()
+                    val hours = durationHoursText.toIntOrNull()?.takeIf { it > 0 }
+                    onConfirmBan(
+                        reason.trim().ifBlank { "Severe guideline violation" },
+                        hours,
+                        shadowBan,
+                        deleteAllComments,
+                    )
+                    onDismiss()
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+            ) {
+                Text(if (shadowBan) "Shadow Ban" else "Ban")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+@Suppress("LongMethod")
+fun CommentReportDialog(
+    comment: CommentItem,
+    onConfirmReport: (reason: CommentReportReason, notes: String?) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var selectedReason by remember { mutableStateOf(CommentReportReason.SPAM) }
+    var notes by remember { mutableStateOf("") }
+    AlertDialog(
+        modifier = modifier,
+        onDismissRequest = onDismiss,
+        title = { Text("Report @${comment.resolvedUsername}'s comment") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Select a reason for moderator review:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CommentReportReason.entries.forEach { reason ->
+                        FilterChip(
+                            selected = selectedReason == reason,
+                            onClick = { selectedReason = reason },
+                            label = { Text(reason.label) },
+                        )
+                    }
+                }
+                Text(
+                    text = selectedReason.description,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = notes,
+                    onValueChange = { notes = it },
+                    label = { Text("Additional notes (optional)") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onConfirmReport(selectedReason, notes.trim().takeIf { it.isNotEmpty() })
                     onDismiss()
                 },
             ) {
-                Text("Report")
+                Text("Submit Report")
             }
         },
         dismissButton = {

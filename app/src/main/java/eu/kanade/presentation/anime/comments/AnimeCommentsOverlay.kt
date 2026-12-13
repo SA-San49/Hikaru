@@ -65,6 +65,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -139,7 +140,9 @@ import eu.kanade.tachiyomi.data.comments.GifSearchRequest
 import eu.kanade.tachiyomi.data.comments.KlipyGifItem
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
 import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
-import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
+import eu.kanade.tachiyomi.data.comments.model.CommentItem
+import eu.kanade.tachiyomi.data.comments.model.CommentReportReason
+import eu.kanade.tachiyomi.data.comments.model.CommentumProvider
 import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
 import eu.kanade.tachiyomi.util.system.copyToClipboard
 import kotlinx.collections.immutable.ImmutableList
@@ -188,33 +191,31 @@ data class AnimeCommentsOverlayActions(
     val onDismiss: () -> Unit,
     val onAnilistLogin: () -> Unit,
     val onSyncAuth: () -> Unit,
+    val onSwitchProvider: (CommentumProvider) -> Unit = {},
+    val onOpenCommunityManagement: () -> Unit = {},
     val onAcceptRules: () -> Unit,
     val onRefresh: () -> Unit,
     val onLoadMore: () -> Unit,
-    // ANZ -->
     val onRetryLoadMore: () -> Unit,
-    // ANZ <--
     val onApplyFilter: (CommentSort, List<Int>, Boolean) -> Unit,
     val onSearchQuery: (String) -> Unit,
     val onSearchMedia: suspend (String) -> List<ResolvedCommentMedia>,
     val onSelectMedia: (ResolvedCommentMedia) -> Unit,
     val onVote: (Long, Int) -> Unit,
-    val onReply: (DantotsuComment) -> Unit,
-    val onEdit: (DantotsuComment) -> Unit,
+    val onReply: (CommentItem) -> Unit,
+    val onEdit: (CommentItem) -> Unit,
     val onDelete: (Long) -> Unit,
-    // ANZ -->
-    val onBan: (String, String) -> Unit,
-    // ANZ <--
-    val onReport: (DantotsuComment) -> Unit,
+    val onTogglePin: (CommentItem) -> Unit = {},
+    val onToggleLock: (CommentItem) -> Unit = {},
+    val onWarnUser: (CommentItem, String, Boolean) -> Unit = { _, _, _ -> },
+    val onMuteUser: (CommentItem, String, Int?, Boolean) -> Unit = { _, _, _, _ -> },
+    val onBanUser: (CommentItem, String, Int?, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
+    val onReport: (CommentItem, CommentReportReason, String?) -> Unit,
     val onToggleReplies: (Long) -> Unit,
     val onLoadMoreReplies: (Long) -> Unit,
-    // ANZ -->
     val onRetryReplies: (Long) -> Unit,
-    // ANZ <--
     val onAttachImageUri: (Uri) -> Unit,
-    // ANZ -->
     val onRetryAttachment: (String) -> Unit,
-    // ANZ <--
     val onSearchGifsCatalog: suspend (GifSearchRequest) -> Result<GifSearchPage>,
     val onLoadGifSuggestions: suspend (String) -> List<String>,
     val onSelectGifItem: (KlipyGifItem) -> Unit,
@@ -222,14 +223,10 @@ data class AnimeCommentsOverlayActions(
     val onAttachGifUrl: (String) -> Unit,
     val onRemoveAttachment: (String) -> Unit,
     val onCancelComposerContext: () -> Unit,
-    // ANZ -->
     val onSetComposerEpisodeTag: (Int?) -> Unit,
-    // ANZ <--
     val onSubmit: (String, Boolean) -> Unit,
     val onDismissWarning: () -> Unit,
-    // ANZ -->
     val onClearStatusMessage: () -> Unit,
-    // ANZ <--
     val onEpisodeJump: (Int) -> Unit,
 )
 
@@ -242,9 +239,11 @@ private data class SheetOverlayTriggers(
     val onOpenMediaPicker: () -> Unit,
     val onOpenGifPicker: () -> Unit,
     val onOpenRules: () -> Unit,
-    val onRequestDelete: (DantotsuComment) -> Unit,
-    val onRequestBan: (DantotsuComment) -> Unit,
-    val onRequestReport: (DantotsuComment) -> Unit,
+    val onRequestDelete: (CommentItem) -> Unit,
+    val onRequestWarn: (CommentItem) -> Unit,
+    val onRequestMute: (CommentItem) -> Unit,
+    val onRequestBan: (CommentItem) -> Unit,
+    val onRequestReport: (CommentItem) -> Unit,
     val onOpenImage: (String) -> Unit,
 )
 // ANZ <--
@@ -266,10 +265,12 @@ fun AnimeCommentsOverlay(
     var showGifPicker by remember { mutableStateOf(false) }
     var showRulesInfo by remember { mutableStateOf(false) }
     // ANZ -->
-    var pendingDelete by remember { mutableStateOf<DantotsuComment?>(null) }
-    var pendingBan by remember { mutableStateOf<DantotsuComment?>(null) }
+    var pendingDelete by remember { mutableStateOf<CommentItem?>(null) }
+    var pendingWarn by remember { mutableStateOf<CommentItem?>(null) }
+    var pendingMute by remember { mutableStateOf<CommentItem?>(null) }
+    var pendingBan by remember { mutableStateOf<CommentItem?>(null) }
     // ANZ <--
-    var pendingReport by remember { mutableStateOf<DantotsuComment?>(null) }
+    var pendingReport by remember { mutableStateOf<CommentItem?>(null) }
     var lightboxUrl by remember { mutableStateOf<String?>(null) }
 
     // Layer 3 -> Layer 2 -> Layer 1 BackHandler unwinding
@@ -278,6 +279,8 @@ fun AnimeCommentsOverlay(
             lightboxUrl != null -> lightboxUrl = null
             // ANZ -->
             pendingDelete != null -> pendingDelete = null
+            pendingWarn != null -> pendingWarn = null
+            pendingMute != null -> pendingMute = null
             pendingBan != null -> pendingBan = null
             // ANZ <--
             pendingReport != null -> pendingReport = null
@@ -567,6 +570,8 @@ fun AnimeCommentsOverlay(
                         onOpenGifPicker = { showGifPicker = true },
                         onOpenRules = { showRulesInfo = true },
                         onRequestDelete = { pendingDelete = it },
+                        onRequestWarn = { pendingWarn = it },
+                        onRequestMute = { pendingMute = it },
                         onRequestBan = { pendingBan = it },
                         onRequestReport = { pendingReport = it },
                         onOpenImage = { lightboxUrl = it },
@@ -675,28 +680,45 @@ fun AnimeCommentsOverlay(
             pendingDelete?.let { target ->
                 CommentDeleteDialog(
                     comment = target,
-                    isOwnComment = uiState.currentUser?.userId == target.userId,
+                    isOwnComment = target.isAuthoredBy(uiState.currentIdentity),
                     onConfirmDelete = { actions.onDelete(target.commentId) },
                     onDismiss = { pendingDelete = null },
+                )
+            }
+            pendingWarn?.let { target ->
+                CommentWarnDialog(
+                    comment = target,
+                    onConfirmWarn = { reason, deleteComment ->
+                        actions.onWarnUser(target, reason, deleteComment)
+                    },
+                    onDismiss = { pendingWarn = null },
+                )
+            }
+            pendingMute?.let { target ->
+                CommentMuteDialog(
+                    comment = target,
+                    onConfirmMute = { reason, hours, deleteComment ->
+                        actions.onMuteUser(target, reason, hours, deleteComment)
+                    },
+                    onDismiss = { pendingMute = null },
                 )
             }
             pendingBan?.let { target ->
                 CommentBanDialog(
                     comment = target,
-                    onConfirmBan = { actions.onBan(target.userId, target.resolvedUsername) },
+                    onConfirmBan = { reason, hours, shadowBan, deleteAll ->
+                        actions.onBanUser(target, reason, hours, shadowBan, deleteAll)
+                    },
                     onDismiss = { pendingBan = null },
                 )
             }
-            // ANZ <--
-
             pendingReport?.let { target ->
                 CommentReportDialog(
                     comment = target,
-                    onConfirmReport = { actions.onReport(target) },
+                    onConfirmReport = { reason, notes -> actions.onReport(target, reason, notes) },
                     onDismiss = { pendingReport = null },
                 )
             }
-
             // Layer 3 Fullscreen Image Lightbox
             AnimatedVisibility(
                 visible = lightboxUrl != null,
@@ -765,7 +787,7 @@ private fun CommentsSheetBody(
     }
 
     LaunchedEffect(shouldLoadMore) {
-        if (shouldLoadMore && uiState.authStep == CommentAuthStep.READY && !uiState.isLoadingFeed) {
+        if (shouldLoadMore && isReady && !uiState.isLoadingFeed) {
             actions.onLoadMore()
         }
     }
@@ -794,6 +816,10 @@ private fun CommentsSheetBody(
             onReply = actions.onReply,
             onEdit = actions.onEdit,
             onDelete = triggers.onRequestDelete,
+            onTogglePin = actions.onTogglePin,
+            onToggleLock = actions.onToggleLock,
+            onWarn = triggers.onRequestWarn,
+            onMute = triggers.onRequestMute,
             onBan = triggers.onRequestBan,
             onCopy = { text -> context.copyToClipboard("Comment", text) },
             onReport = triggers.onRequestReport,
@@ -805,13 +831,14 @@ private fun CommentsSheetBody(
         )
     }
 
-    val isReady = uiState.authStep == CommentAuthStep.READY
+    val isReady = uiState.authStep == CommentAuthStep.READY ||
+        uiState.authStep == CommentAuthStep.SIGNED_OUT_BROWSING
     val isFeedLoaded = isReady && !uiState.isLoadingFeed && uiState.feedError == null
     val showExactCount = isFeedLoaded &&
         !uiState.mediaResolveFailed &&
         uiState.isCountExact &&
         uiState.filter.searchQuery.isBlank()
-    val hasComposer = isReady && uiState.resolvedMedia != null
+    val hasComposer = uiState.authStep == CommentAuthStep.READY && uiState.resolvedMedia != null
 
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -872,32 +899,19 @@ private fun CommentsSheetBody(
             ) {
                 when (uiState.authStep) {
                     CommentAuthStep.CHECKING -> CommentFeedSkeleton(modifier = Modifier.padding(top = 12.dp))
-                    CommentAuthStep.NEEDS_ANILIST_LOGIN -> CommentAnilistAuthCard(
-                        isChecking = false,
-                        hasAnilistToken = false,
-                        errorMessage = uiState.authError,
-                        onLoginOrConnect = actions.onAnilistLogin,
-                    )
-                    CommentAuthStep.READY_TO_EXCHANGE -> CommentAnilistAuthCard(
-                        isChecking = false,
-                        hasAnilistToken = hasAnilistAccount,
-                        errorMessage = uiState.authError,
-                        onLoginOrConnect = actions.onSyncAuth,
-                    )
                     CommentAuthStep.NEEDS_RULES_ACCEPTANCE -> CommentRulesGateCard(
                         onAgree = actions.onAcceptRules,
                         onDecline = actions.onDismiss,
                     )
                     CommentAuthStep.BANNED -> StatusPlaceholder(
                         title = "Account restricted",
-                        subtitle = "This AniList account is currently restricted on Dantotsu Comment DB.",
+                        subtitle = "This account is currently banned from commenting on Commentum.",
                         actionLabel = null,
                         onAction = null,
                     )
-                    CommentAuthStep.READY -> {
-                        val canModerate = remember(uiState.currentUser) {
-                            uiState.currentUser?.let { it.moderator || it.admin } == true
-                        }
+                    CommentAuthStep.SIGNED_OUT_BROWSING,
+                    CommentAuthStep.READY,
+                    -> {
                         when {
                             uiState.isLoadingFeed && visibleThreads.isEmpty() -> {
                                 CommentFeedSkeleton(modifier = Modifier.padding(top = 12.dp))
@@ -939,8 +953,8 @@ private fun CommentsSheetBody(
                                     ) { thread ->
                                         CommentThreadItem(
                                             thread = thread,
-                                            currentUserId = uiState.currentUser?.userId,
-                                            canModerate = canModerate,
+                                            currentIdentity = uiState.currentIdentity,
+                                            currentRole = uiState.currentRole,
                                             blurProfanity = uiState.filter.blurProfanity,
                                             callbacks = rowCallbacks,
                                             modifier = Modifier.animateItem(),
@@ -1005,6 +1019,14 @@ private fun CommentsSheetBody(
             }
         }
 
+        if (uiState.authStep == CommentAuthStep.SIGNED_OUT_BROWSING) {
+            SignedOutCommentsFooter(
+                hasTrackerAccount = hasAnilistAccount || uiState.availableProviders.isNotEmpty(),
+                errorMessage = uiState.authError,
+                onLogin = actions.onAnilistLogin,
+                onSync = actions.onSyncAuth,
+            )
+        }
         if (hasComposer) {
             CommentComposerArea(
                 uiState = uiState,
@@ -1037,7 +1059,8 @@ private fun SheetHeaderBar(
     actions: AnimeCommentsOverlayActions,
     triggers: SheetOverlayTriggers,
 ) {
-    val isReady = uiState.authStep == CommentAuthStep.READY
+    val isReady = uiState.authStep == CommentAuthStep.READY ||
+        uiState.authStep == CommentAuthStep.SIGNED_OUT_BROWSING
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1176,6 +1199,18 @@ private fun SheetHeaderBar(
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     },
                                 )
+                            }
+                            if (uiState.isStaff) {
+                                IconButton(
+                                    onClick = actions.onOpenCommunityManagement,
+                                    modifier = Modifier.size(HEADER_ICON_BUTTON_SIZE),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.AdminPanelSettings,
+                                        contentDescription = uiState.currentRole.managementPanelTitle,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
                             }
                             IconButton(
                                 onClick = triggers.onOpenRules,
@@ -1822,5 +1857,58 @@ private fun filterThreadsByQuery(
                 it.content.contains(query, ignoreCase = true) ||
                     it.resolvedUsername.contains(query, ignoreCase = true)
             }
+    }
+}
+
+@Composable
+private fun SignedOutCommentsFooter(
+    hasTrackerAccount: Boolean,
+    errorMessage: String?,
+    onLogin: () -> Unit,
+    onSync: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 2.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (hasTrackerAccount) {
+                        "Verify tracker account to comment"
+                    } else {
+                        "Sign in to comment & vote"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = errorMessage?.takeIf { it.isNotBlank() }
+                        ?: "Supports AniList, MyAnimeList, and Simkl.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (!errorMessage.isNullOrBlank()) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Button(
+                onClick = if (hasTrackerAccount) onSync else onLogin,
+            ) {
+                Text(if (hasTrackerAccount) "Reconnect" else "Sign in")
+            }
+        }
     }
 }

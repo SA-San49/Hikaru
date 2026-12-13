@@ -14,6 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.Label
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.CallToAction
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudQueue
@@ -48,6 +49,7 @@ import eu.kanade.presentation.more.settings.screen.NavigationSettingsScreen
 import eu.kanade.presentation.more.settings.screen.ai.AiAssistantScreen
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.ui.home.HomeScreen
+import eu.kanade.tachiyomi.data.comments.model.CommentumRole
 import eu.kanade.tachiyomi.ui.more.DownloadQueueState
 import eu.kanade.tachiyomi.ui.stats.InfrastructureScreen
 import kotlinx.coroutines.launch
@@ -85,6 +87,8 @@ fun MoreScreen(
     onClickPlayerSettings: () -> Unit,
     onClickSettings: () -> Unit,
     onClickAbout: () -> Unit,
+    communityStaffRole: CommentumRole? = null,
+    onClickCommunityManagement: () -> Unit = {},
 ) {
     val uriHandler = LocalUriHandler.current
     val accentColor = LocalSettingsAccentColor.current
@@ -206,6 +210,22 @@ fun MoreScreen(
                 }
             }
 
+            if (communityStaffRole != null && communityStaffRole.isStaff) {
+                item(key = "more-community-management") {
+                    MoreSection(
+                        title = "Community",
+                        accentColor = accentColor,
+                    ) {
+                        MoreItem(
+                            title = "Community Management",
+                            subtitle = "${communityStaffRole.managementPanelTitle} (${communityStaffRole.displayLabel})",
+                            icon = Icons.Outlined.AdminPanelSettings,
+                            iconTint = accentColor,
+                            onClick = onClickCommunityManagement,
+                        )
+                    }
+                }
+            }
             item(key = "more-system") {
                 val enableAi by aiPreferences.enableAi().collectAsState()
                 val enableAiAssistant by aiPreferences.enableAiAssistant().collectAsState()

@@ -1,7 +1,5 @@
 package eu.kanade.tachiyomi.ui.home.genre
 
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -216,24 +214,14 @@ fun GenreFeedSettingsSheet(
 
                 OutlinedTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it.replace("\n", "") },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .animateContentSize(),
-                    placeholder = {
-                        Text(
-                            text = "Search live genres...",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("Search live genres...") },
                     leadingIcon = {
                         Icon(imageVector = Icons.Outlined.Search, contentDescription = null)
                     },
                     shape = RoundedCornerShape(12.dp),
-                    singleLine = false,
-                    minLines = 1,
-                    maxLines = GENRE_SEARCH_MAX_LINES,
+                    singleLine = true,
                 )
 
                 Spacer(Modifier.height(8.dp))
@@ -634,5 +622,3 @@ private fun rankLabel(index: Int): String = when (index) {
     1 -> "2nd"
     else -> "3rd"
 }
-
-private const val GENRE_SEARCH_MAX_LINES = 3

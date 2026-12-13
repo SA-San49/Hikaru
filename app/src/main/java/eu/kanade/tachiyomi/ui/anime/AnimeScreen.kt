@@ -32,6 +32,7 @@ import tachiyomi.domain.anime.model.toSAnime
 import eu.kanade.presentation.anime.AnimeScreen
 import eu.kanade.presentation.anime.comments.AnimeCommentsOverlay
 import eu.kanade.presentation.anime.comments.AnimeCommentsOverlayActions
+import eu.kanade.tachiyomi.ui.comments.CommunityManagementScreen
 import eu.kanade.presentation.theme.DynamicTachiyomiTheme
 import eu.kanade.tachiyomi.util.system.CoverColorObserver
 import tachiyomi.domain.anime.model.asAnimeCover
@@ -188,7 +189,7 @@ class AnimeScreen(
                 onPauseOrDispose { }
             }
 
-            val commentsActions = remember(screenModel, context) {
+            val commentsActions = remember(screenModel, context, navigator) {
                 AnimeCommentsOverlayActions(
                     onDismiss = screenModel.commentsController::close,
                     onAnilistLogin = {
@@ -197,23 +198,32 @@ class AnimeScreen(
                             forceDefaultBrowser = true,
                         )
                     },
-                    onSyncAuth = screenModel.commentsController::syncAnilistAuth,
+                    onSyncAuth = screenModel.commentsController::syncAuth,
+                    onSwitchProvider = screenModel.commentsController::switchProvider,
+                    onOpenCommunityManagement = {
+                        screenModel.commentsController.close()
+                        navigator.push(CommunityManagementScreen())
+                    },
                     onAcceptRules = screenModel.commentsController::acceptRules,
                     onRefresh = screenModel.commentsController::refreshFeed,
-                    onLoadMore = screenModel.commentsController::loadNextPage,
+                    onLoadMore = screenModel.commentsController::loadMoreComments,
                     onRetryLoadMore = screenModel.commentsController::retryLoadMore,
                     onApplyFilter = screenModel.commentsController::applyFilter,
                     onSearchQuery = screenModel.commentsController::setSearchQuery,
                     onSearchMedia = screenModel.commentsController::searchMediaCandidates,
-                    onSelectMedia = screenModel.commentsController::selectMediaOverride,
-                    onVote = screenModel.commentsController::vote,
-                    onReply = { screenModel.commentsController.setComposerContext(replyingTo = it) },
-                    onEdit = { screenModel.commentsController.setComposerContext(editingComment = it) },
+                    onSelectMedia = screenModel.commentsController::selectManualMedia,
+                    onVote = screenModel.commentsController::voteComment,
+                    onReply = screenModel.commentsController::startReply,
+                    onEdit = screenModel.commentsController::startEdit,
                     onDelete = screenModel.commentsController::deleteComment,
-                    onBan = screenModel.commentsController::banUser,
+                    onTogglePin = screenModel.commentsController::togglePinComment,
+                    onToggleLock = screenModel.commentsController::toggleLockThread,
+                    onWarnUser = screenModel.commentsController::warnUserFromComment,
+                    onMuteUser = screenModel.commentsController::muteUserFromComment,
+                    onBanUser = screenModel.commentsController::banUserFromComment,
                     onReport = screenModel.commentsController::reportComment,
-                    onToggleReplies = { screenModel.commentsController.loadReplies(it, loadNextPage = false) },
-                    onLoadMoreReplies = { screenModel.commentsController.loadReplies(it, loadNextPage = true) },
+                    onToggleReplies = screenModel.commentsController::toggleReplies,
+                    onLoadMoreReplies = screenModel.commentsController::loadMoreReplies,
                     onRetryReplies = screenModel.commentsController::retryReplies,
                     onAttachImageUri = screenModel.commentsController::attachImageUri,
                     onRetryAttachment = screenModel.commentsController::retryAttachmentUpload,
@@ -221,12 +231,12 @@ class AnimeScreen(
                     onLoadGifSuggestions = screenModel.commentsController::loadGifSuggestions,
                     onSelectGifItem = screenModel.commentsController::selectGifItem,
                     onToggleFavoriteGif = screenModel.commentsController::toggleFavoriteGif,
-                    onAttachGifUrl = screenModel.commentsController::attachGifUrl,
+                    onAttachGifUrl = screenModel.commentsController::attachExternalGifUrl,
                     onRemoveAttachment = screenModel.commentsController::removeAttachment,
-                    onCancelComposerContext = { screenModel.commentsController.setComposerContext() },
+                    onCancelComposerContext = screenModel.commentsController::cancelReplyOrEdit,
                     onSetComposerEpisodeTag = screenModel.commentsController::setComposerEpisodeTag,
-                    onSubmit = screenModel.commentsController::submit,
-                    onDismissWarning = screenModel.commentsController::clearTransientAlerts,
+                    onSubmit = screenModel.commentsController::submitComment,
+                    onDismissWarning = screenModel.commentsController::dismissPreSubmitWarning,
                     onClearStatusMessage = screenModel.commentsController::clearStatusMessage,
                     onEpisodeJump = { epNumber ->
                         screenModel.commentsController.close()

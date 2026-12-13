@@ -23,6 +23,11 @@ import androidx.compose.material.icons.automirrored.outlined.Comment
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.VolumeOff
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
@@ -68,7 +73,9 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import eu.kanade.tachiyomi.util.lang.toRelativeString
 import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
-import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
+import eu.kanade.tachiyomi.data.comments.model.CommentItem
+import eu.kanade.tachiyomi.data.comments.model.CommentumIdentity
+import eu.kanade.tachiyomi.data.comments.model.CommentumRole
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -77,19 +84,19 @@ import java.time.format.DateTimeFormatter
 @Immutable
 data class CommentRowCallbacks(
     val onVote: (Long, Int) -> Unit,
-    val onReply: (DantotsuComment) -> Unit,
-    val onEdit: (DantotsuComment) -> Unit,
-    // ANZ -->
-    val onDelete: (DantotsuComment) -> Unit,
-    val onBan: (DantotsuComment) -> Unit,
-    // ANZ <--
+    val onReply: (CommentItem) -> Unit,
+    val onEdit: (CommentItem) -> Unit,
+    val onDelete: (CommentItem) -> Unit,
+    val onTogglePin: (CommentItem) -> Unit,
+    val onToggleLock: (CommentItem) -> Unit,
+    val onWarn: (CommentItem) -> Unit,
+    val onMute: (CommentItem) -> Unit,
+    val onBan: (CommentItem) -> Unit,
     val onCopy: (String) -> Unit,
-    val onReport: (DantotsuComment) -> Unit,
+    val onReport: (CommentItem) -> Unit,
     val onToggleReplies: (Long) -> Unit,
     val onLoadMoreReplies: (Long) -> Unit,
-    // ANZ -->
     val onRetryReplies: (Long) -> Unit,
-    // ANZ <--
     val onEpisodeMentionClick: (Int) -> Unit,
     val onImageClick: (String) -> Unit,
 )
@@ -117,9 +124,9 @@ private const val AVATAR_ICON_RATIO = 0.6f
 @Composable
 fun CommentThreadItem(
     thread: CommentThreadUi,
-    currentUserId: String?,
+    currentIdentity: CommentumIdentity?,
     // ANZ -->
-    canModerate: Boolean = false,
+    currentRole: CommentumRole = CommentumRole.USER,
     // ANZ <--
     blurProfanity: Boolean,
     callbacks: CommentRowCallbacks,
@@ -178,9 +185,9 @@ fun CommentThreadItem(
                 Column(modifier = Modifier.weight(1f)) {
                     CommentNodeContent(
                         comment = thread.comment,
-                        currentUserId = currentUserId,
+                        currentIdentity = currentIdentity,
                         // ANZ -->
-                        canModerate = canModerate,
+                        currentRole = currentRole,
                         // ANZ <--
                         blurProfanity = blurProfanity,
                         callbacks = callbacks,
@@ -194,9 +201,9 @@ fun CommentThreadItem(
                         reply = reply,
                         isLastBranch = false,
                         lineColor = lineColor,
-                        currentUserId = currentUserId,
+                        currentIdentity = currentIdentity,
                         // ANZ -->
-                        canModerate = canModerate,
+                        currentRole = currentRole,
                         // ANZ <--
                         blurProfanity = blurProfanity,
                         callbacks = callbacks,
@@ -322,12 +329,12 @@ private fun ReplyErrorRow(
 
 @Composable
 private fun ThreadedReplyRow(
-    reply: DantotsuComment,
+    reply: CommentItem,
     isLastBranch: Boolean,
     lineColor: Color,
-    currentUserId: String?,
+    currentIdentity: CommentumIdentity?,
     // ANZ -->
-    canModerate: Boolean,
+    currentRole: CommentumRole,
     // ANZ <--
     blurProfanity: Boolean,
     callbacks: CommentRowCallbacks,
@@ -353,9 +360,9 @@ private fun ThreadedReplyRow(
             Column(modifier = Modifier.weight(1f)) {
                 CommentNodeContent(
                     comment = reply,
-                    currentUserId = currentUserId,
+                    currentIdentity = currentIdentity,
                     // ANZ -->
-                    canModerate = canModerate,
+                    currentRole = currentRole,
                     // ANZ <--
                     blurProfanity = blurProfanity,
                     callbacks = callbacks,
@@ -493,10 +500,10 @@ private fun ThreadFooterActionButton(
 
 @Composable
 private fun CommentNodeContent(
-    comment: DantotsuComment,
-    currentUserId: String?,
+    comment: CommentItem,
+    currentIdentity: CommentumIdentity?,
     // ANZ -->
-    canModerate: Boolean,
+    currentRole: CommentumRole,
     // ANZ <--
     blurProfanity: Boolean,
     callbacks: CommentRowCallbacks,
@@ -504,7 +511,7 @@ private fun CommentNodeContent(
     var menuExpanded by remember { mutableStateOf(false) }
     val isPending = comment.commentId <= 0L
     // ANZ -->
-    val isOwner = !currentUserId.isNullOrBlank() && currentUserId == comment.userId
+    val isOwner = comment.isAuthoredBy(currentIdentity)
     // ANZ <--
     val formattedDate = if (isPending) "Sending…" else rememberCommentTimestamp(comment.timestamp)
 
@@ -535,8 +542,14 @@ private fun CommentNodeContent(
                 if (isOwner) {
                     OwnerPill()
                 }
-                if (comment.admin || comment.moderator) {
-                    RolePill(label = if (comment.admin) "ADMIN" else "MOD")
+                comment.userRole.badgeLabel?.let { badge ->
+                    RolePill(label = badge)
+                }
+                if (comment.pinned) {
+                    StatusBadgePill(label = "PINNED", isAccent = true)
+                }
+                if (comment.locked) {
+                    StatusBadgePill(label = "LOCKED", isAccent = false)
                 }
                 if (comment.tag != null) {
                     EpisodePill(
@@ -559,7 +572,7 @@ private fun CommentNodeContent(
                     comment = comment,
                     isOwner = isOwner,
                     // ANZ -->
-                    canModerate = canModerate,
+                    currentRole = currentRole,
                     // ANZ <--
                     expanded = menuExpanded,
                     onExpandedChange = { menuExpanded = it },
@@ -596,14 +609,18 @@ private fun CommentNodeContent(
 
 // ANZ -->
 @Composable
+@Suppress("LongMethod")
 private fun CommentOverflowMenu(
-    comment: DantotsuComment,
+    comment: CommentItem,
     isOwner: Boolean,
-    canModerate: Boolean,
+    currentRole: CommentumRole,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
     callbacks: CommentRowCallbacks,
 ) {
+    val canModAuthor = !isOwner && currentRole.canModerate(comment.userRole)
+    val canBanAuthor = canModAuthor && currentRole.canBanUsers && comment.userId.isNotBlank()
+    val isTopLevel = comment.parentCommentId == null
     Box {
         IconButton(
             onClick = { onExpandedChange(true) },
@@ -650,12 +667,7 @@ private fun CommentOverflowMenu(
                     },
                 )
                 DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = "Delete",
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    },
+                    text = { Text(text = "Delete", color = MaterialTheme.colorScheme.error) },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Outlined.Delete,
@@ -684,65 +696,142 @@ private fun CommentOverflowMenu(
                         callbacks.onReport(comment)
                     },
                 )
-                if (canModerate) {
+            }
+            if (currentRole.isStaff && isTopLevel) {
+                DropdownMenuItem(
+                    text = { Text(if (comment.pinned) "Unpin comment" else "Pin comment") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.PushPin,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    onClick = {
+                        onExpandedChange(false)
+                        callbacks.onTogglePin(comment)
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(if (comment.locked) "Unlock thread" else "Lock thread") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (comment.locked) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    onClick = {
+                        onExpandedChange(false)
+                        callbacks.onToggleLock(comment)
+                    },
+                )
+            }
+            if (canModAuthor) {
+                DropdownMenuItem(
+                    text = { Text(text = "Delete (Mod)", color = MaterialTheme.colorScheme.error) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Delete,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    onClick = {
+                        onExpandedChange(false)
+                        callbacks.onDelete(comment)
+                    },
+                )
+                if (comment.userId.isNotBlank()) {
                     DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = "Delete",
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        },
+                        text = { Text("Warn user") },
                         leadingIcon = {
                             Icon(
-                                imageVector = Icons.Outlined.Delete,
+                                imageVector = Icons.Outlined.WarningAmber,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.size(18.dp),
                             )
                         },
                         onClick = {
                             onExpandedChange(false)
-                            callbacks.onDelete(comment)
+                            callbacks.onWarn(comment)
                         },
                     )
-                    if (comment.userId.isNotBlank()) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "Ban user",
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.Block,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            },
-                            onClick = {
-                                onExpandedChange(false)
-                                callbacks.onBan(comment)
-                            },
-                        )
-                    }
+                    DropdownMenuItem(
+                        text = { Text("Mute user") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.VolumeOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            onExpandedChange(false)
+                            callbacks.onMute(comment)
+                        },
+                    )
                 }
+            }
+            if (canBanAuthor) {
+                DropdownMenuItem(
+                    text = { Text(text = "Ban user", color = MaterialTheme.colorScheme.error) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Block,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    onClick = {
+                        onExpandedChange(false)
+                        callbacks.onBan(comment)
+                    },
+                )
             }
         }
     }
 }
+
+@Composable
+private fun StatusBadgePill(
+    label: String,
+    isAccent: Boolean,
+) {
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = if (isAccent) {
+            MaterialTheme.colorScheme.tertiaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        },
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = if (isAccent) {
+                MaterialTheme.colorScheme.onTertiaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+        )
+    }
+}
+
 // ANZ <--
 
 @Composable
 private fun CommentActionsRow(
-    comment: DantotsuComment,
+    comment: CommentItem,
     enabled: Boolean,
     onVote: (Long, Int) -> Unit,
     onReply: () -> Unit,
 ) {
-    val isUpvoted = comment.userVoteType == DantotsuComment.VOTE_UP
-    val isDownvoted = comment.userVoteType == DantotsuComment.VOTE_DOWN
+    val isUpvoted = comment.userVoteType == CommentItem.VOTE_UP
+    val isDownvoted = comment.userVoteType == CommentItem.VOTE_DOWN
 
     // ANZ -->
     Row(
@@ -758,7 +847,7 @@ private fun CommentActionsRow(
             selectedTint = MaterialTheme.colorScheme.primary,
             contentDescription = "Upvote",
             alignStart = true,
-            onClick = { onVote(comment.commentId, DantotsuComment.VOTE_UP) },
+            onClick = { onVote(comment.commentId, CommentItem.VOTE_UP) },
         )
 
         VoteActionChip(
@@ -770,7 +859,7 @@ private fun CommentActionsRow(
             selectedTint = MaterialTheme.colorScheme.error,
             contentDescription = "Downvote",
             alignStart = false,
-            onClick = { onVote(comment.commentId, DantotsuComment.VOTE_DOWN) },
+            onClick = { onVote(comment.commentId, CommentItem.VOTE_DOWN) },
         )
 
         Box(

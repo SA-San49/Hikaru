@@ -1,7 +1,7 @@
 package eu.kanade.tachiyomi.data.comments
 
 /**
- * Client-side moderation helper aligned with Dantotsu Comment DB rules:
+ * Client-side moderation helper aligned with Commentum community rules:
  * - Pre-submit checks protect users from triggering immediate server-side bans.
  * - Optional display masking blurs strong profanity without mutating raw markdown URLs.
  */

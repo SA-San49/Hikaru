@@ -1,214 +1,86 @@
 package eu.kanade.tachiyomi.data.comments
 
 import eu.kanade.tachiyomi.data.comments.model.CommentFilterState
+import eu.kanade.tachiyomi.data.comments.model.CommentItem
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
-import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
-import eu.kanade.tachiyomi.data.comments.model.DantotsuCommentsPage
-import eu.kanade.tachiyomi.data.track.TrackerManager
-import eu.kanade.tachiyomi.data.track.anilist.Anilist
-import eu.kanade.tachiyomi.data.track.anilist.dto.isExpired
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import eu.kanade.tachiyomi.data.comments.model.CommentsPage
 
-// ANZ -->
 internal data class CommentPageFetchResult(
-    val comments: List<DantotsuComment>,
+    val comments: List<CommentItem>,
     val totalPages: Int,
     val hasMore: Boolean,
-    val perTagExhausted: Set<Int> = emptySet(),
+    val totalCount: Int = comments.size,
 )
-// ANZ <--
 
+/**
+ * Fetches comment pages from Commentum v2 (`GET /media`) via [CommentsRepository].
+ *
+ * Note: Commentum v2's `GET /media` does not currently expose a server-side episode-tag filter,
+ * so episode filtering is applied client-side over `comment.tag` / `comment.tags`.
+ */
 internal class CommentFeedLoader(
-    private val api: DantotsuCommentsApi,
-    private val prefs: CommentsPreferences,
-    private val trackerManager: TrackerManager,
+    private val repository: CommentsRepository,
 ) {
-
-    fun loadAnilistAccessToken(): String? {
-        val anilist = trackerManager.aniList as? Anilist ?: return null
-        if (!anilist.isLoggedIn) return null
-        val oauth = anilist.loadOAuth() ?: return null
-        if (oauth.isExpired()) return null
-        return oauth.accessToken.takeIf { it.isNotBlank() }
-    }
-
-    // ANZ -->
     suspend fun fetchPageWithFilter(
-        token: String,
         mediaId: Long,
         page: Int,
         filter: CommentFilterState,
-        exhaustedTags: Set<Int> = emptySet(),
     ): CommentPageFetchResult {
         val episodes = filter.selectedEpisodes
-        return when {
-            episodes.isEmpty() -> fetchUnfilteredPage(token, mediaId, page, filter.sort)
-            episodes.size == 1 -> fetchSingleEpisodePage(token, mediaId, page, episodes.first(), filter.sort)
-            episodes.size <= MAX_DIRECT_MULTI_TAG_REQUESTS ->
-                fetchMultiEpisodePage(token, mediaId, page, episodes, filter.sort, exhaustedTags)
-            else -> fetchClientFilteredPage(token, mediaId, page, episodes, filter.sort)
-        }
-    }
-
-    private suspend fun fetchUnfilteredPage(
-        token: String,
-        mediaId: Long,
-        page: Int,
-        sort: CommentSort,
-    ): CommentPageFetchResult {
-        val res = fetchCommentsOrNullOnNotFound(token, mediaId, page, tag = null, sort = sort)
-            ?: return CommentPageFetchResult(
-                comments = emptyList(),
-                totalPages = page,
-                hasMore = false,
-            )
+        val res = fetchCommentsOrNullOnNotFound(
+            mediaId = mediaId,
+            page = page,
+            sort = filter.sort,
+        ) ?: return CommentPageFetchResult(
+            comments = emptyList(),
+            totalPages = page,
+            hasMore = false,
+            totalCount = 0,
+        )
         if (res.comments.isEmpty()) {
             return CommentPageFetchResult(
                 comments = emptyList(),
-                totalPages = page,
+                totalPages = res.totalPages.coerceAtLeast(page),
                 hasMore = false,
+                totalCount = res.mediaCommentCount,
             )
+        }
+        val filtered = if (episodes.isEmpty()) {
+            res.comments
+        } else {
+            val allowed = episodes.toHashSet()
+            res.comments.filter { comment ->
+                comment.tag != null && comment.tag in allowed
+            }
         }
         val resolvedTotalPages = res.totalPages.coerceAtLeast(page)
-        return CommentPageFetchResult(
-            comments = res.comments,
-            totalPages = resolvedTotalPages,
-            hasMore = page < resolvedTotalPages,
-        )
-    }
-
-    private suspend fun fetchSingleEpisodePage(
-        token: String,
-        mediaId: Long,
-        page: Int,
-        episode: Int,
-        sort: CommentSort,
-    ): CommentPageFetchResult {
-        val res = fetchCommentsOrNullOnNotFound(token, mediaId, page, tag = episode, sort = sort)
-            ?: return CommentPageFetchResult(
-                comments = emptyList(),
-                totalPages = page,
-                hasMore = false,
-                perTagExhausted = setOf(episode),
-            )
-        if (res.comments.isEmpty()) {
-            return CommentPageFetchResult(
-                comments = emptyList(),
-                totalPages = page,
-                hasMore = false,
-                perTagExhausted = setOf(episode),
-            )
+        val sorted = if (episodes.isNotEmpty()) {
+            CommentThreadMutations.sortClientSide(filtered, filter.sort)
+        } else {
+            filtered
         }
-        val resolvedTotalPages = res.totalPages.coerceAtLeast(page)
-        val hasMore = page < resolvedTotalPages
-        return CommentPageFetchResult(
-            comments = res.comments,
-            totalPages = resolvedTotalPages,
-            hasMore = hasMore,
-            perTagExhausted = if (hasMore) emptySet() else setOf(episode),
-        )
-    }
-
-    private suspend fun fetchMultiEpisodePage(
-        token: String,
-        mediaId: Long,
-        page: Int,
-        episodes: List<Int>,
-        sort: CommentSort,
-        exhaustedTags: Set<Int>,
-    ): CommentPageFetchResult {
-        val activeTags = episodes.filterNot { it in exhaustedTags }
-        if (activeTags.isEmpty()) {
-            return CommentPageFetchResult(
-                comments = emptyList(),
-                totalPages = page,
-                hasMore = false,
-                perTagExhausted = exhaustedTags,
-            )
-        }
-
-        val merged = mutableListOf<DantotsuComment>()
-        val nextExhausted = exhaustedTags.toMutableSet()
-        var maxPages = page
-
-        val fetched = coroutineScope {
-            activeTags.map { ep ->
-                async { ep to fetchCommentsOrNullOnNotFound(token, mediaId, page, tag = ep, sort = sort) }
-            }.awaitAll()
-        }
-        for ((ep, res) in fetched) {
-            if (res == null || res.comments.isEmpty()) {
-                nextExhausted.add(ep)
-                continue
-            }
-            merged += res.comments
-            val tagTotalPages = res.totalPages.coerceAtLeast(page)
-            if (tagTotalPages > maxPages) {
-                maxPages = tagTotalPages
-            }
-            if (page >= tagTotalPages) {
-                nextExhausted.add(ep)
-            }
-        }
-
-        val hasMore = episodes.any { it !in nextExhausted }
-        val sorted = CommentThreadMutations.sortClientSide(merged.distinctBy { it.commentId }, sort)
         return CommentPageFetchResult(
             comments = sorted,
-            totalPages = if (hasMore) maxPages.coerceAtLeast(page + 1) else page,
-            hasMore = hasMore,
-            perTagExhausted = nextExhausted,
-        )
-    }
-
-    private suspend fun fetchClientFilteredPage(
-        token: String,
-        mediaId: Long,
-        page: Int,
-        episodes: List<Int>,
-        sort: CommentSort,
-    ): CommentPageFetchResult {
-        val res = fetchCommentsOrNullOnNotFound(token, mediaId, page, tag = null, sort = sort)
-            ?: return CommentPageFetchResult(
-                comments = emptyList(),
-                totalPages = page,
-                hasMore = false,
-            )
-        if (res.comments.isEmpty()) {
-            return CommentPageFetchResult(
-                comments = emptyList(),
-                totalPages = page,
-                hasMore = false,
-            )
-        }
-        val allowed = episodes.toHashSet()
-        val filtered = res.comments.filter { it.tag != null && it.tag in allowed }
-        val resolvedTotalPages = res.totalPages.coerceAtLeast(page)
-        return CommentPageFetchResult(
-            comments = filtered,
             totalPages = resolvedTotalPages,
             hasMore = page < resolvedTotalPages,
+            totalCount = res.mediaCommentCount,
         )
     }
 
     private suspend fun fetchCommentsOrNullOnNotFound(
-        token: String,
         mediaId: Long,
         page: Int,
-        tag: Int?,
         sort: CommentSort,
-    ): DantotsuCommentsPage? {
+    ): CommentsPage? {
         return runCatching {
-            api.getComments(token, mediaId, page, tag = tag, sort = sort)
+            repository.getMediaComments(
+                mediaId = mediaId,
+                page = page,
+                limit = CommentsPage.DEFAULT_PAGE_LIMIT,
+                sort = sort,
+            )
         }.getOrElse { err ->
-            if (err is DantotsuApiException && err.isNotFound) null else throw err
+            if (err is CommentumApiException && err.isNotFound) null else throw err
         }
     }
-
-    companion object {
-        internal const val MAX_DIRECT_MULTI_TAG_REQUESTS = 5
-    }
-    // ANZ <--
 }

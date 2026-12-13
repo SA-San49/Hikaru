@@ -1,9 +1,10 @@
 package eu.kanade.tachiyomi.data.comments
 
 import eu.kanade.tachiyomi.data.comments.model.CommentAttachment
+import eu.kanade.tachiyomi.data.comments.model.CommentItem
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
 import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
-import eu.kanade.tachiyomi.data.comments.model.DantotsuComment
+import eu.kanade.tachiyomi.data.comments.model.VoteResult
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
 
@@ -11,7 +12,39 @@ internal object CommentThreadMutations {
 
     private val EP_TAG_REGEX = Regex("""(?i)@(?:ep|episode)\s*(\d+)\b""")
 
-    fun findComment(threads: List<CommentThreadUi>, id: Long): DantotsuComment? {
+    fun toThreadUi(comment: CommentItem): CommentThreadUi {
+        val flatReplies = flattenReplies(comment.replies)
+            .filterNot { it.isDeleted }
+        val normalizedParent = comment.copy(
+            replyCount = maxOf(comment.replyCount, flatReplies.size),
+        )
+        return CommentThreadUi(
+            comment = normalizedParent,
+            replies = flatReplies.toImmutableList(),
+            repliesExpanded = false,
+            isLoadingReplies = false,
+            repliesPage = 1,
+            repliesTotalPages = 1,
+            repliesExhausted = true,
+        )
+    }
+
+    fun flattenReplies(nested: List<CommentItem>): List<CommentItem> {
+        if (nested.isEmpty()) return emptyList()
+        val result = ArrayList<CommentItem>(nested.size)
+        fun walk(list: List<CommentItem>) {
+            for (item in list) {
+                result.add(item)
+                if (item.replies.isNotEmpty()) {
+                    walk(item.replies)
+                }
+            }
+        }
+        walk(nested)
+        return result.distinctBy { it.commentId }
+    }
+
+    fun findComment(threads: List<CommentThreadUi>, id: Long): CommentItem? {
         for (thread in threads) {
             if (thread.comment.commentId == id) return thread.comment
             thread.replies.firstOrNull { it.commentId == id }?.let { return it }
@@ -36,14 +69,47 @@ internal object CommentThreadMutations {
         thread.copy(comment = updatedParent, replies = updatedReplies)
     }.toImmutableList()
 
-    private fun adjustVoteCounts(comment: DantotsuComment, prevVote: Int, newVote: Int): DantotsuComment {
-        val upDelta = (if (newVote == DantotsuComment.VOTE_UP) 1 else 0) -
-            (if (prevVote == DantotsuComment.VOTE_UP) 1 else 0)
-        val downDelta = (if (newVote == DantotsuComment.VOTE_DOWN) 1 else 0) -
-            (if (prevVote == DantotsuComment.VOTE_DOWN) 1 else 0)
+    fun applyServerVote(
+        threads: ImmutableList<CommentThreadUi>,
+        targetId: Long,
+        voteResult: VoteResult,
+    ): ImmutableList<CommentThreadUi> = threads.map { thread ->
+        val updatedParent = if (thread.comment.commentId == targetId) {
+            thread.comment.copy(
+                upvotes = voteResult.upvotes,
+                downvotes = voteResult.downvotes,
+                voteScore = voteResult.voteScore,
+                userVoteType = voteResult.userVoteType,
+            )
+        } else {
+            thread.comment
+        }
+        val updatedReplies = thread.replies.map { reply ->
+            if (reply.commentId == targetId) {
+                reply.copy(
+                    upvotes = voteResult.upvotes,
+                    downvotes = voteResult.downvotes,
+                    voteScore = voteResult.voteScore,
+                    userVoteType = voteResult.userVoteType,
+                )
+            } else {
+                reply
+            }
+        }.toImmutableList()
+        thread.copy(comment = updatedParent, replies = updatedReplies)
+    }.toImmutableList()
+
+    private fun adjustVoteCounts(comment: CommentItem, prevVote: Int, newVote: Int): CommentItem {
+        val upDelta = (if (newVote == CommentItem.VOTE_UP) 1 else 0) -
+            (if (prevVote == CommentItem.VOTE_UP) 1 else 0)
+        val downDelta = (if (newVote == CommentItem.VOTE_DOWN) 1 else 0) -
+            (if (prevVote == CommentItem.VOTE_DOWN) 1 else 0)
+        val nextUp = (comment.upvotes + upDelta).coerceAtLeast(0)
+        val nextDown = (comment.downvotes + downDelta).coerceAtLeast(0)
         return comment.copy(
-            upvotes = (comment.upvotes + upDelta).coerceAtLeast(0),
-            downvotes = (comment.downvotes + downDelta).coerceAtLeast(0),
+            upvotes = nextUp,
+            downvotes = nextDown,
+            voteScore = nextUp - nextDown,
             userVoteType = newVote,
         )
     }
@@ -55,14 +121,38 @@ internal object CommentThreadMutations {
     ): ImmutableList<CommentThreadUi> = threads.map { thread ->
         thread.copy(
             comment = if (thread.comment.commentId == targetId) {
-                thread.comment.copy(content = newContent)
+                thread.comment.copy(content = newContent, edited = true)
             } else {
                 thread.comment
             },
             replies = thread.replies.map { reply ->
-                if (reply.commentId == targetId) reply.copy(content = newContent) else reply
+                if (reply.commentId == targetId) reply.copy(content = newContent, edited = true) else reply
             }.toImmutableList(),
         )
+    }.toImmutableList()
+
+    fun updatePinned(
+        threads: ImmutableList<CommentThreadUi>,
+        targetId: Long,
+        pinned: Boolean,
+    ): ImmutableList<CommentThreadUi> = threads.map { thread ->
+        if (thread.comment.commentId == targetId) {
+            thread.copy(comment = thread.comment.copy(pinned = pinned))
+        } else {
+            thread
+        }
+    }.toImmutableList()
+
+    fun updateLocked(
+        threads: ImmutableList<CommentThreadUi>,
+        targetId: Long,
+        locked: Boolean,
+    ): ImmutableList<CommentThreadUi> = threads.map { thread ->
+        if (thread.comment.commentId == targetId) {
+            thread.copy(comment = thread.comment.copy(locked = locked))
+        } else {
+            thread
+        }
     }.toImmutableList()
 
     fun markDeleted(
@@ -89,11 +179,25 @@ internal object CommentThreadMutations {
         }
     }.toImmutableList()
 
-    fun sortClientSide(list: List<DantotsuComment>, sort: CommentSort): List<DantotsuComment> = when (sort) {
-        CommentSort.TOP -> list.sortedByDescending { it.upvotes - it.downvotes }
-        CommentSort.LOWEST_RATED -> list.sortedBy { it.upvotes - it.downvotes }
-        CommentSort.NEWEST -> list.sortedByDescending { it.timestamp }
-        CommentSort.OLDEST -> list.sortedBy { it.timestamp }
+    fun sortClientSide(list: List<CommentItem>, sort: CommentSort): List<CommentItem> = when (sort) {
+        CommentSort.TOP -> list.sortedWith(
+            compareByDescending<CommentItem> { it.pinned }
+                .thenByDescending { it.voteScore }
+                .thenByDescending { it.timestamp },
+        )
+        CommentSort.CONTROVERSIAL -> list.sortedWith(
+            compareByDescending<CommentItem> { it.pinned }
+                .thenByDescending { minOf(it.upvotes, it.downvotes) }
+                .thenByDescending { it.upvotes + it.downvotes },
+        )
+        CommentSort.NEWEST -> list.sortedWith(
+            compareByDescending<CommentItem> { it.pinned }
+                .thenByDescending { it.timestamp },
+        )
+        CommentSort.OLDEST -> list.sortedWith(
+            compareByDescending<CommentItem> { it.pinned }
+                .thenBy { it.timestamp },
+        )
     }
 
     fun buildFinalContent(rawText: String, attachments: List<CommentAttachment>): String {
@@ -115,12 +219,12 @@ internal object CommentThreadMutations {
     fun appendReply(
         threads: ImmutableList<CommentThreadUi>,
         parentId: Long,
-        reply: DantotsuComment,
+        reply: CommentItem,
     ): ImmutableList<CommentThreadUi> = threads.map { thread ->
         if (thread.comment.commentId == parentId) {
             val updatedReplies = (thread.replies + reply).distinctBy { it.commentId }.toImmutableList()
             thread.copy(
-                comment = thread.comment.copy(replyCount = thread.comment.replyCount + 1),
+                comment = thread.comment.copy(replyCount = maxOf(thread.comment.replyCount + 1, updatedReplies.size)),
                 replies = updatedReplies,
                 repliesExpanded = true,
             )
@@ -129,11 +233,10 @@ internal object CommentThreadMutations {
         }
     }.toImmutableList()
 
-    // ANZ -->
     fun replaceOptimisticComment(
         threads: ImmutableList<CommentThreadUi>,
         tempId: Long,
-        confirmed: DantotsuComment,
+        confirmed: CommentItem,
     ): ImmutableList<CommentThreadUi> = threads.map { thread ->
         when {
             thread.comment.commentId == tempId -> thread.copy(comment = confirmed)
@@ -165,5 +268,4 @@ internal object CommentThreadMutations {
             else -> thread
         }
     }.toImmutableList()
-    // ANZ <--
 }

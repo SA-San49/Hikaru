@@ -2250,12 +2250,11 @@ class AnimeScreenModel(
     val commentsController: CommentsSessionController by lazy {
         CommentsSessionController(
             scope = screenModelScope,
-            api = Injekt.get(),
+            repository = Injekt.get(),
             prefs = Injekt.get(),
             mediaResolver = Injekt.get(),
             imageUploader = Injekt.get(),
             klipyGifClient = Injekt.get(),
-            trackerManager = trackerManager,
         )
     }
 

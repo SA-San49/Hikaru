@@ -178,7 +178,9 @@ class AppModule(val app: Application) : InjektModule {
         }
 
         addSingletonFactory { GoogleDriveService(app) }
-        addSingletonFactory { eu.kanade.tachiyomi.data.comments.DantotsuCommentsApi(get(), get()) }
+        addSingletonFactory { eu.kanade.tachiyomi.data.comments.CommentumAuthProvider(get(), get()) }
+        addSingletonFactory { eu.kanade.tachiyomi.data.comments.CommentumApi(get(), get()) }
+        addSingletonFactory { eu.kanade.tachiyomi.data.comments.CommentsRepository(get(), get()) }
         addSingletonFactory { eu.kanade.tachiyomi.data.comments.CommentMediaResolver(get(), get(), get()) }
         addSingletonFactory { eu.kanade.tachiyomi.data.comments.CommentImageUploader(app, get(), get(), get()) }
         addSingletonFactory { eu.kanade.tachiyomi.data.comments.KlipyGifClient(get()) }

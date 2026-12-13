@@ -4,188 +4,172 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
-import kotlinx.serialization.KSerializer
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.descriptors.PrimitiveKind
-import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
-import kotlinx.serialization.descriptors.SerialDescriptor
-import kotlinx.serialization.encoding.Decoder
-import kotlinx.serialization.encoding.Encoder
-import kotlinx.serialization.json.JsonDecoder
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.intOrNull
-
-object LenientIntSerializer : KSerializer<Int> {
-    override val descriptor: SerialDescriptor =
-        PrimitiveSerialDescriptor("LenientInt", PrimitiveKind.INT)
-
-    override fun deserialize(decoder: Decoder): Int {
-        val jsonDecoder = decoder as? JsonDecoder ?: return decoder.decodeInt()
-        val element = jsonDecoder.decodeJsonElement()
-        if (element is JsonNull) return 0
-        val primitive = element as? JsonPrimitive ?: return 0
-        primitive.intOrNull?.let { return it }
-        primitive.booleanOrNull?.let { return if (it) 1 else 0 }
-        return primitive.content.toIntOrNull() ?: 0
-    }
-
-    override fun serialize(encoder: Encoder, value: Int) {
-        encoder.encodeInt(value)
-    }
-}
 
 @Immutable
-@Serializable
-data class DantotsuUser(
-    @SerialName("user_id") val userId: String = "",
-    val username: String = "",
-    @SerialName("profile_picture_url") val profilePictureUrl: String? = null,
-    @Serializable(with = LenientIntSerializer::class)
-    @SerialName("is_banned") val isBanned: Int = 0,
-    @Serializable(with = LenientIntSerializer::class)
-    @SerialName("is_mod") val isMod: Int = 0,
-    @Serializable(with = LenientIntSerializer::class)
-    @SerialName("is_admin") val isAdmin: Int = 0,
-    @Serializable(with = LenientIntSerializer::class)
-    @SerialName("total_votes") val totalVotes: Int = 0,
-    @Serializable(with = LenientIntSerializer::class)
-    val warnings: Int = 0,
-) {
-    val banned: Boolean get() = isBanned == 1
-    val moderator: Boolean get() = isMod == 1
-    val admin: Boolean get() = isAdmin == 1
-}
-
-@Serializable
-data class DantotsuAuthResponse(
-    val authToken: String,
-    val user: DantotsuUser,
-)
-
-@Serializable
-data class DantotsuUserResponse(
-    val user: DantotsuUser,
-)
-
-@Serializable
-data class DantotsuCommentUserSummary(
-    val username: String? = null,
-    @SerialName("profile_picture_url") val profilePictureUrl: String? = null,
-)
-
-@Immutable
-@Serializable
-data class DantotsuComment(
-    @SerialName("comment_id") val commentId: Long,
-    @SerialName("user_id") val userId: String = "",
-    @SerialName("media_id") val mediaId: Long = 0L,
-    @SerialName("parent_comment_id") val parentCommentId: Long? = null,
+data class CommentItem(
+    val commentId: Long,
+    val clientType: String = "anilist",
+    val userId: String = "",
+    val mediaId: Long = 0L,
+    val parentCommentId: Long? = null,
     val content: String = "",
     val timestamp: String = "",
-    @Serializable(with = LenientIntSerializer::class)
-    val deleted: Int = 0,
+    val updatedAt: String = "",
+    val deleted: Boolean = false,
+    val pinned: Boolean = false,
+    val locked: Boolean = false,
+    val edited: Boolean = false,
+    val editCount: Int = 0,
     val tag: Int? = null,
-    @Serializable(with = LenientIntSerializer::class)
+    val tags: List<String> = emptyList(),
     val upvotes: Int = 0,
-    @Serializable(with = LenientIntSerializer::class)
     val downvotes: Int = 0,
-    @SerialName("user_vote_type") val userVoteType: Int? = null,
-    val username: String? = null,
-    @SerialName("profile_picture_url") val profilePictureUrl: String? = null,
-    val user: DantotsuCommentUserSummary? = null,
-    @Serializable(with = LenientIntSerializer::class)
-    @SerialName("is_mod") val isMod: Int = 0,
-    @Serializable(with = LenientIntSerializer::class)
-    @SerialName("is_admin") val isAdmin: Int = 0,
-    @Serializable(with = LenientIntSerializer::class)
-    @SerialName("reply_count") val replyCount: Int = 0,
-    @Serializable(with = LenientIntSerializer::class)
-    @SerialName("total_votes") val totalVotes: Int = 0,
+    val voteScore: Int = 0,
+    val userVoteType: Int = VOTE_NONE,
+    val username: String = "",
+    val profilePictureUrl: String? = null,
+    val userRole: CommentumRole = CommentumRole.USER,
+    val replyCount: Int = 0,
+    val replies: List<CommentItem> = emptyList(),
+    val userVotes: Map<String, String> = emptyMap(),
 ) {
     val resolvedUsername: String
-        get() = username?.takeIf { it.isNotBlank() }
-            ?: user?.username?.takeIf { it.isNotBlank() }
-            ?: "User"
+        get() = username.takeIf { it.isNotBlank() } ?: "User"
 
     val resolvedAvatarUrl: String?
         get() = profilePictureUrl?.takeIf { it.isNotBlank() }
-            ?: user?.profilePictureUrl?.takeIf { it.isNotBlank() }
 
-    val isDeleted: Boolean get() = deleted == 1 || content == DELETED_PLACEHOLDER
-    val moderator: Boolean get() = isMod == 1
-    val admin: Boolean get() = isAdmin == 1
+    val isDeleted: Boolean
+        get() = deleted || content == DELETED_PLACEHOLDER
+
+    val provider: CommentumProvider?
+        get() = CommentumProvider.fromApi(clientType)
+
+    val qualifiedAuthorId: String
+        get() = "${clientType.lowercase()}:$userId"
+
+    fun isAuthoredBy(identity: CommentumIdentity?): Boolean {
+        if (identity == null || userId.isBlank()) return false
+        return clientType.equals(identity.provider.apiValue, ignoreCase = true) &&
+            userId == identity.userId
+    }
 
     companion object {
         const val DELETED_PLACEHOLDER = "[deleted]"
         const val VOTE_UP = 1
         const val VOTE_DOWN = -1
         const val VOTE_NONE = 0
+
+        /**
+         * Resolves the authenticated user's vote from Commentum v2's user_votes JSON map.
+         * Prefers provider-qualified key "<provider>:<userId>" and only falls back to legacy
+         * bare "<userId>" when the comment belongs to the exact same provider.
+         */
+        fun resolveUserVote(
+            userVotes: Map<String, String>,
+            commentClientType: String,
+            identity: CommentumIdentity?,
+        ): Int {
+            if (identity == null || userVotes.isEmpty()) return VOTE_NONE
+            val qualifiedKey = "${identity.provider.apiValue}:${identity.userId}"
+            val rawVote = userVotes[qualifiedKey] ?: if (
+                commentClientType.equals(identity.provider.apiValue, ignoreCase = true)
+            ) {
+                userVotes[identity.userId]
+            } else {
+                null
+            }
+            return voteStringToInt(rawVote)
+        }
+
+        fun voteStringToInt(raw: String?): Int = when (raw?.trim()?.lowercase()) {
+            "upvote", "up", "1" -> VOTE_UP
+            "downvote", "down", "-1" -> VOTE_DOWN
+            else -> VOTE_NONE
+        }
+
+        fun voteIntToApi(voteType: Int): String = when (voteType) {
+            VOTE_UP -> "upvote"
+            VOTE_DOWN -> "downvote"
+            else -> "remove"
+        }
     }
 }
 
-@Serializable
-data class DantotsuCommentsPage(
-    val comments: List<DantotsuComment> = emptyList(),
-    @Serializable(with = LenientIntSerializer::class)
+@Immutable
+data class CommentsPage(
+    val comments: List<CommentItem> = emptyList(),
+    val page: Int = 1,
+    val limit: Int = DEFAULT_PAGE_LIMIT,
+    val total: Int = 0,
     val totalPages: Int = 1,
-)
-
-@Serializable
-data class DantotsuPostCommentResponse(
-    val comment: DantotsuComment? = null,
-    val id: Long? = null,
-    @SerialName("comment_id") val commentId: Long? = null,
-    @SerialName("user_id") val userId: String? = null,
-    @SerialName("media_id") val mediaId: Long? = null,
-    @SerialName("parent_comment_id") val parentCommentId: Long? = null,
-    val content: String? = null,
-    val timestamp: String? = null,
-    @Serializable(with = LenientIntSerializer::class)
-    val deleted: Int = 0,
-    val tag: Int? = null,
-    val message: String? = null,
-)
-
-enum class CommentSort(val apiValue: String) {
-    TOP("highest_rated"),
-    NEWEST("newest"),
-    OLDEST("oldest"),
-    LOWEST_RATED("lowest_rated"),
+    val mediaCommentCount: Int = 0,
+) {
+    companion object {
+        const val DEFAULT_PAGE_LIMIT = 20
+    }
 }
 
 @Immutable
+data class VoteResult(
+    val voteScore: Int,
+    val upvotes: Int,
+    val downvotes: Int,
+    val userVoteType: Int,
+)
+
+enum class CommentSort(val apiValue: String, val label: String) {
+    TOP("top", "Top"),
+    NEWEST("newest", "Newest"),
+    OLDEST("oldest", "Oldest"),
+    CONTROVERSIAL("controversial", "Controversial"),
+}
+
+@Immutable
+enum class CommentReportReason(
+    val apiValue: String,
+    val label: String,
+    val description: String,
+) {
+    SPAM("spam", "Spam", "Unsolicited promotion, bots, or repetitive junk"),
+    OFFENSIVE("offensive", "Offensive", "Hate speech, slurs, or abusive content"),
+    HARASSMENT("harassment", "Harassment", "Targeted attacks or bullying"),
+    SPOILER("spoiler", "Unmarked Spoiler", "Major plot reveals without spoiler tags"),
+    NSFW("nsfw", "NSFW", "Explicit or age-inappropriate material"),
+    OFF_TOPIC("off_topic", "Off-topic", "Unrelated to this anime or discussion"),
+    OTHER("other", "Other", "Other community guideline violation"),
+}
+
+@Immutable
+@Serializable
 data class ResolvedCommentMedia(
     val mediaId: Long,
     val title: String,
     val format: String? = null,
     val episodes: Int? = null,
+    val year: Int? = null,
+    val posterUrl: String? = null,
     val matchConfidence: Double = 1.0,
     val isManualOverride: Boolean = false,
 )
 
 @Immutable
 data class CommentThreadUi(
-    val comment: DantotsuComment,
-    val replies: ImmutableList<DantotsuComment> = persistentListOf(),
+    val comment: CommentItem,
+    val replies: ImmutableList<CommentItem> = persistentListOf(),
     val repliesExpanded: Boolean = false,
     val isLoadingReplies: Boolean = false,
-    val repliesPage: Int = 0,
+    val repliesPage: Int = 1,
     val repliesTotalPages: Int = 1,
     val repliesError: String? = null,
-    // ANZ -->
-    val repliesExhausted: Boolean = false,
-    // ANZ <--
+    val repliesExhausted: Boolean = true,
 ) {
-    // ANZ -->
     private val hasPendingReplyPages: Boolean
         get() = repliesExpanded && repliesPage < repliesTotalPages
 
     val hasMoreReplies: Boolean
         get() = !repliesExhausted && (comment.replyCount > replies.size || hasPendingReplyPages)
-    // ANZ <--
 }
 
 @Immutable
@@ -228,3 +212,127 @@ data class CommentFilterState(
     val isDefault: Boolean
         get() = sort == CommentSort.NEWEST && selectedEpisodes.isEmpty() && searchQuery.isBlank()
 }
+
+@Immutable
+data class CommentPublicUser(
+    val userId: String,
+    val username: String,
+    val avatarUrl: String?,
+    val clientType: String,
+)
+
+@Immutable
+data class CommentReportDetail(
+    val reporterId: String,
+    val reporterUsername: String,
+    val reporterAvatar: String?,
+    val reason: String,
+    val notes: String?,
+    val status: String,
+    val createdAt: String,
+)
+
+@Immutable
+data class CommentReportQueueItem(
+    val commentId: Long,
+    val content: String,
+    val authorId: String,
+    val authorUsername: String,
+    val authorAvatar: String?,
+    val authorClientType: String,
+    val mediaId: String,
+    val mediaTitle: String,
+    val createdAt: String,
+    val totalReports: Int,
+    val reportStatus: String,
+    val reports: ImmutableList<CommentReportDetail> = persistentListOf(),
+)
+
+@Immutable
+data class CommentModerationUser(
+    val userId: String,
+    val username: String,
+    val avatarUrl: String?,
+    val clientType: String,
+    val role: CommentumRole,
+    val banned: Boolean = false,
+    val bannedUntil: String? = null,
+    val muted: Boolean = false,
+    val mutedUntil: String? = null,
+    val shadowBanned: Boolean = false,
+    val shadowBannedUntil: String? = null,
+    val warnings: Int = 0,
+    val commentCount: Int = 0,
+    val createdAt: String? = null,
+) {
+    val qualifiedId: String
+        get() = "${clientType.lowercase()}:$userId"
+}
+
+@Immutable
+data class CommentModerationActionRecord(
+    val id: String,
+    val action: String,
+    val reason: String?,
+    val moderatorName: String?,
+    val createdAt: String,
+)
+
+@Immutable
+data class CommentUserHistory(
+    val user: CommentModerationUser,
+    val actions: ImmutableList<CommentModerationActionRecord> = persistentListOf(),
+    val recentComments: ImmutableList<CommentItem> = persistentListOf(),
+    val commentCount: Int = 0,
+)
+
+@Immutable
+data class CommentUserStats(
+    val totalUsers: Int = 0,
+    val activeUsers: Int = 0,
+    val bannedUsers: Int = 0,
+    val mutedUsers: Int = 0,
+    val shadowBannedUsers: Int = 0,
+    val totalComments: Int = 0,
+    val rawSummary: String = "",
+)
+
+@Immutable
+data class CommentAnnouncement(
+    val id: Long,
+    val appId: String,
+    val title: String,
+    val shortDescription: String,
+    val fullContent: String = "",
+    val category: String = "general",
+    val status: String = "draft",
+    val priority: Int = 0,
+    val pinned: Boolean = false,
+    val featured: Boolean = false,
+    val authorName: String = "",
+    val viewCount: Int = 0,
+    val publishedAt: String? = null,
+    val expiresAt: String? = null,
+)
+
+@Immutable
+data class CommentAnnouncementAnalytics(
+    val announcementId: Long,
+    val title: String,
+    val viewCount: Int,
+    val readCount: Int,
+)
+
+@Immutable
+data class CommentStaffMember(
+    val id: Long,
+    val username: String,
+    val displayName: String,
+    val role: CommentumRole,
+    val avatarUrl: String? = null,
+    val linkedClientType: String? = null,
+    val linkedUserId: String? = null,
+    val linkedUsername: String? = null,
+    val isActive: Boolean = true,
+    val lastLoginAt: String? = null,
+)

@@ -1,6 +1,5 @@
 package eu.kanade.presentation.components
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -329,14 +328,9 @@ fun SearchToolbar(
 
             BasicTextField(
                 value = searchQuery,
-                onValueChange = { updated ->
-                    val hasNewline = updated.contains('\n')
-                    onChangeSearchQuery(updated.replace("\n", ""))
-                    if (hasNewline) searchAndClearFocus()
-                },
+                onValueChange = onChangeSearchQuery,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize()
                     .focusRequester(focusRequester)
                     .runOnEnterKeyPressed(action = searchAndClearFocus)
                     .showSoftKeyboard(remember { searchQuery.isEmpty() })
@@ -348,9 +342,7 @@ fun SearchToolbar(
                 ),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { searchAndClearFocus() }),
-                singleLine = false,
-                minLines = 1,
-                maxLines = 2,
+                singleLine = true,
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.onBackground),
                 visualTransformation = visualTransformation,
                 interactionSource = interactionSource,
@@ -359,7 +351,7 @@ fun SearchToolbar(
                         value = searchQuery,
                         innerTextField = innerTextField,
                         enabled = true,
-                        singleLine = false,
+                        singleLine = true,
                         visualTransformation = visualTransformation,
                         interactionSource = interactionSource,
                         placeholder = {
