@@ -619,7 +619,7 @@ private fun CommentSort.filterLabel(): String = when (this) {
     CommentSort.TOP -> "Top"
     CommentSort.NEWEST -> "Newest"
     CommentSort.OLDEST -> "Oldest"
-    CommentSort.LOWEST_RATED -> "Lowest"
+    CommentSort.CONTROVERSIAL -> "Controversial"
 }
 
 // ANZ -->

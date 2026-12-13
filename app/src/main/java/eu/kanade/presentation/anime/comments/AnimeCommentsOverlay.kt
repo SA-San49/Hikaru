@@ -786,7 +786,9 @@ private fun CommentsSheetBody(
         }
     }
 
-    LaunchedEffect(shouldLoadMore) {
+    val isReady = uiState.authStep == CommentAuthStep.READY ||
+        uiState.authStep == CommentAuthStep.SIGNED_OUT_BROWSING
+    LaunchedEffect(shouldLoadMore, isReady) {
         if (shouldLoadMore && isReady && !uiState.isLoadingFeed) {
             actions.onLoadMore()
         }
@@ -831,8 +833,6 @@ private fun CommentsSheetBody(
         )
     }
 
-    val isReady = uiState.authStep == CommentAuthStep.READY ||
-        uiState.authStep == CommentAuthStep.SIGNED_OUT_BROWSING
     val isFeedLoaded = isReady && !uiState.isLoadingFeed && uiState.feedError == null
     val showExactCount = isFeedLoaded &&
         !uiState.mediaResolveFailed &&
@@ -1577,14 +1577,14 @@ private fun CommentSort.displayLabel(): String = when (this) {
     CommentSort.NEWEST -> "Newest"
     CommentSort.TOP -> "Top"
     CommentSort.OLDEST -> "Oldest"
-    CommentSort.LOWEST_RATED -> "Lowest"
+    CommentSort.CONTROVERSIAL -> "Controversial"
 }
 
 private fun CommentSort.next(): CommentSort = when (this) {
     CommentSort.NEWEST -> CommentSort.TOP
     CommentSort.TOP -> CommentSort.OLDEST
-    CommentSort.OLDEST -> CommentSort.LOWEST_RATED
-    CommentSort.LOWEST_RATED -> CommentSort.NEWEST
+    CommentSort.OLDEST -> CommentSort.CONTROVERSIAL
+    CommentSort.CONTROVERSIAL -> CommentSort.NEWEST
 }
 // ANZ <--
 
