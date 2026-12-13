@@ -42,7 +42,6 @@ import eu.kanade.presentation.anime.EpisodeOptionsDialogScreen
 import eu.kanade.presentation.anime.EpisodeSettingsDialog
 import eu.kanade.domain.connections.service.ConnectionsPreferences
 import eu.kanade.presentation.anime.components.AnimeCoverDialog
-import eu.kanade.tachiyomi.data.comments.CommentAuthStep
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.data.track.anilist.AnilistApi
@@ -179,12 +178,9 @@ class AnimeScreen(
             val trackerManager: TrackerManager = remember { Injekt.get() }
             var jumpToEpisodeNumber by remember { mutableStateOf<Int?>(null) }
 
-            LifecycleResumeEffect(commentsState.isOpen, commentsState.authStep) {
-                if (commentsState.isOpen &&
-                    commentsState.authStep == CommentAuthStep.NEEDS_ANILIST_LOGIN &&
-                    trackerManager.aniList.isLoggedIn
-                ) {
-                    screenModel.commentsController.syncAnilistAuth()
+            LifecycleResumeEffect(commentsState.isOpen) {
+                if (commentsState.isOpen) {
+                    screenModel.commentsController.onHostResumed()
                 }
                 onPauseOrDispose { }
             }

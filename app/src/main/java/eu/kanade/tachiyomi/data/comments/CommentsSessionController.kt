@@ -432,17 +432,14 @@ class CommentsSessionController(
 
     private fun uploadAttachment(attachmentId: String, uri: Uri) {
         scope.launch {
-            imageUploader.uploadImage(uri)
-                .onSuccess { uploaded ->
+            imageUploader.uploadFromUri(uri)
+                .onSuccess { uploadedUrl ->
                     _state.update { st ->
                         st.copy(
                             attachments = st.attachments.map { att ->
                                 if (att.id == attachmentId) {
                                     att.copy(
-                                        fileName = uploaded.fileName,
-                                        mimeType = uploaded.mimeType,
-                                        uploadedUrl = uploaded.url,
-                                        markdownAlt = uploaded.fileName.substringBeforeLast('.').ifBlank { "image" },
+                                        uploadedUrl = uploadedUrl,
                                         isUploading = false,
                                         errorMessage = null,
                                     )
@@ -515,7 +512,7 @@ class CommentsSessionController(
     }
 
     suspend fun loadGifSuggestions(query: String): List<String> {
-        return klipyGifClient.fetchSuggestions(query)
+        return klipyGifClient.loadSuggestions(query)
     }
 
     fun submitComment(rawText: String, bypassProfanityWarning: Boolean = false) {
@@ -536,7 +533,7 @@ class CommentsSessionController(
         }
         val finalContent = CommentThreadMutations.buildFinalContent(rawText, st.attachments)
         if (finalContent.isBlank()) return
-        val warning = CommentProfanityFilter.inspectDraft(finalContent)
+        val warning = CommentProfanityFilter.inspectBeforeSubmit(finalContent)
         if (warning.hasRepoOrExtensionViolation || (!bypassProfanityWarning && warning.hasSevereProfanity)) {
             _state.update { it.copy(pendingWarning = warning, pendingSubmitText = rawText) }
             return
