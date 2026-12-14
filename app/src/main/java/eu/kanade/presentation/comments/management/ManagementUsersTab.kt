@@ -109,7 +109,7 @@ internal fun ManagementUsersTab(
             state.moderationQueue.filter { item ->
                 item.resolvedUsername.contains(trimmed, ignoreCase = true) ||
                     item.content.contains(trimmed, ignoreCase = true) ||
-                    item.mediaTitle.orEmpty().contains(trimmed, ignoreCase = true)
+                    item.mediaId.toString().contains(trimmed, ignoreCase = true)
             }.toImmutableList()
         }
     }
@@ -392,7 +392,7 @@ private fun FlaggedQueueContent(
                                     modifier = Modifier.weight(1f),
                                 )
                                 ManagementStatusBadge(
-                                    text = "${item.reportCount} report(s)",
+                                    text = "FLAGGED",
                                     isError = true,
                                 )
                             }
