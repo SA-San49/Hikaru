@@ -8,29 +8,38 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,85 +48,136 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import eu.kanade.tachiyomi.data.comments.AnnouncementDraftPayload
+import eu.kanade.tachiyomi.data.comments.CommentTimestampFormatter
 import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
-import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncementAnalytics
-import eu.kanade.tachiyomi.data.comments.model.CommentumRole
-import kotlinx.collections.immutable.ImmutableList
+import eu.kanade.tachiyomi.ui.comments.CommunityManagementState
+
+private const val MAX_DESC_LINES = 3
+private const val CONTENT_MIN_LINES = 3
+private const val CONTENT_MAX_LINES = 6
+private const val PRIORITY_NORMAL = 0
+private const val PRIORITY_HIGH = 5
+private const val PRIORITY_URGENT = 10
+private val OUTER_PAD_H = 16.dp
+private val OUTER_PAD_V = 8.dp
+private val CARD_CORNER = 14.dp
+private val DIALOG_CORNER = 22.dp
+private val DIALOG_MAX_HEIGHT = 640.dp
+private val CARD_PAD = 14.dp
+private val DIALOG_PAD = 20.dp
+private val ITEM_GAP = 8.dp
+private val LIST_GAP = 10.dp
+private val TINY_GAP = 6.dp
+private val BUTTON_PROGRESS_SIZE = 16.dp
+private val BUTTON_PROGRESS_STROKE = 2.dp
 
 private val ANNOUNCEMENT_STATUS_FILTERS = listOf("all", "published", "draft", "archived")
 private val ANNOUNCEMENT_CATEGORIES = listOf("general", "update", "maintenance", "event", "community")
+private val PRIORITY_OPTIONS = listOf(
+    PRIORITY_NORMAL to "Normal",
+    PRIORITY_HIGH to "High",
+    PRIORITY_URGENT to "Urgent",
+)
 
 @Composable
-@Suppress("LongMethod", "LongParameterList")
+@Suppress("LongMethod")
 internal fun ManagementAnnouncementsTab(
-    actorRole: CommentumRole,
-    announcements: ImmutableList<CommentAnnouncement>,
-    statusFilter: String,
-    isLoading: Boolean,
-    error: String?,
-    analytics: CommentAnnouncementAnalytics?,
-    editingDetail: CommentAnnouncement?,
-    isSubmitting: Boolean,
+    state: CommunityManagementState,
     actions: CommunityManagementActions,
+    modifier: Modifier = Modifier,
 ) {
-    var showCreateDialog by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<CommentAnnouncement?>(null) }
+    val filteredAnnouncements = remember(state.announcements, state.announcementSearchQuery) {
+        val q = state.announcementSearchQuery.trim()
+        if (q.isEmpty()) {
+            state.announcements
+        } else {
+            state.announcements.filter { item ->
+                item.title.contains(q, ignoreCase = true) ||
+                    item.shortDescription.contains(q, ignoreCase = true) ||
+                    item.category.contains(q, ignoreCase = true) ||
+                    item.status.contains(q, ignoreCase = true) ||
+                    item.authorName.contains(q, ignoreCase = true)
+            }
+        }
+    }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = OUTER_PAD_H, vertical = OUTER_PAD_V),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(ITEM_GAP),
         ) {
-            LazyRow(
+            ManagementSearchBar(
+                query = state.announcementSearchQuery,
+                onQueryChange = actions.onAnnouncementSearchChange,
+                placeholder = "Search announcements…",
                 modifier = Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                items(ANNOUNCEMENT_STATUS_FILTERS) { status ->
-                    FilterChip(
-                        selected = statusFilter == status,
-                        onClick = { actions.onSelectAnnouncementStatus(status) },
-                        label = { Text(status.replaceFirstChar(Char::uppercase)) },
-                    )
-                }
-            }
+            )
             Button(
-                onClick = { showCreateDialog = true },
-                enabled = !isSubmitting,
-                modifier = Modifier.padding(start = 8.dp),
+                onClick = actions.onOpenCreateAnnouncement,
+                enabled = !state.isSubmittingAction,
             ) {
-                Text("New")
+                Icon(
+                    imageVector = Icons.Outlined.Add,
+                    contentDescription = null,
+                    modifier = Modifier.size(BUTTON_PROGRESS_SIZE),
+                )
+                Spacer(modifier = Modifier.size(TINY_GAP))
+                Text("New", maxLines = 1)
             }
         }
+
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = OUTER_PAD_H, vertical = TINY_GAP / 2),
+            horizontalArrangement = Arrangement.spacedBy(TINY_GAP),
+        ) {
+            items(ANNOUNCEMENT_STATUS_FILTERS) { status ->
+                FilterChip(
+                    selected = state.announcementStatusFilter == status,
+                    onClick = { actions.onSelectAnnouncementStatus(status) },
+                    label = { Text(status.replaceFirstChar(Char::uppercase)) },
+                )
+            }
+        }
+
         when {
-            isLoading && announcements.isEmpty() -> {
+            state.isLoadingAnnouncements && state.announcements.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
             }
-            error != null && announcements.isEmpty() -> {
-                ManagementErrorState(message = error, onRetry = actions.onRefreshTab)
+            state.announcementsError != null && state.announcements.isEmpty() -> {
+                ManagementErrorState(message = state.announcementsError, onRetry = actions.onRefreshTab)
             }
-            announcements.isEmpty() -> {
+            state.announcements.isEmpty() -> {
                 ManagementEmptyState(
                     title = "No announcements",
-                    subtitle = "Create an announcement for Hikaru users.",
+                    subtitle = "Tap + New to publish an announcement across every anime.",
+                )
+            }
+            filteredAnnouncements.isEmpty() -> {
+                ManagementEmptyState(
+                    title = "No matching announcements",
+                    subtitle = "Try another keyword or status filter.",
                 )
             }
             else -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(horizontal = OUTER_PAD_H, vertical = OUTER_PAD_V),
+                    verticalArrangement = Arrangement.spacedBy(LIST_GAP),
                 ) {
-                    items(announcements, key = { it.id }) { item ->
+                    items(filteredAnnouncements, key = { it.id }) { item ->
                         AnnouncementCard(
                             item = item,
-                            canPublishOrDelete = actorRole.canPublishOrDeleteAnnouncements,
-                            enabled = !isSubmitting,
+                            canPublishOrDelete = state.role.canPublishOrDeleteAnnouncements,
+                            enabled = !state.isSubmittingAction,
                             onEdit = { actions.onLoadAnnouncementForEdit(item) },
                             onPublish = { actions.onPublishAnnouncement(item.id) },
                             onArchive = { actions.onArchiveAnnouncement(item.id) },
@@ -130,33 +190,34 @@ internal fun ManagementAnnouncementsTab(
         }
     }
 
-    if (showCreateDialog) {
+    if (state.showCreateAnnouncementDialog) {
         AnnouncementEditorDialog(
             existing = null,
-            canPublish = actorRole.canPublishOrDeleteAnnouncements,
-            onSave = { draft ->
-                actions.onCreateAnnouncement(draft)
-                showCreateDialog = false
-            },
-            onDismiss = { showCreateDialog = false },
+            canPublish = state.role.canPublishOrDeleteAnnouncements,
+            isSubmitting = state.isSubmittingAction,
+            errorMessage = state.announcementDialogError,
+            onSave = actions.onCreateAnnouncement,
+            onDismiss = actions.onDismissCreateAnnouncement,
         )
     }
 
-    editingDetail?.let { detail ->
+    state.editingAnnouncementDetail?.let { detail ->
         AnnouncementEditorDialog(
             existing = detail,
             canPublish = false,
+            isSubmitting = state.isSubmittingAction,
+            errorMessage = state.announcementDialogError,
             onSave = { draft -> actions.onUpdateAnnouncement(detail.id, draft) },
             onDismiss = actions.onDismissAnnouncementEditor,
         )
     }
 
-    analytics?.let { data ->
+    state.selectedAnalytics?.let { data ->
         AlertDialog(
             onDismissRequest = actions.onDismissAnalytics,
             title = { Text("Announcement Analytics") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(TINY_GAP)) {
                     Text(data.title, style = MaterialTheme.typography.titleSmall)
                     Text("Views: ${data.viewCount}", style = MaterialTheme.typography.bodyMedium)
                     Text("Marked Read: ${data.readCount}", style = MaterialTheme.typography.bodyMedium)
@@ -194,7 +255,7 @@ internal fun ManagementAnnouncementsTab(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-@Suppress("LongParameterList")
+@Suppress("LongParameterList", "LongMethod")
 private fun AnnouncementCard(
     item: CommentAnnouncement,
     canPublishOrDelete: Boolean,
@@ -205,14 +266,16 @@ private fun AnnouncementCard(
     onAnalytics: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val publishedLabel = CommentTimestampFormatter.formatCommentTimestamp(item.publishedAt)
+    val isPublished = item.status.equals("published", ignoreCase = true)
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(CARD_CORNER),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(CARD_PAD),
+            verticalArrangement = Arrangement.spacedBy(ITEM_GAP),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -226,38 +289,47 @@ private fun AnnouncementCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                ) {
-                    Text(
-                        text = item.status.uppercase(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
+                Spacer(modifier = Modifier.size(ITEM_GAP))
+                ManagementStatusBadge(
+                    text = item.status.uppercase(),
+                    isPrimary = isPublished,
+                )
+            }
+            if (item.shortDescription.isNotBlank()) {
+                Text(
+                    text = item.shortDescription,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = MAX_DESC_LINES,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(TINY_GAP),
+                verticalArrangement = Arrangement.spacedBy(TINY_GAP),
+            ) {
+                ManagementStatusBadge(text = item.category.uppercase())
+                if (item.pinned) ManagementStatusBadge(text = "PINNED", isPrimary = true)
+                if (item.featured) ManagementStatusBadge(text = "FEATURED", isPrimary = true)
+            }
+            val metaParts = buildList {
+                if (item.priority > 0) add("Priority ${item.priority}")
+                add("${item.viewCount} views")
+                if (publishedLabel.isNotBlank()) add(publishedLabel)
             }
             Text(
-                text = item.shortDescription,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "${item.category.uppercase()} · Priority ${item.priority} · ${item.viewCount} views",
+                text = metaParts.joinToString(" · "),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(TINY_GAP),
+                verticalArrangement = Arrangement.spacedBy(TINY_GAP),
             ) {
                 OutlinedButton(onClick = onEdit, enabled = enabled) { Text("Edit") }
                 OutlinedButton(onClick = onAnalytics, enabled = enabled) { Text("Stats") }
                 if (canPublishOrDelete) {
-                    if (item.status != "published") {
+                    if (!isPublished) {
                         Button(onClick = onPublish, enabled = enabled) { Text("Publish") }
                     } else {
                         OutlinedButton(onClick = onArchive, enabled = enabled) { Text("Archive") }
@@ -277,106 +349,194 @@ private fun AnnouncementCard(
 private fun AnnouncementEditorDialog(
     existing: CommentAnnouncement?,
     canPublish: Boolean,
+    isSubmitting: Boolean,
+    errorMessage: String?,
     onSave: (AnnouncementDraftPayload) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var title by remember { mutableStateOf(existing?.title.orEmpty()) }
-    var shortDesc by remember { mutableStateOf(existing?.shortDescription.orEmpty()) }
-    var fullContent by remember { mutableStateOf(existing?.fullContent.orEmpty()) }
-    var category by remember { mutableStateOf(existing?.category ?: "general") }
-    var pinned by remember { mutableStateOf(existing?.pinned == true) }
-    var featured by remember { mutableStateOf(existing?.featured == true) }
-    var publishNow by remember { mutableStateOf(false) }
+    var title by remember(existing?.id) { mutableStateOf(existing?.title.orEmpty()) }
+    var shortDesc by remember(existing?.id) { mutableStateOf(existing?.shortDescription.orEmpty()) }
+    var fullContent by remember(existing?.id) { mutableStateOf(existing?.fullContent.orEmpty()) }
+    var category by remember(existing?.id) { mutableStateOf(existing?.category ?: "general") }
+    var priority by remember(existing?.id) { mutableIntStateOf(existing?.priority ?: PRIORITY_NORMAL) }
+    var pinned by remember(existing?.id) { mutableStateOf(existing?.pinned == true) }
+    var featured by remember(existing?.id) { mutableStateOf(existing?.featured == true) }
+    var publishNow by remember(existing?.id, canPublish) { mutableStateOf(existing == null && canPublish) }
 
-    val canSubmit = title.isNotBlank() && shortDesc.isNotBlank() && fullContent.isNotBlank()
+    val hasRequiredFields = title.isNotBlank() && shortDesc.isNotBlank() && fullContent.isNotBlank()
+    val canSubmit = !isSubmitting && hasRequiredFields
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (existing == null) "New Announcement" else "Edit Announcement") },
-        text = {
+    Dialog(
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .managementDialogBounds()
+                .heightIn(max = DIALOG_MAX_HEIGHT)
+                .imePadding(),
+            shape = RoundedCornerShape(DIALOG_CORNER),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = TINY_GAP,
+        ) {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(DIALOG_PAD),
+                verticalArrangement = Arrangement.spacedBy(LIST_GAP),
             ) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Title") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                Text(
+                    text = if (existing == null) "New Announcement" else "Edit Announcement",
+                    style = MaterialTheme.typography.titleLarge,
                 )
-                OutlinedTextField(
-                    value = shortDesc,
-                    onValueChange = { shortDesc = it },
-                    label = { Text("Short summary") },
-                    maxLines = 2,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = fullContent,
-                    onValueChange = { fullContent = it },
-                    label = { Text("Full content (Markdown)") },
-                    minLines = 3,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(ITEM_GAP),
                 ) {
-                    ANNOUNCEMENT_CATEGORIES.forEach { cat ->
-                        FilterChip(
-                            selected = category == cat,
-                            onClick = { category = cat },
-                            label = { Text(cat) },
-                        )
+                    ManagementDialogErrorBanner(message = errorMessage)
+                    OutlinedTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        label = { Text("Title") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = shortDesc,
+                        onValueChange = { shortDesc = it },
+                        label = { Text("Short summary") },
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = fullContent,
+                        onValueChange = { fullContent = it },
+                        label = { Text("Full content (Markdown)") },
+                        minLines = CONTENT_MIN_LINES,
+                        maxLines = CONTENT_MAX_LINES,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = "Category",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(TINY_GAP),
+                        verticalArrangement = Arrangement.spacedBy(TINY_GAP / 2),
+                    ) {
+                        ANNOUNCEMENT_CATEGORIES.forEach { cat ->
+                            FilterChip(
+                                selected = category == cat,
+                                onClick = { category = cat },
+                                label = { Text(cat.replaceFirstChar(Char::uppercase)) },
+                            )
+                        }
                     }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().clickable { pinned = !pinned },
-                ) {
-                    Checkbox(checked = pinned, onCheckedChange = { pinned = it })
-                    Text("Pin announcement")
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth().clickable { featured = !featured },
-                ) {
-                    Checkbox(checked = featured, onCheckedChange = { featured = it })
-                    Text("Featured")
-                }
-                if (existing == null && canPublish) {
+                    Text(
+                        text = "Priority",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(TINY_GAP),
+                        verticalArrangement = Arrangement.spacedBy(TINY_GAP / 2),
+                    ) {
+                        PRIORITY_OPTIONS.forEach { (value, label) ->
+                            FilterChip(
+                                selected = priority == value,
+                                onClick = { priority = value },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().clickable { publishNow = !publishNow },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { pinned = !pinned },
                     ) {
-                        Checkbox(checked = publishNow, onCheckedChange = { publishNow = it })
-                        Text("Publish immediately")
+                        Checkbox(checked = pinned, onCheckedChange = { pinned = it })
+                        Text("Pin announcement", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { featured = !featured },
+                    ) {
+                        Checkbox(checked = featured, onCheckedChange = { featured = it })
+                        Text("Featured", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (existing == null && canPublish) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { publishNow = !publishNow }
+                                .padding(horizontal = TINY_GAP / 2),
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Publish immediately",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                )
+                                Text(
+                                    text = "Shows across all anime comments right away",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(checked = publishNow, onCheckedChange = { publishNow = it })
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        enabled = !isSubmitting,
+                    ) {
+                        Text("Cancel")
+                    }
+                    Spacer(modifier = Modifier.size(ITEM_GAP))
+                    Button(
+                        enabled = canSubmit,
+                        onClick = {
+                            onSave(
+                                AnnouncementDraftPayload(
+                                    title = title,
+                                    shortDescription = shortDesc,
+                                    fullContent = fullContent,
+                                    category = category,
+                                    priority = priority,
+                                    pinned = pinned,
+                                    featured = featured,
+                                    publishImmediately = publishNow,
+                                ),
+                            )
+                        },
+                    ) {
+                        if (isSubmitting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(BUTTON_PROGRESS_SIZE),
+                                strokeWidth = BUTTON_PROGRESS_STROKE,
+                            )
+                        } else {
+                            Text(if (existing == null) "Save" else "Update")
+                        }
                     }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                enabled = canSubmit,
-                onClick = {
-                    onSave(
-                        AnnouncementDraftPayload(
-                            title = title,
-                            shortDescription = shortDesc,
-                            fullContent = fullContent,
-                            category = category,
-                            pinned = pinned,
-                            featured = featured,
-                            publishImmediately = publishNow,
-                        ),
-                    )
-                },
-            ) {
-                Text(if (existing == null) "Save" else "Update")
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
+        }
+    }
 }

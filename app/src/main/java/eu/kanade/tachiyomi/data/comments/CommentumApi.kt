@@ -111,7 +111,7 @@ data class UserListQuery(
  *
  * Security invariants:
  * - Zero Supabase service-role keys or privileged static secrets.
- * - All authenticated operations transmit the user's verified OAuth token (AniList/MAL/Simkl).
+ * - All authenticated operations transmit the user's verified AniList OAuth token.
  * - Public media comment reads work without authentication.
  */
 @Suppress("TooManyFunctions")
@@ -335,6 +335,21 @@ class CommentumApi(
             reason?.trim()?.takeIf { it.isNotEmpty() }?.let { put("reason", JsonPrimitive(it)) }
         }
         postJson("$baseUrl/moderation", JsonObject(payload))
+    }
+
+    suspend fun getModerationQueue(
+        session: CommentumOAuthSession,
+        identity: CommentumIdentity?,
+    ): List<CommentItem> = withIOContext {
+        val payload = JsonObject(
+            mapOf(
+                "action" to JsonPrimitive("get_queue"),
+                "client_type" to JsonPrimitive(session.provider.apiValue),
+                "access_token" to JsonPrimitive(session.accessToken),
+            ),
+        )
+        val body = postJson("$baseUrl/moderation", payload)
+        CommentumApiParser.parseModerationQueueComments(body, json, identity)
     }
 
     suspend fun unwarnUser(
@@ -598,6 +613,72 @@ class CommentumApi(
 
     // region Announcements & Dashboard Staff (/announcements)
 
+    suspend fun getPublishedAnnouncements(
+        session: CommentumOAuthSession?,
+        limit: Int = PUBLIC_ANNOUNCEMENTS_LIMIT,
+    ): List<CommentAnnouncement> = withIOContext {
+        val urlBuilder = "$baseUrl/announcements".toHttpUrl().newBuilder()
+            .addQueryParameter("app_id", HIKARU_APP_ID)
+            .addQueryParameter("status", "published")
+            .addQueryParameter("include_read", "true")
+            .addQueryParameter("limit", limit.coerceIn(1, ANNOUNCEMENTS_PAGE_LIMIT).toString())
+        val reqBuilder = Request.Builder().url(urlBuilder.build()).get()
+        if (session != null) {
+            reqBuilder
+                .header("x-client-type", session.provider.apiValue)
+                .header("x-access-token", session.accessToken)
+        }
+        val body = executeWithGuards(reqBuilder.build())
+        CommentumApiParser.parseAnnouncements(body, json, fallbackStatus = "published")
+    }
+
+    suspend fun getPublicAnnouncementDetail(
+        session: CommentumOAuthSession?,
+        announcementId: Long,
+    ): CommentAnnouncement? = withIOContext {
+        val url = "$baseUrl/announcements/$announcementId".toHttpUrl().newBuilder()
+            .addQueryParameter("app_id", HIKARU_APP_ID)
+            .build()
+        val reqBuilder = Request.Builder().url(url).get()
+        if (session != null) {
+            reqBuilder
+                .header("x-client-type", session.provider.apiValue)
+                .header("x-access-token", session.accessToken)
+        }
+        val body = executeWithGuards(reqBuilder.build())
+        CommentumApiParser.parseAnnouncementEnvelope(body, json)
+    }
+
+    suspend fun markAnnouncementViewed(
+        session: CommentumOAuthSession?,
+        identity: CommentumIdentity?,
+        announcementId: Long,
+    ) = withIOContext {
+        val bodyMap = buildMap<String, JsonElement> {
+            put("app_id", JsonPrimitive(HIKARU_APP_ID))
+            if (session != null && identity != null && identity.userId.isNotBlank()) {
+                put("client_type", JsonPrimitive(session.provider.apiValue))
+                put("access_token", JsonPrimitive(session.accessToken))
+                put("user_id", JsonPrimitive(identity.userId))
+            }
+        }
+        postJson("$baseUrl/announcements/$announcementId/view", JsonObject(bodyMap))
+    }
+
+    suspend fun markAnnouncementRead(
+        session: CommentumOAuthSession,
+        announcementId: Long,
+    ) = withIOContext {
+        val payload = JsonObject(
+            mapOf(
+                "app_id" to JsonPrimitive(HIKARU_APP_ID),
+                "client_type" to JsonPrimitive(session.provider.apiValue),
+                "access_token" to JsonPrimitive(session.accessToken),
+            ),
+        )
+        postJson("$baseUrl/announcements/$announcementId/read", payload)
+    }
+
     suspend fun listAnnouncements(
         session: CommentumOAuthSession,
         status: String = "all",
@@ -605,6 +686,7 @@ class CommentumApi(
         val url = "$baseUrl/announcements".toHttpUrl().newBuilder()
             .addQueryParameter("app_id", HIKARU_APP_ID)
             .addQueryParameter("status", status)
+            .addQueryParameter("include_read", "true")
             .addQueryParameter("limit", ANNOUNCEMENTS_PAGE_LIMIT.toString())
             .build()
         val request = Request.Builder()
@@ -614,7 +696,7 @@ class CommentumApi(
             .get()
             .build()
         val body = executeWithGuards(request)
-        CommentumApiParser.parseAnnouncements(body, json)
+        CommentumApiParser.parseAnnouncements(body, json, fallbackStatus = status)
     }
 
     suspend fun getAnnouncementDetail(
@@ -855,6 +937,7 @@ class CommentumApi(
         private const val MAX_PAGE_LIMIT = 50
         private const val MAX_USER_LIST_LIMIT = 100
         private const val ANNOUNCEMENTS_PAGE_LIMIT = 50
+        private const val PUBLIC_ANNOUNCEMENTS_LIMIT = 25
         private const val MILLIS_PER_SECOND = 1000L
         private const val DEFAULT_RETRY_AFTER_SECONDS = 15L
         private const val MIN_RETRY_AFTER_SECONDS = 1L

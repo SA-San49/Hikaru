@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -48,7 +49,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -67,6 +67,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -84,7 +85,13 @@ import kotlinx.collections.immutable.ImmutableList
 import kotlin.coroutines.cancellation.CancellationException
 
 // ANZ -->
-private const val SEARCH_BAR_MAX_LINES = 3
+private const val SEARCH_BAR_MAX_LINES = 4
+private val PILL_SEARCH_CORNER = 28.dp
+private val PILL_SEARCH_MIN_HEIGHT = 44.dp
+private val PILL_SEARCH_PADDING_H = 14.dp
+private val PILL_SEARCH_PADDING_V = 10.dp
+private val PILL_SEARCH_SPACING = 8.dp
+private val PILL_SEARCH_ICON_SIZE = 18.dp
 private const val FILTER_BACKDROP_ALPHA = 0.62f
 private const val FILTER_DIALOG_WIDTH_FRACTION = 0.92f
 private val FILTER_DIALOG_MAX_WIDTH = 440.dp
@@ -140,9 +147,9 @@ fun CommentAnilistAuthCard(
         )
         Text(
             text = if (hasAnilistToken) {
-                "Comments are hosted on Commentum and use your AniList, MyAnimeList, or Simkl account for verified identity."
+                "Comments are hosted on Commentum and require your AniList account for verified identity."
             } else {
-                "Sign in with AniList, MyAnimeList, or Simkl to post, vote, report, or moderate comments."
+                "Sign in with AniList first, accept the community rules, and join the discussion."
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -279,7 +286,8 @@ fun CommentFilterDialog(
     val hasQueryChanges = episodeQuery.isNotEmpty() || searchQuery.isNotBlank()
     val hasChangesToReset = selectedSort != CommentSort.NEWEST ||
         selectedEpisodes.isNotEmpty() ||
-        hasQueryChanges
+        hasQueryChanges ||
+        !blurProfanity
 
     Box(
         modifier = modifier
@@ -336,6 +344,7 @@ fun CommentFilterDialog(
                                 selectedEpisodes.clear()
                                 episodeQuery = ""
                                 searchQuery = ""
+                                blurProfanity = true
                             },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         ) {
@@ -435,35 +444,12 @@ fun CommentFilterDialog(
                         }
 
                         if (episodeOptions.isNotEmpty()) {
-                            OutlinedTextField(
+                            PillSearchInput(
                                 value = episodeQuery,
-                                onValueChange = { updated ->
-                                    val hasNewline = updated.contains('\n')
-                                    episodeQuery = updated.replace("\n", "")
-                                    if (hasNewline) keyboardController?.hide()
-                                },
-                                singleLine = false,
-                                minLines = 1,
-                                maxLines = SEARCH_BAR_MAX_LINES,
-                                placeholder = {
-                                    Text(
-                                        text = "Filter episode number or title",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                },
-                                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                                trailingIcon = {
-                                    if (episodeQuery.isNotEmpty()) {
-                                        IconButton(onClick = { episodeQuery = "" }) {
-                                            Icon(Icons.Outlined.Close, contentDescription = "Clear episode search")
-                                        }
-                                    }
-                                },
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                                keyboardActions = KeyboardActions(onDone = { keyboardController?.hide() }),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                                onValueChange = { episodeQuery = it },
+                                placeholder = "Episode # or title…",
+                                onSubmit = { keyboardController?.hide() },
+                                clearDescription = "Clear episode search",
                             )
 
                             Box(
@@ -538,35 +524,12 @@ fun CommentFilterDialog(
                         color = MaterialTheme.colorScheme.primary,
                     )
 
-                    OutlinedTextField(
+                    PillSearchInput(
                         value = searchQuery,
-                        onValueChange = { updated ->
-                            val hasNewline = updated.contains('\n')
-                            searchQuery = updated.replace("\n", "")
-                            if (hasNewline) keyboardController?.hide()
-                        },
-                        singleLine = false,
-                        minLines = 1,
-                        maxLines = SEARCH_BAR_MAX_LINES,
-                        placeholder = {
-                            Text(
-                                text = "Keyword or @username",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(Icons.Outlined.Close, contentDescription = "Clear search")
-                                }
-                            }
-                        },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { keyboardController?.hide() }),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                        onValueChange = { searchQuery = it },
+                        placeholder = "Keyword or @username…",
+                        onSubmit = { keyboardController?.hide() },
+                        clearDescription = "Clear search",
                     )
 
                     HorizontalDivider()
@@ -681,38 +644,14 @@ fun CommentMediaPickerDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OutlinedTextField(
+                    PillSearchInput(
                         value = query,
-                        onValueChange = { updated ->
-                            if (updated.contains('\n')) {
-                                query = updated.replace("\n", " ").replace("\n", "")
-                                triggerSearch()
-                            } else {
-                                query = updated
-                            }
-                        },
-                        singleLine = false,
-                        minLines = 1,
-                        maxLines = SEARCH_BAR_MAX_LINES,
-                        modifier = Modifier
-                            .weight(1f)
-                            .animateContentSize(),
-                        placeholder = {
-                            Text(
-                                text = "Search AniList title",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        trailingIcon = {
-                            if (query.isNotEmpty()) {
-                                IconButton(onClick = { query = "" }) {
-                                    Icon(Icons.Outlined.Close, contentDescription = "Clear search")
-                                }
-                            }
-                        },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { triggerSearch() }),
+                        onValueChange = { query = it },
+                        placeholder = "Search AniList title…",
+                        onSubmit = triggerSearch,
+                        imeAction = ImeAction.Search,
+                        clearDescription = "Clear search",
+                        modifier = Modifier.weight(1f),
                     )
                     Button(
                         enabled = !isSearching && query.isNotBlank(),
@@ -1302,4 +1241,87 @@ fun CommentReportDialog(
             }
         },
     )
+}
+
+@Composable
+@Suppress("LongMethod")
+private fun PillSearchInput(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    onSubmit: () -> Unit,
+    clearDescription: String,
+    modifier: Modifier = Modifier,
+    imeAction: ImeAction = ImeAction.Done,
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = PILL_SEARCH_MIN_HEIGHT)
+            .animateContentSize(),
+        shape = RoundedCornerShape(PILL_SEARCH_CORNER),
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = PILL_SEARCH_PADDING_H, vertical = PILL_SEARCH_PADDING_V),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(PILL_SEARCH_SPACING),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(PILL_SEARCH_ICON_SIZE),
+            )
+            Box(modifier = Modifier.weight(1f)) {
+                BasicTextField(
+                    value = value,
+                    onValueChange = { updated ->
+                        val hasNewline = updated.contains('\n')
+                        val cleaned = updated.replace("\n", "")
+                        onValueChange(cleaned)
+                        if (hasNewline) onSubmit()
+                    },
+                    singleLine = false,
+                    minLines = 1,
+                    maxLines = SEARCH_BAR_MAX_LINES,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    keyboardOptions = KeyboardOptions(imeAction = imeAction),
+                    keyboardActions = KeyboardActions(
+                        onDone = { onSubmit() },
+                        onSearch = { onSubmit() },
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                    decorationBox = { innerTextField ->
+                        if (value.isEmpty()) {
+                            Text(
+                                text = placeholder,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        innerTextField()
+                    },
+                )
+            }
+            if (value.isNotEmpty()) {
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = clearDescription,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(PILL_SEARCH_ICON_SIZE)
+                        .clip(RoundedCornerShape(PILL_SEARCH_CORNER))
+                        .clickable { onValueChange("") },
+                )
+            }
+        }
+    }
 }

@@ -4,6 +4,7 @@ import eu.kanade.tachiyomi.data.comments.model.CommentAttachment
 import eu.kanade.tachiyomi.data.comments.model.CommentItem
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
 import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
+import eu.kanade.tachiyomi.data.comments.model.CommentumIdentity
 import eu.kanade.tachiyomi.data.comments.model.VoteResult
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
@@ -268,4 +269,30 @@ internal object CommentThreadMutations {
             else -> thread
         }
     }.toImmutableList()
+
+    fun reconcileIdentityVotes(
+        threads: ImmutableList<CommentThreadUi>,
+        identity: CommentumIdentity?,
+    ): ImmutableList<CommentThreadUi> {
+        if (identity == null) return threads
+        return threads.map { thread ->
+            val updatedParent = thread.comment.copy(
+                userVoteType = CommentItem.resolveUserVote(
+                    userVotes = thread.comment.userVotes,
+                    commentClientType = thread.comment.clientType,
+                    identity = identity,
+                ),
+            )
+            val updatedReplies = thread.replies.map { reply ->
+                reply.copy(
+                    userVoteType = CommentItem.resolveUserVote(
+                        userVotes = reply.userVotes,
+                        commentClientType = reply.clientType,
+                        identity = identity,
+                    ),
+                )
+            }.toImmutableList()
+            thread.copy(comment = updatedParent, replies = updatedReplies)
+        }.toImmutableList()
+    }
 }

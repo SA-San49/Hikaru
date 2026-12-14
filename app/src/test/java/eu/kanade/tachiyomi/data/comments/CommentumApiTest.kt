@@ -21,6 +21,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -226,6 +227,65 @@ class CommentumApiTest {
         assertEquals("999", identity.userId)
         assertEquals("AppLead", identity.username)
         assertNotNull(identity.sessionFingerprint)
+    }
+
+    @Test
+    fun `parseUserHistory extracts comment items from history array and separates moderation actions`() {
+        val raw = """{
+            "user": {
+                "user_id": "42",
+                "client_type": "anilist",
+                "username": "SanUser",
+                "banned": false,
+                "muted": true,
+                "comment_count": 2
+            },
+            "history": [
+                {
+                    "id": 901,
+                    "action": "comment",
+                    "content": "Peak episode!",
+                    "media_id": "21",
+                    "created_at": "2026-12-14T10:00:00Z"
+                },
+                {
+                    "id": 902,
+                    "action": "mute",
+                    "reason": "Spamming",
+                    "moderator_username": "AdminOne",
+                    "created_at": "2026-12-14T11:00:00Z"
+                }
+            ]
+        }"""
+        val parsed = CommentumApiParser.parseUserHistory(raw, json, testIdentity)
+        assertEquals("42", parsed.user.userId)
+        assertTrue(parsed.user.muted)
+        assertFalse(parsed.user.banned)
+        assertEquals(1, parsed.recentComments.size)
+        assertEquals(901L, parsed.recentComments.single().commentId)
+        assertEquals("Peak episode!", parsed.recentComments.single().content)
+        assertEquals("SanUser", parsed.recentComments.single().username)
+        assertEquals(1, parsed.actions.size)
+        assertEquals("mute", parsed.actions.single().action)
+        assertEquals("Spamming", parsed.actions.single().reason)
+    }
+
+    @Test
+    fun `parseProfileIntoIdentity keeps higher verified role from getRole`() {
+        val raw = """{
+            "success": true,
+            "user": {
+                "user_id": "1001",
+                "username": "Tester",
+                "role": "moderator",
+                "muted": true,
+                "shadow_banned": false
+            }
+        }"""
+        val merged = CommentumApiParser.parseProfileIntoIdentity(raw, json, testIdentity)
+        assertEquals(CommentumRole.OWNER, merged.role)
+        assertTrue(merged.isMuted)
+        assertFalse(merged.isShadowBanned)
     }
 
     private fun createApi(handler: (Request) -> Response): CommentumApi {

@@ -14,7 +14,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AdminPanelSettings
+import androidx.compose.material.icons.outlined.Badge
+import androidx.compose.material.icons.outlined.Campaign
+import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.ManageAccounts
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -23,8 +27,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.PrimaryScrollableTabRow
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -46,11 +51,28 @@ import eu.kanade.tachiyomi.data.comments.StaffCreatePayload
 import eu.kanade.tachiyomi.data.comments.StaffUpdatePayload
 import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
 import eu.kanade.tachiyomi.data.comments.model.CommentModerationUser
+import eu.kanade.tachiyomi.data.comments.model.CommentStaffMember
 import eu.kanade.tachiyomi.data.comments.model.CommentumIdentity
 import eu.kanade.tachiyomi.data.comments.model.CommentumRole
 import eu.kanade.tachiyomi.ui.comments.CommunityManagementState
 import eu.kanade.tachiyomi.ui.comments.ManagementTab
 import eu.kanade.tachiyomi.ui.comments.UserDirectoryFilter
+
+private val BANNER_CORNER = 14.dp
+private val ROLE_BADGE_CORNER = 8.dp
+private val BANNER_PAD_H = 16.dp
+private val BANNER_PAD_V = 8.dp
+private val BANNER_INNER_H = 14.dp
+private val BANNER_INNER_V = 10.dp
+private val BANNER_ICON_SIZE = 22.dp
+private val TAB_ICON_SIZE = 18.dp
+private val DENIED_ICON_SIZE = 44.dp
+private val SPACING_LARGE = 24.dp
+private val SPACING_MEDIUM = 12.dp
+private val SPACING_SMALL = 10.dp
+private val SPACING_TINY = 6.dp
+private val PROGRESS_HEIGHT = 2.dp
+private val REPORT_BADGE_CAP = 99
 
 @Immutable
 data class CommunityManagementActions(
@@ -59,7 +81,8 @@ data class CommunityManagementActions(
     val onRefreshTab: () -> Unit,
     val onSelectTab: (ManagementTab) -> Unit,
     val onClearStatus: () -> Unit,
-    val onResolveReport: (Long, String, Boolean, String?) -> Unit,
+    val onReportSearchChange: (String) -> Unit,
+    val onResolveReport: (commentId: Long, resolution: String, deleteComment: Boolean, reviewNotes: String?) -> Unit,
     val onSelectUserFilter: (UserDirectoryFilter) -> Unit,
     val onSearchUsers: (String) -> Unit,
     val onInspectUserHistory: (CommentModerationUser) -> Unit,
@@ -72,7 +95,12 @@ data class CommunityManagementActions(
     val onUnbanUser: (CommentModerationUser, String) -> Unit,
     val onChangeUserRole: (CommentModerationUser, CommentumRole, String?) -> Unit,
     val onDeleteUserComment: (Long, CommentModerationUser) -> Unit,
+    val onDeleteFlaggedComment: (Long) -> Unit,
+    val onRefreshModerationQueue: () -> Unit,
+    val onAnnouncementSearchChange: (String) -> Unit,
     val onSelectAnnouncementStatus: (String) -> Unit,
+    val onOpenCreateAnnouncement: () -> Unit,
+    val onDismissCreateAnnouncement: () -> Unit,
     val onCreateAnnouncement: (AnnouncementDraftPayload) -> Unit,
     val onLoadAnnouncementForEdit: (CommentAnnouncement) -> Unit,
     val onDismissAnnouncementEditor: () -> Unit,
@@ -82,6 +110,11 @@ data class CommunityManagementActions(
     val onDeleteAnnouncement: (Long) -> Unit,
     val onViewAnnouncementAnalytics: (Long) -> Unit,
     val onDismissAnalytics: () -> Unit,
+    val onStaffSearchChange: (String) -> Unit,
+    val onOpenCreateStaff: () -> Unit,
+    val onDismissCreateStaff: () -> Unit,
+    val onOpenEditStaff: (CommentStaffMember) -> Unit,
+    val onDismissEditStaff: () -> Unit,
     val onCreateStaff: (StaffCreatePayload) -> Unit,
     val onUpdateStaff: (Long, StaffUpdatePayload) -> Unit,
     val onDeleteStaff: (Long) -> Unit,
@@ -89,6 +122,7 @@ data class CommunityManagementActions(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+@Suppress("LongMethod")
 fun CommunityManagementScreenContent(
     state: CommunityManagementState,
     actions: CommunityManagementActions,
@@ -103,7 +137,14 @@ fun CommunityManagementScreenContent(
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    shape = RoundedCornerShape(SPACING_MEDIUM),
+                )
+            }
+        },
         topBar = {
             TopAppBar(
                 title = {
@@ -138,7 +179,11 @@ fun CommunityManagementScreenContent(
                 .padding(contentPadding),
         ) {
             if (state.isSubmittingAction) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(PROGRESS_HEIGHT),
+                )
             }
             when {
                 state.isVerifyingRole -> {
@@ -148,11 +193,11 @@ fun CommunityManagementScreenContent(
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(SPACING_MEDIUM),
                         ) {
                             CircularProgressIndicator()
                             Text(
-                                text = "Verifying account role with Commentum...",
+                                text = "Verifying account role with Commentum…",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -169,62 +214,62 @@ fun CommunityManagementScreenContent(
                     VerifiedStaffBanner(identity = state.identity)
                     if (state.visibleTabs.isNotEmpty()) {
                         val selectedIndex = state.visibleTabs.indexOf(state.selectedTab).coerceAtLeast(0)
-                        PrimaryScrollableTabRow(
-                            selectedTabIndex = selectedIndex,
-                            edgePadding = 16.dp,
-                        ) {
+                        PrimaryTabRow(selectedTabIndex = selectedIndex) {
                             state.visibleTabs.forEach { tab ->
+                                val icon = when (tab) {
+                                    ManagementTab.REPORTS -> Icons.Outlined.Flag
+                                    ManagementTab.USERS -> Icons.Outlined.ManageAccounts
+                                    ManagementTab.ANNOUNCEMENTS -> Icons.Outlined.Campaign
+                                    ManagementTab.STAFF -> Icons.Outlined.Badge
+                                }
+                                val title = if (tab == ManagementTab.REPORTS && state.reports.isNotEmpty()) {
+                                    val countText = if (state.reports.size > REPORT_BADGE_CAP) {
+                                        "$REPORT_BADGE_CAP+"
+                                    } else {
+                                        state.reports.size.toString()
+                                    }
+                                    "${tab.label} ($countText)"
+                                } else {
+                                    tab.label
+                                }
                                 Tab(
                                     selected = tab == state.selectedTab,
                                     onClick = { actions.onSelectTab(tab) },
-                                    text = { Text(tab.label, maxLines = 1) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = tab.label,
+                                            modifier = Modifier.size(TAB_ICON_SIZE),
+                                        )
+                                    },
+                                    text = {
+                                        Text(
+                                            text = title,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
                                 )
                             }
                         }
                     }
                     when (state.selectedTab) {
                         ManagementTab.REPORTS -> ManagementReportsTab(
-                            reports = state.reports,
-                            isLoading = state.isLoadingReports,
-                            error = state.reportsError,
-                            isSubmitting = state.isSubmittingAction,
-                            onRefresh = actions.onRefreshTab,
-                            onResolveReport = actions.onResolveReport,
+                            state = state,
+                            actions = actions,
                         )
                         ManagementTab.USERS -> ManagementUsersTab(
-                            actorIdentity = state.identity,
-                            stats = state.userStats,
-                            users = state.users,
-                            activeFilter = state.userFilter,
-                            searchQuery = state.userSearchQuery,
-                            isLoading = state.isLoadingUsers,
-                            error = state.usersError,
-                            inspectedHistory = state.inspectedUserHistory,
-                            isLoadingHistory = state.isLoadingHistory,
-                            isSubmitting = state.isSubmittingAction,
+                            state = state,
                             actions = actions,
                         )
                         ManagementTab.ANNOUNCEMENTS -> ManagementAnnouncementsTab(
-                            actorRole = state.role,
-                            announcements = state.announcements,
-                            statusFilter = state.announcementStatusFilter,
-                            isLoading = state.isLoadingAnnouncements,
-                            error = state.announcementsError,
-                            analytics = state.selectedAnalytics,
-                            editingDetail = state.editingAnnouncementDetail,
-                            isSubmitting = state.isSubmittingAction,
+                            state = state,
                             actions = actions,
                         )
                         ManagementTab.STAFF -> ManagementStaffTab(
-                            actorRole = state.role,
-                            staff = state.staff,
-                            isLoading = state.isLoadingStaff,
-                            error = state.staffError,
-                            isSubmitting = state.isSubmittingAction,
-                            onRefresh = actions.onRefreshTab,
-                            onCreateStaff = actions.onCreateStaff,
-                            onUpdateStaff = actions.onUpdateStaff,
-                            onDeleteStaff = actions.onDeleteStaff,
+                            state = state,
+                            actions = actions,
                         )
                     }
                 }
@@ -237,23 +282,23 @@ fun CommunityManagementScreenContent(
 private fun VerifiedStaffBanner(identity: CommentumIdentity) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(BANNER_CORNER),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = BANNER_PAD_H, vertical = BANNER_PAD_V),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = BANNER_INNER_H, vertical = BANNER_INNER_V),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(SPACING_SMALL),
         ) {
             Icon(
                 imageVector = Icons.Outlined.AdminPanelSettings,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(BANNER_ICON_SIZE),
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -263,20 +308,20 @@ private fun VerifiedStaffBanner(identity: CommentumIdentity) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${identity.provider.displayName} · ID ${identity.userId}",
+                    text = "AniList · ID ${identity.userId}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer,
-                shape = RoundedCornerShape(8.dp),
+                shape = RoundedCornerShape(ROLE_BADGE_CORNER),
             ) {
                 Text(
                     text = identity.role.displayLabel.uppercase(),
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                     color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = BANNER_PAD_V, vertical = BANNER_PAD_V / 2),
                 )
             }
         }
@@ -291,18 +336,18 @@ private fun AccessDeniedPlaceholder(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp),
+            .padding(SPACING_LARGE),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(SPACING_SMALL),
         ) {
             Icon(
                 imageVector = Icons.Outlined.Lock,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(44.dp),
+                modifier = Modifier.size(DENIED_ICON_SIZE),
             )
             Text(
                 text = "Staff Access Required",
@@ -314,7 +359,7 @@ private fun AccessDeniedPlaceholder(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(SPACING_TINY))
             Button(onClick = onRetry) {
                 Text("Re-verify Role")
             }

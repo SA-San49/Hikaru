@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.comments
 
 import android.net.Uri
 import androidx.compose.runtime.Immutable
+import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
 import eu.kanade.tachiyomi.data.comments.model.CommentAttachment
 import eu.kanade.tachiyomi.data.comments.model.CommentEpisodeOption
 import eu.kanade.tachiyomi.data.comments.model.CommentFilterState
@@ -30,12 +31,11 @@ import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.anime.model.Anime
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 enum class CommentAuthStep {
     CHECKING,
-    SIGNED_OUT_BROWSING,
+    NEEDS_ANILIST_LOGIN,
     NEEDS_RULES_ACCEPTANCE,
     BANNED,
     READY,
@@ -61,6 +61,10 @@ data class CommentsUiState(
     val isCountExact: Boolean = false,
     val totalCommentCount: Int = 0,
     val loadMoreError: String? = null,
+    val announcements: ImmutableList<CommentAnnouncement> = persistentListOf(),
+    val isLoadingAnnouncements: Boolean = false,
+    val expandedAnnouncementId: Long? = null,
+    val loadingAnnouncementDetailId: Long? = null,
     val filter: CommentFilterState = CommentFilterState(),
     val episodeOptions: ImmutableList<CommentEpisodeOption> = persistentListOf(),
     val currentWatchingEpisode: Int? = null,
@@ -108,22 +112,12 @@ class CommentsSessionController(
 
     private var currentAnime: Anime? = null
     private var currentTrackItems: List<TrackItem> = emptyList()
+    private var roleJob: Job? = null
+    private var announcementsJob: Job? = null
     private var loadJob: Job? = null
     private var loadMoreJob: Job? = null
     private var hasExplicitComposerTag: Boolean = false
-    private val feedCache = ConcurrentHashMap<FeedCacheKey, FeedCacheEntry>()
     private val nextOptimisticId = AtomicLong(-1L)
-
-    private data class FeedCacheKey(
-        val mediaId: Long,
-        val sort: CommentSort,
-        val episodes: List<Int>,
-    )
-
-    private data class FeedCacheEntry(
-        val result: CommentPageFetchResult,
-        val cachedAtMs: Long,
-    )
 
     fun open(
         anime: Anime,
@@ -151,6 +145,7 @@ class CommentsSessionController(
                     editingComment = null,
                     attachments = persistentListOf(),
                     composerEpisodeTag = null,
+                    expandedAnnouncementId = null,
                     filter = it.filter.copy(
                         selectedEpisodes = persistentListOf(),
                         searchQuery = "",
@@ -191,41 +186,100 @@ class CommentsSessionController(
         }
         val activeSession = repository.activeOAuthSession()
         val currentFp = _state.value.currentIdentity?.sessionFingerprint
-        val accountChanged = activeSession?.fingerprint != currentFp
+        val accountChanged = activeSession?.fingerprint != currentFp ||
+            (activeSession != null && _state.value.authStep == CommentAuthStep.NEEDS_ANILIST_LOGIN)
         if (accountChanged) {
-            feedCache.clear()
-            evaluateSessionAndLoad(forceRoleRefresh = true, forceFeedRefresh = true)
+            evaluateSessionAndLoad(forceRoleRefresh = true)
         }
     }
 
     fun syncAuth() {
-        evaluateSessionAndLoad(forceRoleRefresh = true, forceFeedRefresh = true)
+        evaluateSessionAndLoad(forceRoleRefresh = true)
     }
 
     fun switchProvider(provider: CommentumProvider) {
-        scope.launch {
-            _state.update { it.copy(authStep = CommentAuthStep.CHECKING, authError = null) }
-            feedCache.clear()
-            val roleState = repository.switchProvider(provider)
-            applyRoleState(roleState, skipResolve = true, forceFeedRefresh = true)
-        }
+        if (provider != CommentumProvider.ANILIST) return
+        evaluateSessionAndLoad(skipResolveIfReady = true, forceRoleRefresh = true)
     }
 
     fun acceptRules() {
         prefs.markRulesAccepted()
-        val identity = _state.value.currentIdentity
-        if (identity != null && !identity.isBanned) {
-            _state.update { it.copy(authStep = CommentAuthStep.READY) }
-            resolveMediaAndLoadFirstPage()
+        if (!repository.hasAnyLoggedInProvider()) {
+            evaluateSessionAndLoad(forceRoleRefresh = true)
+            return
         }
+        val identity = _state.value.currentIdentity
+        if (identity?.isBanned == true) {
+            _state.update { it.copy(authStep = CommentAuthStep.BANNED) }
+            return
+        }
+        _state.update { it.copy(authStep = CommentAuthStep.READY) }
+        if (identity == null && roleJob?.isActive != true) {
+            launchRoleVerification(forceRoleRefresh = true)
+        }
+        loadAnnouncements()
+        resolveMediaAndLoadFirstPage()
     }
 
     fun refreshFeed() {
         evaluateSessionAndLoad(
             skipResolveIfReady = true,
             forceRoleRefresh = true,
-            forceFeedRefresh = true,
         )
+    }
+
+    fun toggleAnnouncementExpanded(announcement: CommentAnnouncement) {
+        val currentlyExpanded = _state.value.expandedAnnouncementId == announcement.id
+        if (currentlyExpanded) {
+            _state.update { it.copy(expandedAnnouncementId = null) }
+            return
+        }
+        _state.update { it.copy(expandedAnnouncementId = announcement.id) }
+        scope.launch {
+            runCatching { repository.markAnnouncementViewed(announcement.id) }
+        }
+        if (announcement.fullContent.isBlank()) {
+            _state.update { it.copy(loadingAnnouncementDetailId = announcement.id) }
+            scope.launch {
+                val detail = runCatching { repository.getPublicAnnouncementDetail(announcement.id) }
+                    .getOrNull()
+                _state.update { st ->
+                    val nextList = if (detail != null) {
+                        st.announcements.map { item ->
+                            if (item.id == announcement.id) {
+                                detail.copy(isRead = item.isRead || detail.isRead)
+                            } else {
+                                item
+                            }
+                        }.toImmutableList()
+                    } else {
+                        st.announcements
+                    }
+                    st.copy(
+                        announcements = nextList,
+                        loadingAnnouncementDetailId = if (st.loadingAnnouncementDetailId == announcement.id) {
+                            null
+                        } else {
+                            st.loadingAnnouncementDetailId
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun markAnnouncementRead(announcementId: Long) {
+        _state.update { st ->
+            st.copy(
+                announcements = st.announcements.map { item ->
+                    if (item.id == announcementId) item.copy(isRead = true) else item
+                }.toImmutableList(),
+                expandedAnnouncementId = if (st.expandedAnnouncementId == announcementId) null else st.expandedAnnouncementId,
+            )
+        }
+        scope.launch {
+            runCatching { repository.markAnnouncementRead(announcementId) }
+        }
     }
 
     fun applyFilter(sort: CommentSort, selectedEpisodes: List<Int>, blurProfanity: Boolean) {
@@ -248,7 +302,7 @@ class CommentsSessionController(
                 composerEpisodeTag = nextTag,
             )
         }
-        if (needsReload) {
+        if (needsReload && _state.value.authStep == CommentAuthStep.READY) {
             resolveMediaAndLoadFirstPage(skipResolve = true)
         }
     }
@@ -281,12 +335,13 @@ class CommentsSessionController(
                 loadMoreError = null,
             )
         }
-        resolveMediaAndLoadFirstPage(skipResolve = true, forceRefresh = true)
+        resolveMediaAndLoadFirstPage(skipResolve = true)
     }
 
     fun loadMoreComments() {
         val current = _state.value
         val media = current.resolvedMedia ?: return
+        if (current.authStep != CommentAuthStep.READY) return
         if (current.isLoadingFeed || current.isLoadingMore || !current.hasMorePages) return
         if (loadMoreJob?.isActive == true) return
         val nextPage = current.page + 1
@@ -304,11 +359,16 @@ class CommentsSessionController(
                     val newThreads = result.comments
                         .filterNot { it.isDeleted || it.commentId in existingIds }
                         .map { CommentThreadMutations.toThreadUi(it) }
-                    val hasMore = result.hasMore && newThreads.isNotEmpty()
+                    val reconciled = CommentThreadMutations.reconcileIdentityVotes(
+                        newThreads.toImmutableList(),
+                        st.currentIdentity,
+                    )
+                    val resolvedPage = maxOf(nextPage, result.lastFetchedPage)
+                    val hasMore = result.hasMore && resolvedPage < result.totalPages
                     st.copy(
                         isLoadingMore = false,
-                        threads = (st.threads + newThreads).toImmutableList(),
-                        page = nextPage,
+                        threads = (st.threads + reconciled).toImmutableList(),
+                        page = resolvedPage,
                         totalPages = maxOf(st.totalPages, result.totalPages),
                         hasMorePages = hasMore,
                         isCountExact = !hasMore && st.filter.selectedEpisodes.isEmpty(),
@@ -347,7 +407,6 @@ class CommentsSessionController(
     }
 
     fun loadMoreReplies(parentId: Long) {
-        // Commentum v2 returns the full nested replies subtree with GET /media.
         toggleReplies(parentId)
     }
 
@@ -356,7 +415,7 @@ class CommentsSessionController(
     }
 
     fun voteComment(commentId: Long, requestedVote: Int) {
-        if (!requireSignedInForInteraction("Sign in to vote on comments.")) return
+        if (!requireSignedInForInteraction("Sign in with AniList to vote on comments.")) return
         val existing = CommentThreadMutations.findComment(_state.value.threads, commentId) ?: return
         val prevVote = existing.userVoteType
         val newVote = if (prevVote == requestedVote) CommentItem.VOTE_NONE else requestedVote
@@ -370,7 +429,6 @@ class CommentsSessionController(
                 _state.update { st ->
                     st.copy(threads = CommentThreadMutations.applyServerVote(st.threads, commentId, voteResult))
                 }
-                _state.value.resolvedMedia?.mediaId?.let(::invalidateFeedCache)
             }.onFailure { err ->
                 _state.update { st ->
                     st.copy(
@@ -386,7 +444,7 @@ class CommentsSessionController(
     }
 
     fun startReply(comment: CommentItem) {
-        if (!requireSignedInForInteraction("Sign in to reply to comments.")) return
+        if (!requireSignedInForInteraction("Sign in with AniList to reply to comments.")) return
         if (comment.locked && !_state.value.isStaff) {
             _state.update { it.copy(statusMessage = "This thread is locked.") }
             return
@@ -395,7 +453,7 @@ class CommentsSessionController(
     }
 
     fun startEdit(comment: CommentItem) {
-        if (!requireSignedInForInteraction("Sign in to edit comments.")) return
+        if (!requireSignedInForInteraction("Sign in with AniList to edit comments.")) return
         _state.update { it.copy(editingComment = comment, replyingTo = null) }
     }
 
@@ -517,7 +575,7 @@ class CommentsSessionController(
 
     fun submitComment(rawText: String, bypassProfanityWarning: Boolean = false) {
         val st = _state.value
-        if (!requireSignedInForInteraction("Sign in with AniList, MAL, or Simkl to post comments.")) return
+        if (!requireSignedInForInteraction("Sign in with AniList to post comments.")) return
         val identity = st.currentIdentity ?: return
         if (identity.isBanned) {
             _state.update { it.copy(authStep = CommentAuthStep.BANNED) }
@@ -578,7 +636,6 @@ class CommentsSessionController(
                         )
                     }
                 }
-                _state.value.resolvedMedia?.mediaId?.let(::invalidateFeedCache)
             }.onFailure { err ->
                 _state.update { st ->
                     st.copy(
@@ -610,6 +667,7 @@ class CommentsSessionController(
         }
         val savedAttachments = _state.value.attachments
         val tempId = nextOptimisticId.getAndDecrement()
+        val optimisticUtcTimestamp = Instant.now().toString()
         val optimistic = CommentItem(
             commentId = tempId,
             clientType = identity.provider.apiValue,
@@ -617,7 +675,7 @@ class CommentsSessionController(
             mediaId = media.mediaId,
             parentCommentId = parentThreadId,
             content = finalContent,
-            timestamp = Instant.now().toString(),
+            timestamp = optimisticUtcTimestamp,
             tag = extractedTag,
             tags = extractedTag?.let { listOf(it.toString()) } ?: emptyList(),
             username = identity.username,
@@ -649,13 +707,17 @@ class CommentsSessionController(
                     episodeTag = extractedTag,
                 )
             }.onSuccess { created ->
-                invalidateFeedCache(media.mediaId)
+                val confirmed = if (created.timestamp.isBlank()) {
+                    created.copy(timestamp = optimisticUtcTimestamp)
+                } else {
+                    created
+                }
                 _state.update { st ->
                     st.copy(
                         threads = CommentThreadMutations.replaceOptimisticComment(
                             st.threads,
                             tempId,
-                            created,
+                            confirmed,
                         ),
                     )
                 }
@@ -683,7 +745,7 @@ class CommentsSessionController(
     }
 
     fun deleteComment(commentId: Long) {
-        if (!requireSignedInForInteraction("Sign in to delete comments.")) return
+        if (!requireSignedInForInteraction("Sign in with AniList to delete comments.")) return
         val identity = _state.value.currentIdentity ?: return
         val target = CommentThreadMutations.findComment(_state.value.threads, commentId) ?: return
         val isOwn = target.isAuthoredBy(identity)
@@ -695,7 +757,6 @@ class CommentsSessionController(
             runCatching {
                 repository.deleteComment(commentId = commentId, asModerator = !isOwn)
             }.onSuccess {
-                _state.value.resolvedMedia?.mediaId?.let(::invalidateFeedCache)
                 _state.update { st ->
                     st.copy(
                         threads = CommentThreadMutations.removeComment(st.threads, commentId),
@@ -716,7 +777,6 @@ class CommentsSessionController(
             runCatching {
                 repository.setCommentPinned(comment.commentId, nextPinned)
             }.onSuccess {
-                _state.value.resolvedMedia?.mediaId?.let(::invalidateFeedCache)
                 _state.update { st ->
                     st.copy(
                         threads = CommentThreadMutations.updatePinned(st.threads, comment.commentId, nextPinned),
@@ -736,7 +796,6 @@ class CommentsSessionController(
             runCatching {
                 repository.setThreadLocked(comment.commentId, nextLocked)
             }.onSuccess {
-                _state.value.resolvedMedia?.mediaId?.let(::invalidateFeedCache)
                 _state.update { st ->
                     st.copy(
                         threads = CommentThreadMutations.updateLocked(st.threads, comment.commentId, nextLocked),
@@ -841,7 +900,6 @@ class CommentsSessionController(
                     deleteCommentId = comment.commentId,
                 )
             }.onSuccess {
-                _state.value.resolvedMedia?.mediaId?.let(::invalidateFeedCache)
                 _state.update { st ->
                     val nextThreads = if (deleteAllComments) {
                         st.threads.filterNot {
@@ -866,7 +924,7 @@ class CommentsSessionController(
     }
 
     fun reportComment(comment: CommentItem, reason: CommentReportReason, notes: String?) {
-        if (!requireSignedInForInteraction("Sign in to report comments.")) return
+        if (!requireSignedInForInteraction("Sign in with AniList to report comments.")) return
         scope.launch {
             runCatching {
                 repository.createReport(
@@ -901,86 +959,163 @@ class CommentsSessionController(
     private fun evaluateSessionAndLoad(
         skipResolveIfReady: Boolean = false,
         forceRoleRefresh: Boolean = false,
-        forceFeedRefresh: Boolean = false,
     ) {
-        scope.launch {
-            val hasSession = repository.hasAnyLoggedInProvider()
-            if (!hasSession) {
-                repository.clearSessionState()
-                _state.update {
-                    it.copy(
-                        currentIdentity = null,
-                        availableProviders = persistentListOf(),
-                        authStep = CommentAuthStep.SIGNED_OUT_BROWSING,
-                        authError = null,
-                    )
-                }
-                resolveMediaAndLoadFirstPage(
-                    skipResolve = skipResolveIfReady,
-                    forceRefresh = forceFeedRefresh,
+        val hasAnilistSession = repository.hasAnyLoggedInProvider()
+        if (!hasAnilistSession) {
+            roleJob?.cancel()
+            announcementsJob?.cancel()
+            loadJob?.cancel()
+            loadMoreJob?.cancel()
+            repository.clearSessionState()
+            _state.update {
+                it.copy(
+                    currentIdentity = null,
+                    availableProviders = persistentListOf(),
+                    authStep = CommentAuthStep.NEEDS_ANILIST_LOGIN,
+                    authError = null,
+                    threads = persistentListOf(),
+                    announcements = persistentListOf(),
+                    isResolvingMedia = false,
+                    isLoadingFeed = false,
+                    isLoadingMore = false,
+                    isLoadingAnnouncements = false,
                 )
-                return@launch
             }
-            val roleState = repository.refreshRole(force = forceRoleRefresh)
-            applyRoleState(roleState, skipResolve = skipResolveIfReady, forceFeedRefresh = forceFeedRefresh)
+            return
+        }
+
+        if (!prefs.hasAcceptedCurrentRules()) {
+            loadJob?.cancel()
+            loadMoreJob?.cancel()
+            _state.update {
+                it.copy(
+                    authStep = CommentAuthStep.NEEDS_RULES_ACCEPTANCE,
+                    availableProviders = repository.availableProviders().toImmutableList(),
+                    authError = null,
+                    threads = persistentListOf(),
+                    isResolvingMedia = false,
+                    isLoadingFeed = false,
+                    isLoadingMore = false,
+                )
+            }
+            launchRoleVerification(forceRoleRefresh = forceRoleRefresh, loadAfterIfReady = false)
+            return
+        }
+
+        // Launch role verification, published announcements, and comment feed IN PARALLEL for fastest startup.
+        _state.update {
+            it.copy(
+                authStep = CommentAuthStep.READY,
+                availableProviders = repository.availableProviders().toImmutableList(),
+                authError = null,
+            )
+        }
+        launchRoleVerification(forceRoleRefresh = forceRoleRefresh, loadAfterIfReady = false)
+        loadAnnouncements()
+        resolveMediaAndLoadFirstPage(skipResolve = skipResolveIfReady)
+    }
+
+    private fun launchRoleVerification(
+        forceRoleRefresh: Boolean,
+        loadAfterIfReady: Boolean = true,
+    ) {
+        roleJob?.cancel()
+        roleJob = scope.launch {
+            when (val roleState = repository.refreshRole(force = forceRoleRefresh)) {
+                is CommentumRoleState.Verified -> {
+                    val identity = roleState.identity
+                    val step = when {
+                        identity.isBanned -> CommentAuthStep.BANNED
+                        !prefs.hasAcceptedCurrentRules() -> CommentAuthStep.NEEDS_RULES_ACCEPTANCE
+                        else -> CommentAuthStep.READY
+                    }
+                    _state.update { st ->
+                        st.copy(
+                            currentIdentity = identity,
+                            availableProviders = repository.availableProviders().toImmutableList(),
+                            authStep = step,
+                            authError = null,
+                            threads = if (step == CommentAuthStep.BANNED) {
+                                persistentListOf()
+                            } else {
+                                CommentThreadMutations.reconcileIdentityVotes(st.threads, identity)
+                            },
+                        )
+                    }
+                    if (step == CommentAuthStep.READY && loadAfterIfReady) {
+                        loadAnnouncements()
+                        resolveMediaAndLoadFirstPage()
+                    }
+                }
+                is CommentumRoleState.Error -> {
+                    if (roleState.isUnauthorized) {
+                        loadJob?.cancel()
+                        loadMoreJob?.cancel()
+                        _state.update {
+                            it.copy(
+                                currentIdentity = null,
+                                authStep = CommentAuthStep.NEEDS_ANILIST_LOGIN,
+                                authError = roleState.message,
+                                threads = persistentListOf(),
+                                isLoadingFeed = false,
+                                isResolvingMedia = false,
+                            )
+                        }
+                    } else {
+                        _state.update { it.copy(authError = roleState.message) }
+                    }
+                }
+                CommentumRoleState.SignedOut,
+                CommentumRoleState.Idle,
+                CommentumRoleState.Loading,
+                -> {
+                    loadJob?.cancel()
+                    loadMoreJob?.cancel()
+                    _state.update {
+                        it.copy(
+                            currentIdentity = null,
+                            authStep = CommentAuthStep.NEEDS_ANILIST_LOGIN,
+                            authError = null,
+                            threads = persistentListOf(),
+                            isLoadingFeed = false,
+                            isResolvingMedia = false,
+                        )
+                    }
+                }
+            }
         }
     }
 
-    private fun applyRoleState(
-        roleState: CommentumRoleState,
-        skipResolve: Boolean,
-        forceFeedRefresh: Boolean,
-    ) {
-        when (roleState) {
-            is CommentumRoleState.Verified -> {
-                val identity = roleState.identity
-                val step = when {
-                    identity.isBanned -> CommentAuthStep.BANNED
-                    !prefs.hasAcceptedCurrentRules() -> CommentAuthStep.NEEDS_RULES_ACCEPTANCE
-                    else -> CommentAuthStep.READY
+    private fun loadAnnouncements() {
+        announcementsJob?.cancel()
+        _state.update { it.copy(isLoadingAnnouncements = true) }
+        announcementsJob = scope.launch {
+            runCatching { repository.getPublishedAnnouncements() }
+                .onSuccess { list ->
+                    val sorted = list
+                        .filter { it.status.equals("published", ignoreCase = true) }
+                        .sortedWith(
+                            compareByDescending<CommentAnnouncement> { it.pinned }
+                                .thenByDescending { it.featured }
+                                .thenByDescending { it.priority }
+                                .thenByDescending { it.publishedAt.orEmpty() },
+                        )
+                        .toImmutableList()
+                    _state.update {
+                        it.copy(
+                            announcements = sorted,
+                            isLoadingAnnouncements = false,
+                        )
+                    }
                 }
-                _state.update {
-                    it.copy(
-                        currentIdentity = identity,
-                        availableProviders = repository.availableProviders().toImmutableList(),
-                        authStep = step,
-                        authError = null,
-                    )
+                .onFailure {
+                    _state.update { it.copy(isLoadingAnnouncements = false) }
                 }
-                if (step == CommentAuthStep.READY) {
-                    resolveMediaAndLoadFirstPage(skipResolve = skipResolve, forceRefresh = forceFeedRefresh)
-                }
-            }
-            is CommentumRoleState.Error -> {
-                // Still allow public reading even if OAuth token expired, surfacing a clear auth banner.
-                _state.update {
-                    it.copy(
-                        currentIdentity = null,
-                        authStep = CommentAuthStep.SIGNED_OUT_BROWSING,
-                        authError = roleState.message,
-                    )
-                }
-                resolveMediaAndLoadFirstPage(skipResolve = skipResolve, forceRefresh = forceFeedRefresh)
-            }
-            CommentumRoleState.SignedOut,
-            CommentumRoleState.Idle,
-            CommentumRoleState.Loading,
-            -> {
-                _state.update {
-                    it.copy(
-                        currentIdentity = null,
-                        authStep = CommentAuthStep.SIGNED_OUT_BROWSING,
-                        authError = null,
-                    )
-                }
-                resolveMediaAndLoadFirstPage(skipResolve = skipResolve, forceRefresh = forceFeedRefresh)
-            }
         }
     }
 
     private fun resolveMediaAndLoadFirstPage(
         skipResolve: Boolean = false,
-        forceRefresh: Boolean = false,
     ) {
         val anime = currentAnime ?: return
         loadJob?.cancel()
@@ -1014,41 +1149,17 @@ class CommentsSessionController(
                 }
                 return@launch
             }
-            _state.update { it.copy(isResolvingMedia = false, resolvedMedia = resolved) }
-            val activeFilter = _state.value.filter
-            val cacheKey = FeedCacheKey(resolved.mediaId, activeFilter.sort, activeFilter.selectedEpisodes)
-            val cached = if (forceRefresh) null else feedCache[cacheKey]
-            val now = System.currentTimeMillis()
-            if (cached != null && now - cached.cachedAtMs < FEED_CACHE_STALE_MS) {
-                val isFresh = now - cached.cachedAtMs < FEED_CACHE_FRESH_MS
-                _state.update {
-                    it.copy(
-                        isLoadingFeed = !isFresh,
-                        threads = cached.result.comments
-                            .filterNot { c -> c.isDeleted }
-                            .map { c -> CommentThreadMutations.toThreadUi(c) }
-                            .toImmutableList(),
-                        page = 1,
-                        totalPages = cached.result.totalPages.coerceAtLeast(1),
-                        hasMorePages = cached.result.hasMore,
-                        isCountExact = !cached.result.hasMore && activeFilter.selectedEpisodes.isEmpty(),
-                        totalCommentCount = cached.result.totalCount,
-                        feedError = null,
-                        loadMoreError = null,
-                        scrollToTopNonce = it.scrollToTopNonce + 1,
-                    )
-                }
-                if (isFresh) return@launch
-            } else {
-                _state.update {
-                    it.copy(
-                        isLoadingFeed = true,
-                        isLoadingMore = false,
-                        feedError = null,
-                        loadMoreError = null,
-                    )
-                }
+            _state.update {
+                it.copy(
+                    isResolvingMedia = false,
+                    resolvedMedia = resolved,
+                    isLoadingFeed = true,
+                    isLoadingMore = false,
+                    feedError = null,
+                    loadMoreError = null,
+                )
             }
+            val activeFilter = _state.value.filter
             runCatching {
                 feedLoader.fetchPageWithFilter(
                     mediaId = resolved.mediaId,
@@ -1056,38 +1167,32 @@ class CommentsSessionController(
                     filter = activeFilter,
                 )
             }.onSuccess { result ->
-                if (feedCache.size >= MAX_FEED_CACHE_ENTRIES) {
-                    feedCache.clear()
-                }
-                feedCache[cacheKey] = FeedCacheEntry(result = result, cachedAtMs = System.currentTimeMillis())
-                _state.update {
-                    it.copy(
+                _state.update { st ->
+                    val initialThreads = result.comments
+                        .filterNot { c -> c.isDeleted }
+                        .map { c -> CommentThreadMutations.toThreadUi(c) }
+                        .toImmutableList()
+                    val reconciled = CommentThreadMutations.reconcileIdentityVotes(
+                        initialThreads,
+                        st.currentIdentity,
+                    )
+                    val loadedPage = maxOf(1, result.lastFetchedPage)
+                    st.copy(
                         isLoadingFeed = false,
-                        threads = result.comments
-                            .filterNot { c -> c.isDeleted }
-                            .map { c -> CommentThreadMutations.toThreadUi(c) }
-                            .toImmutableList(),
-                        page = 1,
-                        totalPages = result.totalPages.coerceAtLeast(1),
-                        hasMorePages = result.hasMore,
+                        threads = reconciled,
+                        page = loadedPage,
+                        totalPages = result.totalPages.coerceAtLeast(loadedPage),
+                        hasMorePages = result.hasMore && loadedPage < result.totalPages,
                         isCountExact = !result.hasMore && activeFilter.selectedEpisodes.isEmpty(),
                         totalCommentCount = result.totalCount,
                         loadMoreError = null,
-                        scrollToTopNonce = it.scrollToTopNonce + 1,
+                        scrollToTopNonce = st.scrollToTopNonce + 1,
                     )
                 }
             }.onFailure { err ->
-                if (cached != null) {
-                    _state.update { it.copy(isLoadingFeed = false) }
-                } else {
-                    handleApiError(err)
-                }
+                handleApiError(err)
             }
         }
-    }
-
-    private fun invalidateFeedCache(mediaId: Long) {
-        feedCache.keys.removeAll { it.mediaId == mediaId }
     }
 
     private fun handleApiError(err: Throwable) {
@@ -1100,8 +1205,9 @@ class CommentsSessionController(
                         isLoadingFeed = false,
                         isLoadingMore = false,
                         currentIdentity = null,
-                        authStep = CommentAuthStep.SIGNED_OUT_BROWSING,
+                        authStep = CommentAuthStep.NEEDS_ANILIST_LOGIN,
                         authError = err.message,
+                        threads = persistentListOf(),
                     )
                 }
             }
@@ -1147,10 +1253,4 @@ class CommentsSessionController(
         source = source,
         isSticker = isSticker,
     )
-
-    companion object {
-        private const val FEED_CACHE_FRESH_MS = 30_000L
-        private const val FEED_CACHE_STALE_MS = 180_000L
-        private const val MAX_FEED_CACHE_ENTRIES = 24
-    }
 }

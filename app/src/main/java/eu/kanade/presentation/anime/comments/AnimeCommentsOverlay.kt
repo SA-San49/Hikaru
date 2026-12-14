@@ -3,6 +3,7 @@ package eu.kanade.presentation.anime.comments
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -66,6 +67,11 @@ import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.AdminPanelSettings
+import androidx.compose.material.icons.outlined.Campaign
+import androidx.compose.material.icons.outlined.Done
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -134,15 +140,16 @@ import coil3.compose.AsyncImagePainter
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import eu.kanade.tachiyomi.data.comments.CommentAuthStep
+import eu.kanade.tachiyomi.data.comments.CommentTimestampFormatter
 import eu.kanade.tachiyomi.data.comments.CommentsUiState
 import eu.kanade.tachiyomi.data.comments.GifSearchPage
 import eu.kanade.tachiyomi.data.comments.GifSearchRequest
 import eu.kanade.tachiyomi.data.comments.KlipyGifItem
+import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
 import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
 import eu.kanade.tachiyomi.data.comments.model.CommentItem
 import eu.kanade.tachiyomi.data.comments.model.CommentReportReason
-import eu.kanade.tachiyomi.data.comments.model.CommentumProvider
 import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
 import eu.kanade.tachiyomi.util.system.copyToClipboard
 import kotlinx.collections.immutable.ImmutableList
@@ -184,6 +191,30 @@ private val SEARCH_PILL_MIN_HEIGHT = 42.dp
 private val TOUCH_TARGET_MIN_HEIGHT = 48.dp
 private val MENTION_POPUP_MAX_HEIGHT = 260.dp
 private val MENTION_POPUP_TOP_MARGIN = 8.dp
+private val ANNOUNCEMENT_CARD_CORNER = 14.dp
+private val ANNOUNCEMENT_BADGE_CORNER = 6.dp
+private val ANNOUNCEMENT_DOT_SIZE = 7.dp
+private val ANNOUNCEMENT_PROGRESS_SIZE = 16.dp
+private val ANNOUNCEMENT_PROGRESS_STROKE = 2.dp
+private const val ANNOUNCEMENT_PINNED_BG_ALPHA = 0.45f
+private val SKELETON_TOP_PADDING = 12.dp
+private val SKELETON_ANNOUNCEMENT_TOP_PADDING = 6.dp
+private val ANNOUNCEMENT_SECTION_PAD_H = 16.dp
+private val ANNOUNCEMENT_SECTION_PAD_V = 8.dp
+private val ANNOUNCEMENT_SECTION_SPACING = 8.dp
+private val ANNOUNCEMENT_DIVIDER_TOP = 4.dp
+private const val ANNOUNCEMENT_DIVIDER_ALPHA = 0.4f
+private val ANNOUNCEMENT_CARD_PAD_H = 12.dp
+private val ANNOUNCEMENT_CARD_PAD_V = 10.dp
+private val ANNOUNCEMENT_CARD_SPACING = 6.dp
+private val ANNOUNCEMENT_ICON_SIZE = 16.dp
+private val ANNOUNCEMENT_BADGE_PAD_H = 6.dp
+private val ANNOUNCEMENT_BADGE_PAD_V = 2.dp
+private val ANNOUNCEMENT_PIN_ICON_SIZE = 14.dp
+private val ANNOUNCEMENT_EXPAND_ICON_SIZE = 18.dp
+private val ANNOUNCEMENT_LOADING_PAD_V = 4.dp
+private val ANNOUNCEMENT_LOADING_SPACING = 8.dp
+private val ANNOUNCEMENT_READ_GAP = 4.dp
 // ANZ <--
 
 @Immutable
@@ -191,8 +222,9 @@ data class AnimeCommentsOverlayActions(
     val onDismiss: () -> Unit,
     val onAnilistLogin: () -> Unit,
     val onSyncAuth: () -> Unit,
-    val onSwitchProvider: (CommentumProvider) -> Unit = {},
     val onOpenCommunityManagement: () -> Unit = {},
+    val onToggleAnnouncement: (CommentAnnouncement) -> Unit = {},
+    val onMarkAnnouncementRead: (Long) -> Unit = {},
     val onAcceptRules: () -> Unit,
     val onRefresh: () -> Unit,
     val onLoadMore: () -> Unit,
@@ -786,8 +818,7 @@ private fun CommentsSheetBody(
         }
     }
 
-    val isReady = uiState.authStep == CommentAuthStep.READY ||
-        uiState.authStep == CommentAuthStep.SIGNED_OUT_BROWSING
+    val isReady = uiState.authStep == CommentAuthStep.READY
     LaunchedEffect(shouldLoadMore, isReady) {
         if (shouldLoadMore && isReady && !uiState.isLoadingFeed) {
             actions.onLoadMore()
@@ -899,6 +930,12 @@ private fun CommentsSheetBody(
             ) {
                 when (uiState.authStep) {
                     CommentAuthStep.CHECKING -> CommentFeedSkeleton(modifier = Modifier.padding(top = 12.dp))
+                    CommentAuthStep.NEEDS_ANILIST_LOGIN -> CommentAnilistAuthCard(
+                        isChecking = false,
+                        hasAnilistToken = hasAnilistAccount,
+                        errorMessage = uiState.authError,
+                        onLoginOrConnect = if (hasAnilistAccount) actions.onSyncAuth else actions.onAnilistLogin,
+                    )
                     CommentAuthStep.NEEDS_RULES_ACCEPTANCE -> CommentRulesGateCard(
                         onAgree = actions.onAcceptRules,
                         onDecline = actions.onDismiss,
@@ -909,81 +946,139 @@ private fun CommentsSheetBody(
                         actionLabel = null,
                         onAction = null,
                     )
-                    CommentAuthStep.SIGNED_OUT_BROWSING,
-                    CommentAuthStep.READY,
-                    -> {
+                    CommentAuthStep.READY -> {
+                        val hasAnnouncements = uiState.announcements.isNotEmpty()
+                        val showFeedSkeletonOnly = uiState.isLoadingFeed && visibleThreads.isEmpty() && !hasAnnouncements
+                        val showMediaFailedOnly = uiState.mediaResolveFailed && !hasAnnouncements
+                        val showErrorOnly = uiState.feedError != null && visibleThreads.isEmpty() && !hasAnnouncements
+                        val showEmptyOnly = visibleThreads.isEmpty() && !hasAnnouncements && !uiState.isLoadingFeed
                         when {
-                            uiState.isLoadingFeed && visibleThreads.isEmpty() -> {
-                                CommentFeedSkeleton(modifier = Modifier.padding(top = 12.dp))
-                            }
-                            uiState.mediaResolveFailed -> StatusPlaceholder(
+                            showFeedSkeletonOnly -> CommentFeedSkeleton(modifier = Modifier.padding(top = SKELETON_TOP_PADDING))
+                            showMediaFailedOnly -> StatusPlaceholder(
                                 title = "Could not match \"$animeTitle\" on AniList",
                                 subtitle = "Pick the matching AniList title manually to load comments.",
                                 actionLabel = "Select AniList Entry",
                                 onAction = triggers.onOpenMediaPicker,
                             )
-                            uiState.feedError != null && visibleThreads.isEmpty() -> StatusPlaceholder(
+                            showErrorOnly -> StatusPlaceholder(
                                 title = "Unable to load comments",
-                                subtitle = uiState.feedError,
+                                subtitle = uiState.feedError.orEmpty(),
                                 actionLabel = "Retry",
                                 onAction = actions.onRefresh,
                             )
-                            visibleThreads.isEmpty() -> {
-                                EmptyCommentsPlaceholder(
-                                    uiState = uiState,
-                                    onLoadMore = actions.onLoadMore,
-                                    onRetryLoadMore = actions.onRetryLoadMore,
-                                    onClearSearch = { actions.onSearchQuery("") },
-                                    onResetFilters = {
-                                        actions.onApplyFilter(CommentSort.NEWEST, emptyList(), uiState.filter.blurProfanity)
-                                        actions.onSearchQuery("")
-                                    },
-                                )
-                            }
+                            showEmptyOnly -> EmptyCommentsPlaceholder(
+                                uiState = uiState,
+                                onLoadMore = actions.onLoadMore,
+                                onRetryLoadMore = actions.onRetryLoadMore,
+                                onClearSearch = { actions.onSearchQuery("") },
+                                onResetFilters = {
+                                    actions.onApplyFilter(CommentSort.NEWEST, emptyList(), uiState.filter.blurProfanity)
+                                    actions.onSearchQuery("")
+                                },
+                            )
                             else -> Box(modifier = Modifier.fillMaxSize()) {
                                 LazyColumn(
                                     state = listState,
                                     modifier = Modifier.fillMaxSize(),
                                     contentPadding = PaddingValues(bottom = 12.dp),
                                 ) {
-                                    items(
-                                        items = visibleThreads,
-                                        key = { it.comment.commentId },
-                                        contentType = { "comment_thread" },
-                                    ) { thread ->
-                                        CommentThreadItem(
-                                            thread = thread,
-                                            currentIdentity = uiState.currentIdentity,
-                                            currentRole = uiState.currentRole,
-                                            blurProfanity = uiState.filter.blurProfanity,
-                                            callbacks = rowCallbacks,
-                                            modifier = Modifier.animateItem(),
-                                        )
+                                    if (hasAnnouncements) {
+                                        item(
+                                            key = "community_announcements_section",
+                                            contentType = "announcements",
+                                        ) {
+                                            CommunityAnnouncementsSection(
+                                                announcements = uiState.announcements,
+                                                expandedId = uiState.expandedAnnouncementId,
+                                                loadingDetailId = uiState.loadingAnnouncementDetailId,
+                                                onToggle = actions.onToggleAnnouncement,
+                                                onMarkRead = actions.onMarkAnnouncementRead,
+                                                onEpisodeMentionClick = actions.onEpisodeJump,
+                                                onImageClick = triggers.onOpenImage,
+                                            )
+                                        }
                                     }
                                     when {
-                                        uiState.isLoadingMore -> {
-                                            item(key = "comments_footer_skeleton") {
-                                                CommentFooterSkeleton()
+                                        uiState.isLoadingFeed && visibleThreads.isEmpty() -> {
+                                            item(key = "feed_skeleton_with_announcements") {
+                                                CommentFeedSkeleton(modifier = Modifier.padding(top = SKELETON_ANNOUNCEMENT_TOP_PADDING))
                                             }
                                         }
-                                        uiState.loadMoreError != null -> {
-                                            item(key = "comments_footer_error") {
-                                                CommentLoadMoreErrorFooter(
-                                                    message = uiState.loadMoreError.orEmpty(),
-                                                    onRetry = actions.onRetryLoadMore,
+                                        uiState.mediaResolveFailed -> {
+                                            item(key = "media_failed_with_announcements") {
+                                                StatusPlaceholder(
+                                                    title = "Could not match \"$animeTitle\" on AniList",
+                                                    subtitle = "Pick the matching AniList title manually to load comments.",
+                                                    actionLabel = "Select AniList Entry",
+                                                    onAction = triggers.onOpenMediaPicker,
                                                 )
                                             }
                                         }
-                                        uiState.hasMorePages && uiState.filter.searchQuery.isNotBlank() -> {
-                                            item(key = "comments_footer_search_more") {
-                                                CommentSearchLoadMoreFooter(
+                                        uiState.feedError != null && visibleThreads.isEmpty() -> {
+                                            item(key = "feed_error_with_announcements") {
+                                                StatusPlaceholder(
+                                                    title = "Unable to load comments",
+                                                    subtitle = uiState.feedError.orEmpty(),
+                                                    actionLabel = "Retry",
+                                                    onAction = actions.onRefresh,
+                                                )
+                                            }
+                                        }
+                                        visibleThreads.isEmpty() -> {
+                                            item(key = "empty_comments_with_announcements") {
+                                                EmptyCommentsPlaceholder(
+                                                    uiState = uiState,
                                                     onLoadMore = actions.onLoadMore,
+                                                    onRetryLoadMore = actions.onRetryLoadMore,
+                                                    onClearSearch = { actions.onSearchQuery("") },
+                                                    onResetFilters = {
+                                                        actions.onApplyFilter(CommentSort.NEWEST, emptyList(), uiState.filter.blurProfanity)
+                                                        actions.onSearchQuery("")
+                                                    },
                                                 )
                                             }
                                         }
-                                        !uiState.hasMorePages && uiState.filter.searchQuery.isBlank() -> {
-                                            item(key = "comments_footer_end") {
-                                                CommentEndOfFeedFooter()
+                                        else -> {
+                                            items(
+                                                items = visibleThreads,
+                                                key = { it.comment.commentId },
+                                                contentType = { "comment_thread" },
+                                            ) { thread ->
+                                                CommentThreadItem(
+                                                    thread = thread,
+                                                    currentIdentity = uiState.currentIdentity,
+                                                    currentRole = uiState.currentRole,
+                                                    blurProfanity = uiState.filter.blurProfanity,
+                                                    callbacks = rowCallbacks,
+                                                    modifier = Modifier.animateItem(),
+                                                )
+                                            }
+                                            when {
+                                                uiState.isLoadingMore -> {
+                                                    item(key = "comments_footer_skeleton") {
+                                                        CommentFooterSkeleton()
+                                                    }
+                                                }
+                                                uiState.loadMoreError != null -> {
+                                                    item(key = "comments_footer_error") {
+                                                        CommentLoadMoreErrorFooter(
+                                                            message = uiState.loadMoreError.orEmpty(),
+                                                            onRetry = actions.onRetryLoadMore,
+                                                        )
+                                                    }
+                                                }
+                                                uiState.hasMorePages && uiState.filter.searchQuery.isNotBlank() -> {
+                                                    item(key = "comments_footer_search_more") {
+                                                        CommentSearchLoadMoreFooter(
+                                                            onLoadMore = actions.onLoadMore,
+                                                        )
+                                                    }
+                                                }
+                                                !uiState.hasMorePages && uiState.filter.searchQuery.isBlank() -> {
+                                                    item(key = "comments_footer_end") {
+                                                        CommentEndOfFeedFooter()
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1019,14 +1114,6 @@ private fun CommentsSheetBody(
             }
         }
 
-        if (uiState.authStep == CommentAuthStep.SIGNED_OUT_BROWSING) {
-            SignedOutCommentsFooter(
-                hasTrackerAccount = hasAnilistAccount || uiState.availableProviders.isNotEmpty(),
-                errorMessage = uiState.authError,
-                onLogin = actions.onAnilistLogin,
-                onSync = actions.onSyncAuth,
-            )
-        }
         if (hasComposer) {
             CommentComposerArea(
                 uiState = uiState,
@@ -1059,8 +1146,7 @@ private fun SheetHeaderBar(
     actions: AnimeCommentsOverlayActions,
     triggers: SheetOverlayTriggers,
 ) {
-    val isReady = uiState.authStep == CommentAuthStep.READY ||
-        uiState.authStep == CommentAuthStep.SIGNED_OUT_BROWSING
+    val isReady = uiState.authStep == CommentAuthStep.READY
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1860,54 +1946,214 @@ private fun filterThreadsByQuery(
     }
 }
 
+
 @Composable
-private fun SignedOutCommentsFooter(
-    hasTrackerAccount: Boolean,
-    errorMessage: String?,
-    onLogin: () -> Unit,
-    onSync: () -> Unit,
+private fun CommunityAnnouncementsSection(
+    announcements: ImmutableList<CommentAnnouncement>,
+    expandedId: Long?,
+    loadingDetailId: Long?,
+    onToggle: (CommentAnnouncement) -> Unit,
+    onMarkRead: (Long) -> Unit,
+    onEpisodeMentionClick: (Int) -> Unit,
+    onImageClick: (String) -> Unit,
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 2.dp,
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding(),
+            .padding(horizontal = ANNOUNCEMENT_SECTION_PAD_H, vertical = ANNOUNCEMENT_SECTION_PAD_V),
+        verticalArrangement = Arrangement.spacedBy(ANNOUNCEMENT_SECTION_SPACING),
     ) {
-        Row(
+        announcements.forEach { announcement ->
+            CommunityAnnouncementCard(
+                announcement = announcement,
+                isExpanded = expandedId == announcement.id,
+                isLoadingDetail = loadingDetailId == announcement.id,
+                onToggle = { onToggle(announcement) },
+                onMarkRead = { onMarkRead(announcement.id) },
+                onEpisodeMentionClick = onEpisodeMentionClick,
+                onImageClick = onImageClick,
+            )
+        }
+        HorizontalDivider(
+            modifier = Modifier.padding(top = ANNOUNCEMENT_DIVIDER_TOP),
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = ANNOUNCEMENT_DIVIDER_ALPHA),
+        )
+    }
+}
+
+@Composable
+@Suppress("LongMethod")
+private fun CommunityAnnouncementCard(
+    announcement: CommentAnnouncement,
+    isExpanded: Boolean,
+    isLoadingDetail: Boolean,
+    onToggle: () -> Unit,
+    onMarkRead: () -> Unit,
+    onEpisodeMentionClick: (Int) -> Unit,
+    onImageClick: (String) -> Unit,
+) {
+    val containerColor = if (announcement.pinned || announcement.featured) {
+        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = ANNOUNCEMENT_PINNED_BG_ALPHA)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    }
+    val publishedLabel = CommentTimestampFormatter.formatCommentTimestamp(announcement.publishedAt)
+
+    Surface(
+        shape = RoundedCornerShape(ANNOUNCEMENT_CARD_CORNER),
+        color = containerColor,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(ANNOUNCEMENT_CARD_CORNER))
+            .clickable(onClick = onToggle)
+            .animateContentSize(),
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = ANNOUNCEMENT_CARD_PAD_H, vertical = ANNOUNCEMENT_CARD_PAD_V),
+            verticalArrangement = Arrangement.spacedBy(ANNOUNCEMENT_CARD_SPACING),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (hasTrackerAccount) {
-                        "Verify tracker account to comment"
-                    } else {
-                        "Sign in to comment & vote"
-                    },
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(ANNOUNCEMENT_CARD_SPACING),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Campaign,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(ANNOUNCEMENT_ICON_SIZE),
                 )
+                Surface(
+                    shape = RoundedCornerShape(ANNOUNCEMENT_BADGE_CORNER),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        text = announcement.category.uppercase(),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = ANNOUNCEMENT_BADGE_PAD_H, vertical = ANNOUNCEMENT_BADGE_PAD_V),
+                    )
+                }
+                if (announcement.pinned) {
+                    Icon(
+                        imageVector = Icons.Outlined.PushPin,
+                        contentDescription = "Pinned",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(ANNOUNCEMENT_PIN_ICON_SIZE),
+                    )
+                }
+                if (announcement.featured) {
+                    Surface(
+                        shape = RoundedCornerShape(ANNOUNCEMENT_BADGE_CORNER),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                    ) {
+                        Text(
+                            text = "FEATURED",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = ANNOUNCEMENT_BADGE_PAD_H, vertical = ANNOUNCEMENT_BADGE_PAD_V),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                if (!announcement.isRead) {
+                    Box(
+                        modifier = Modifier
+                            .size(ANNOUNCEMENT_DOT_SIZE)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                    )
+                }
+                if (publishedLabel.isNotBlank()) {
+                    Text(
+                        text = publishedLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                Icon(
+                    imageVector = if (isExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                    contentDescription = if (isExpanded) "Collapse announcement" else "Expand announcement",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(ANNOUNCEMENT_EXPAND_ICON_SIZE),
+                )
+            }
+
+            Text(
+                text = announcement.title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = if (isExpanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            if (announcement.shortDescription.isNotBlank() && (!isExpanded || announcement.fullContent.isBlank())) {
                 Text(
-                    text = errorMessage?.takeIf { it.isNotBlank() }
-                        ?: "Supports AniList, MyAnimeList, and Simkl.",
+                    text = announcement.shortDescription,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (!errorMessage.isNullOrBlank()) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    maxLines = 2,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (isExpanded) Int.MAX_VALUE else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Button(
-                onClick = if (hasTrackerAccount) onSync else onLogin,
-            ) {
-                Text(if (hasTrackerAccount) "Reconnect" else "Sign in")
+
+            if (isExpanded) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = ANNOUNCEMENT_DIVIDER_ALPHA))
+                if (isLoadingDetail && announcement.fullContent.isBlank()) {
+                    Row(
+                        modifier = Modifier.padding(vertical = ANNOUNCEMENT_LOADING_PAD_V),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(ANNOUNCEMENT_LOADING_SPACING),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(ANNOUNCEMENT_PROGRESS_SIZE),
+                            strokeWidth = ANNOUNCEMENT_PROGRESS_STROKE,
+                        )
+                        Text(
+                            text = "Loading full announcement…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else if (announcement.fullContent.isNotBlank()) {
+                    CommentMarkdownBody(
+                        rawContent = announcement.fullContent,
+                        blurProfanity = false,
+                        onEpisodeMentionClick = onEpisodeMentionClick,
+                        onImageClick = onImageClick,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val authorLabel = announcement.authorName.takeIf { it.isNotBlank() }?.let { "By $it" }.orEmpty()
+                    Text(
+                        text = authorLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!announcement.isRead) {
+                        TextButton(onClick = onMarkRead) {
+                            Icon(
+                                imageVector = Icons.Outlined.Done,
+                                contentDescription = null,
+                                modifier = Modifier.size(ANNOUNCEMENT_ICON_SIZE),
+                            )
+                            Spacer(modifier = Modifier.size(ANNOUNCEMENT_READ_GAP))
+                            Text("Mark as read")
+                        }
+                    }
+                }
             }
         }
     }

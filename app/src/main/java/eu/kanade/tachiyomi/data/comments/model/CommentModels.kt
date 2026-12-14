@@ -311,6 +311,7 @@ data class CommentAnnouncement(
     val featured: Boolean = false,
     val authorName: String = "",
     val viewCount: Int = 0,
+    val isRead: Boolean = false,
     val publishedAt: String? = null,
     val expiresAt: String? = null,
 )

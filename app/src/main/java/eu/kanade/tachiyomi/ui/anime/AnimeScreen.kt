@@ -195,11 +195,12 @@ class AnimeScreen(
                         )
                     },
                     onSyncAuth = screenModel.commentsController::syncAuth,
-                    onSwitchProvider = screenModel.commentsController::switchProvider,
                     onOpenCommunityManagement = {
                         screenModel.commentsController.close()
                         navigator.push(CommunityManagementScreen())
                     },
+                    onToggleAnnouncement = screenModel.commentsController::toggleAnnouncementExpanded,
+                    onMarkAnnouncementRead = screenModel.commentsController::markAnnouncementRead,
                     onAcceptRules = screenModel.commentsController::acceptRules,
                     onRefresh = screenModel.commentsController::refreshFeed,
                     onLoadMore = screenModel.commentsController::loadMoreComments,

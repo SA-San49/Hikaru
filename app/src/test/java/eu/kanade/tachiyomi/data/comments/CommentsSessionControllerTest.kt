@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.data.comments
 
+import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
 import eu.kanade.tachiyomi.data.comments.model.CommentEpisodeOption
 import eu.kanade.tachiyomi.data.comments.model.CommentItem
 import eu.kanade.tachiyomi.data.comments.model.CommentReportReason
@@ -68,28 +69,63 @@ class CommentsSessionControllerTest {
     }
 
     @Test
-    fun `signed out user can publicly browse comments via GET media`() = runTest {
+    fun `signed out user requires AniList login and does not load comments`() = runTest {
         val repo = mockk<CommentsRepository>(relaxed = true)
         every { repo.hasAnyLoggedInProvider() } returns false
         every { repo.availableProviders() } returns emptyList()
+
+        val controller = createController(this, repo, acceptRules = true)
+        controller.open(testAnime, emptyList(), emptyList(), currentEpisode = 1)
+        advanceUntilIdle()
+
+        val st = controller.state.value
+        assertEquals(CommentAuthStep.NEEDS_ANILIST_LOGIN, st.authStep)
+        assertTrue(st.threads.isEmpty())
+        assertTrue(st.announcements.isEmpty())
+        coVerify(exactly = 0) { repo.getMediaComments(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `logged in user must accept community rules before comments and announcements load`() = runTest {
+        val repo = mockk<CommentsRepository>(relaxed = true)
+        every { repo.hasAnyLoggedInProvider() } returns true
+        every { repo.availableProviders() } returns listOf(CommentumProvider.ANILIST)
+        coEvery { repo.refreshRole(any()) } returns CommentumRoleState.Verified(verifiedIdentity)
+        coEvery { repo.getPublishedAnnouncements(any()) } returns listOf(
+            CommentAnnouncement(
+                id = 5L,
+                title = "Welcome",
+                shortDescription = "Read rules",
+                status = "published",
+            ),
+        )
         coEvery {
             repo.getMediaComments(154587L, page = 1, limit = 20, sort = CommentSort.NEWEST)
         } returns CommentsPage(
-            comments = listOf(CommentItem(commentId = 1L, username = "Reader", content = "Public comment")),
+            comments = listOf(CommentItem(commentId = 1L, username = "Reader", content = "Unlocked")),
             page = 1,
             total = 1,
             totalPages = 1,
             mediaCommentCount = 1,
         )
 
-        val controller = createController(this, repo)
+        val controller = createController(this, repo, acceptRules = false)
         controller.open(testAnime, emptyList(), emptyList(), currentEpisode = 1)
         advanceUntilIdle()
 
-        val st = controller.state.value
-        assertEquals(CommentAuthStep.SIGNED_OUT_BROWSING, st.authStep)
-        assertEquals(1, st.threads.size)
-        assertEquals("Public comment", st.threads.single().comment.content)
+        assertEquals(CommentAuthStep.NEEDS_RULES_ACCEPTANCE, controller.state.value.authStep)
+        assertTrue(controller.state.value.threads.isEmpty())
+        coVerify(exactly = 0) { repo.getMediaComments(any(), any(), any(), any()) }
+
+        controller.acceptRules()
+        advanceUntilIdle()
+
+        val ready = controller.state.value
+        assertEquals(CommentAuthStep.READY, ready.authStep)
+        assertEquals(1, ready.announcements.size)
+        assertEquals(1, ready.threads.size)
+        assertEquals("Unlocked", ready.threads.single().comment.content)
+        assertFalse(ready.isLoadingFeed)
     }
 
     @Test
@@ -118,6 +154,7 @@ class CommentsSessionControllerTest {
         controller.submitComment("Awesome!")
         assertEquals(1, controller.state.value.threads.size)
         assertTrue(controller.state.value.threads.single().comment.commentId < 0L)
+        assertTrue(controller.state.value.threads.single().comment.timestamp.isNotBlank())
 
         gate.completeExceptionally(CommentumApiException(500, "Backend failure"))
         advanceUntilIdle()

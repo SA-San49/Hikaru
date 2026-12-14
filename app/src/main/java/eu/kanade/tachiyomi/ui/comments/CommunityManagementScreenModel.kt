@@ -5,11 +5,14 @@ import cafe.adriel.voyager.core.model.StateScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
 import eu.kanade.tachiyomi.data.comments.AnnouncementDraftPayload
 import eu.kanade.tachiyomi.data.comments.CommentsRepository
+import eu.kanade.tachiyomi.data.comments.CommentumForbiddenException
+import eu.kanade.tachiyomi.data.comments.CommentumUnauthorizedException
 import eu.kanade.tachiyomi.data.comments.StaffCreatePayload
 import eu.kanade.tachiyomi.data.comments.StaffUpdatePayload
 import eu.kanade.tachiyomi.data.comments.UserListQuery
 import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
 import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncementAnalytics
+import eu.kanade.tachiyomi.data.comments.model.CommentItem
 import eu.kanade.tachiyomi.data.comments.model.CommentModerationUser
 import eu.kanade.tachiyomi.data.comments.model.CommentReportQueueItem
 import eu.kanade.tachiyomi.data.comments.model.CommentStaffMember
@@ -21,6 +24,8 @@ import eu.kanade.tachiyomi.data.comments.model.CommentumRoleState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import uy.kohesive.injekt.Injekt
@@ -30,7 +35,7 @@ import uy.kohesive.injekt.api.get
 enum class ManagementTab(val label: String) {
     REPORTS("Reports"),
     USERS("Moderation"),
-    ANNOUNCEMENTS("Announcements"),
+    ANNOUNCEMENTS("Notices"),
     STAFF("Staff"),
 }
 
@@ -41,6 +46,7 @@ enum class UserDirectoryFilter(val label: String) {
     MUTED("Muted"),
     SHADOW_BANNED("Shadow"),
     STAFF("Staff"),
+    FLAGGED("Flagged"),
 }
 
 @Immutable
@@ -54,28 +60,39 @@ data class CommunityManagementState(
     val statusMessage: String? = null,
     // Reports
     val reports: ImmutableList<CommentReportQueueItem> = persistentListOf(),
+    val reportSearchQuery: String = "",
     val isLoadingReports: Boolean = false,
     val reportsError: String? = null,
-    // Users & stats
+    // Users, stats & flagged queue
     val userStats: CommentUserStats? = null,
     val users: ImmutableList<CommentModerationUser> = persistentListOf(),
     val userFilter: UserDirectoryFilter = UserDirectoryFilter.ALL,
     val userSearchQuery: String = "",
     val isLoadingUsers: Boolean = false,
     val usersError: String? = null,
+    val moderationQueue: ImmutableList<CommentItem> = persistentListOf(),
+    val isLoadingModerationQueue: Boolean = false,
+    val moderationQueueError: String? = null,
     val inspectedUserHistory: CommentUserHistory? = null,
     val isLoadingHistory: Boolean = false,
     // Announcements
     val announcements: ImmutableList<CommentAnnouncement> = persistentListOf(),
     val announcementStatusFilter: String = "all",
+    val announcementSearchQuery: String = "",
     val isLoadingAnnouncements: Boolean = false,
     val announcementsError: String? = null,
     val selectedAnalytics: CommentAnnouncementAnalytics? = null,
+    val showCreateAnnouncementDialog: Boolean = false,
     val editingAnnouncementDetail: CommentAnnouncement? = null,
+    val announcementDialogError: String? = null,
     // Staff
     val staff: ImmutableList<CommentStaffMember> = persistentListOf(),
+    val staffSearchQuery: String = "",
     val isLoadingStaff: Boolean = false,
     val staffError: String? = null,
+    val showCreateStaffDialog: Boolean = false,
+    val editingStaffMember: CommentStaffMember? = null,
+    val staffDialogError: String? = null,
 ) {
     val role: CommentumRole
         get() = identity?.role ?: CommentumRole.USER
@@ -88,6 +105,8 @@ data class CommunityManagementState(
 class CommunityManagementScreenModel(
     private val repository: CommentsRepository = Injekt.get(),
 ) : StateScreenModel<CommunityManagementState>(CommunityManagementState()) {
+
+    private var usersJob: Job? = null
 
     init {
         refreshRoleAndActiveTab()
@@ -141,7 +160,7 @@ class CommunityManagementScreenModel(
                             isVerifyingRole = false,
                             identity = null,
                             visibleTabs = persistentListOf(),
-                            accessError = "Sign in with AniList, MyAnimeList, or Simkl to verify staff access.",
+                            accessError = "Sign in with AniList to verify staff access.",
                         )
                     }
                 }
@@ -172,7 +191,10 @@ class CommunityManagementScreenModel(
             ManagementTab.REPORTS -> loadReports()
             ManagementTab.USERS -> {
                 loadUserStats()
-                loadUsers(state.value.userFilter, state.value.userSearchQuery)
+                loadModerationQueue()
+                if (state.value.userFilter != UserDirectoryFilter.FLAGGED) {
+                    loadUsersImmediate(state.value.userFilter, state.value.userSearchQuery)
+                }
             }
             ManagementTab.ANNOUNCEMENTS -> loadAnnouncements(state.value.announcementStatusFilter)
             ManagementTab.STAFF -> loadStaff()
@@ -180,6 +202,10 @@ class CommunityManagementScreenModel(
     }
 
     // region Reports
+
+    fun setReportSearchQuery(query: String) {
+        mutableState.update { it.copy(reportSearchQuery = query) }
+    }
 
     fun loadReports() {
         screenModelScope.launch {
@@ -206,7 +232,10 @@ class CommunityManagementScreenModel(
         reviewNotes: String?,
     ) = runAction(
         successMessage = if (deleteComment) "Report resolved and comment deleted." else "Report $resolution.",
-        onSuccess = { loadReports() },
+        onSuccess = {
+            loadReports()
+            loadModerationQueue()
+        },
     ) {
         repository.resolveReport(
             commentId = commentId,
@@ -229,63 +258,111 @@ class CommunityManagementScreenModel(
         }
     }
 
+    fun loadModerationQueue() {
+        screenModelScope.launch {
+            mutableState.update { it.copy(isLoadingModerationQueue = true, moderationQueueError = null) }
+            runCatching { repository.getModerationQueue() }
+                .onSuccess { list ->
+                    mutableState.update {
+                        it.copy(
+                            isLoadingModerationQueue = false,
+                            moderationQueue = list.filterNot { item -> item.isDeleted }.toImmutableList(),
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    mutableState.update {
+                        it.copy(
+                            isLoadingModerationQueue = false,
+                            moderationQueueError = err.message ?: "Failed to load flagged queue.",
+                        )
+                    }
+                    syncRoleAfterAuthError(err)
+                }
+        }
+    }
+
     fun setUserFilter(filter: UserDirectoryFilter) {
         mutableState.update { it.copy(userFilter = filter, userSearchQuery = "") }
-        loadUsers(filter, "")
+        if (filter == UserDirectoryFilter.FLAGGED) {
+            loadModerationQueue()
+        } else {
+            loadUsersImmediate(filter, "")
+        }
     }
 
     fun searchUsers(query: String) {
         mutableState.update { it.copy(userSearchQuery = query) }
-        loadUsers(state.value.userFilter, query)
+        val activeFilter = state.value.userFilter
+        if (activeFilter == UserDirectoryFilter.FLAGGED) return
+        val trimmed = query.trim()
+        usersJob?.cancel()
+        if (trimmed.length == 1) {
+            // Avoid redundant server round trips on single-character keystrokes
+            return
+        }
+        usersJob = screenModelScope.launch {
+            if (trimmed.length >= MIN_SEARCH_CHARS) {
+                delay(SEARCH_DEBOUNCE_MS)
+            }
+            executeLoadUsers(activeFilter, trimmed)
+        }
     }
 
-    fun loadUsers(filter: UserDirectoryFilter, query: String) {
-        screenModelScope.launch {
-            mutableState.update { it.copy(isLoadingUsers = true, usersError = null) }
-            val trimmed = query.trim()
-            val result = runCatching {
-                if (trimmed.length >= MIN_SEARCH_CHARS) {
-                    repository.searchUsers(trimmed)
+    private fun loadUsersImmediate(filter: UserDirectoryFilter, query: String) {
+        usersJob?.cancel()
+        usersJob = screenModelScope.launch {
+            executeLoadUsers(filter, query)
+        }
+    }
+
+    private suspend fun executeLoadUsers(filter: UserDirectoryFilter, query: String) {
+        mutableState.update { it.copy(isLoadingUsers = true, usersError = null) }
+        val trimmed = query.trim()
+        val result = runCatching {
+            if (trimmed.length >= MIN_SEARCH_CHARS) {
+                repository.searchUsers(trimmed)
+            } else {
+                val listQuery = when (filter) {
+                    UserDirectoryFilter.ALL -> UserListQuery()
+                    UserDirectoryFilter.BANNED -> UserListQuery(banned = true)
+                    UserDirectoryFilter.MUTED -> UserListQuery(muted = true)
+                    UserDirectoryFilter.SHADOW_BANNED -> UserListQuery(shadowBanned = true)
+                    UserDirectoryFilter.STAFF,
+                    UserDirectoryFilter.FLAGGED,
+                    -> UserListQuery(limit = STAFF_LIST_LIMIT)
+                }
+                val all = repository.listUsers(listQuery)
+                if (filter == UserDirectoryFilter.STAFF) {
+                    all.filter { it.role.isStaff }
                 } else {
-                    val listQuery = when (filter) {
-                        UserDirectoryFilter.ALL -> UserListQuery()
-                        UserDirectoryFilter.BANNED -> UserListQuery(banned = true)
-                        UserDirectoryFilter.MUTED -> UserListQuery(muted = true)
-                        UserDirectoryFilter.SHADOW_BANNED -> UserListQuery(shadowBanned = true)
-                        UserDirectoryFilter.STAFF -> UserListQuery(limit = STAFF_LIST_LIMIT)
-                    }
-                    val all = repository.listUsers(listQuery)
-                    if (filter == UserDirectoryFilter.STAFF) {
-                        all.filter { it.role.isStaff }
-                    } else {
-                        all
-                    }
+                    all
                 }
             }
-            result.onSuccess { list ->
+        }
+        result
+            .onSuccess { list ->
                 mutableState.update {
                     it.copy(isLoadingUsers = false, users = list.toImmutableList())
                 }
-            }.onFailure { err ->
+            }
+            .onFailure { err ->
                 mutableState.update {
-                    it.copy(isLoadingUsers = false, usersError = err.message ?: "Failed to load users.")
+                    it.copy(
+                        isLoadingUsers = false,
+                        usersError = err.message ?: "Failed to load users.",
+                    )
                 }
                 syncRoleAfterAuthError(err)
             }
-        }
     }
 
     fun inspectUserHistory(user: CommentModerationUser) {
         screenModelScope.launch {
-            mutableState.update { it.copy(isLoadingHistory = true, inspectedUserHistory = null) }
+            mutableState.update { it.copy(isLoadingHistory = true) }
             runCatching { repository.getUserHistory(user.userId, user.clientType) }
                 .onSuccess { history ->
-                    mutableState.update {
-                        it.copy(
-                            isLoadingHistory = false,
-                            inspectedUserHistory = history ?: CommentUserHistory(user = user),
-                        )
-                    }
+                    mutableState.update { it.copy(isLoadingHistory = false, inspectedUserHistory = history) }
                 }
                 .onFailure { err ->
                     mutableState.update {
@@ -294,6 +371,7 @@ class CommunityManagementScreenModel(
                             statusMessage = err.message ?: "Failed to load user history.",
                         )
                     }
+                    syncRoleAfterAuthError(err)
                 }
         }
     }
@@ -304,34 +382,28 @@ class CommunityManagementScreenModel(
 
     fun warnUser(user: CommentModerationUser, reason: String) = runAction(
         successMessage = "Warned @${user.username}.",
-        onSuccess = { loadUsers(state.value.userFilter, state.value.userSearchQuery) },
+        onSuccess = { refreshUsersSection(user) },
     ) {
         repository.warnUser(user.userId, user.clientType, reason)
     }
 
     fun unwarnUser(user: CommentModerationUser, reason: String) = runAction(
-        successMessage = "Removed warning for @${user.username}.",
-        onSuccess = { loadUsers(state.value.userFilter, state.value.userSearchQuery) },
+        successMessage = "Cleared warning for @${user.username}.",
+        onSuccess = { refreshUsersSection(user) },
     ) {
         repository.unwarnUser(user.userId, user.clientType, reason)
     }
 
     fun muteUser(user: CommentModerationUser, reason: String, durationHours: Int?) = runAction(
         successMessage = "Muted @${user.username}.",
-        onSuccess = {
-            loadUserStats()
-            loadUsers(state.value.userFilter, state.value.userSearchQuery)
-        },
+        onSuccess = { refreshUsersSection(user) },
     ) {
         repository.muteUser(user.userId, user.clientType, reason, durationHours)
     }
 
     fun unmuteUser(user: CommentModerationUser, reason: String) = runAction(
         successMessage = "Unmuted @${user.username}.",
-        onSuccess = {
-            loadUserStats()
-            loadUsers(state.value.userFilter, state.value.userSearchQuery)
-        },
+        onSuccess = { refreshUsersSection(user) },
     ) {
         repository.unmuteUser(user.userId, user.clientType, reason)
     }
@@ -343,11 +415,8 @@ class CommunityManagementScreenModel(
         shadowBan: Boolean,
         deleteAllComments: Boolean,
     ) = runAction(
-        successMessage = if (shadowBan) "Shadow-banned @${user.username}." else "Banned @${user.username}.",
-        onSuccess = {
-            loadUserStats()
-            loadUsers(state.value.userFilter, state.value.userSearchQuery)
-        },
+        successMessage = if (shadowBan) "Shadow banned @${user.username}." else "Banned @${user.username}.",
+        onSuccess = { refreshUsersSection(user) },
     ) {
         repository.banUser(
             targetUserId = user.userId,
@@ -361,19 +430,16 @@ class CommunityManagementScreenModel(
 
     fun unbanUser(user: CommentModerationUser, reason: String) = runAction(
         successMessage = "Unbanned @${user.username}.",
-        onSuccess = {
-            loadUserStats()
-            loadUsers(state.value.userFilter, state.value.userSearchQuery)
-        },
+        onSuccess = { refreshUsersSection(user) },
     ) {
         repository.unbanUser(user.userId, user.clientType, reason)
     }
 
-    fun changeUserRole(user: CommentModerationUser, nextRole: CommentumRole, reason: String?) = runAction(
-        successMessage = "Updated @${user.username} to ${nextRole.displayLabel}.",
-        onSuccess = { loadUsers(state.value.userFilter, state.value.userSearchQuery) },
+    fun changeUserRole(user: CommentModerationUser, newRole: CommentumRole, reason: String?) = runAction(
+        successMessage = "Updated @${user.username} to ${newRole.displayLabel}.",
+        onSuccess = { refreshUsersSection(user) },
     ) {
-        repository.changeUserRole(user.userId, user.clientType, nextRole, reason)
+        repository.changeUserRole(user.userId, user.clientType, newRole, reason)
     }
 
     fun deleteUserComment(commentId: Long, owner: CommentModerationUser) = runAction(
@@ -383,9 +449,32 @@ class CommunityManagementScreenModel(
         repository.deleteComment(commentId, asModerator = true)
     }
 
+    fun deleteFlaggedComment(commentId: Long) = runAction(
+        successMessage = "Flagged comment deleted.",
+        onSuccess = {
+            loadModerationQueue()
+            loadReports()
+            loadUserStats()
+        },
+    ) {
+        repository.deleteComment(commentId, asModerator = true)
+    }
+
+    private fun refreshUsersSection(affectedUser: CommentModerationUser) {
+        loadUserStats()
+        loadUsersImmediate(state.value.userFilter, state.value.userSearchQuery)
+        if (state.value.inspectedUserHistory?.user?.qualifiedId == affectedUser.qualifiedId) {
+            inspectUserHistory(affectedUser)
+        }
+    }
+
     // endregion
 
     // region Announcements
+
+    fun setAnnouncementSearchQuery(query: String) {
+        mutableState.update { it.copy(announcementSearchQuery = query) }
+    }
 
     fun setAnnouncementStatusFilter(status: String) {
         mutableState.update { it.copy(announcementStatusFilter = status) }
@@ -413,8 +502,21 @@ class CommunityManagementScreenModel(
         }
     }
 
+    fun openCreateAnnouncementDialog() {
+        mutableState.update {
+            it.copy(showCreateAnnouncementDialog = true, announcementDialogError = null)
+        }
+    }
+
+    fun dismissCreateAnnouncementDialog() {
+        mutableState.update {
+            it.copy(showCreateAnnouncementDialog = false, announcementDialogError = null)
+        }
+    }
+
     fun loadAnnouncementForEdit(announcement: CommentAnnouncement) {
         screenModelScope.launch {
+            mutableState.update { it.copy(announcementDialogError = null) }
             val detailed = runCatching { repository.getAnnouncementDetail(announcement.id) }
                 .getOrNull() ?: announcement
             mutableState.update { it.copy(editingAnnouncementDetail = detailed) }
@@ -422,28 +524,71 @@ class CommunityManagementScreenModel(
     }
 
     fun dismissAnnouncementEditor() {
-        mutableState.update { it.copy(editingAnnouncementDetail = null) }
+        mutableState.update { it.copy(editingAnnouncementDetail = null, announcementDialogError = null) }
     }
 
-    fun createAnnouncement(draft: AnnouncementDraftPayload) = runAction(
-        successMessage = if (draft.publishImmediately) "Announcement published." else "Announcement draft saved.",
-        onSuccess = { loadAnnouncements() },
-    ) {
-        repository.createAnnouncement(draft)
+    fun createAnnouncement(draft: AnnouncementDraftPayload) {
+        if (state.value.isSubmittingAction) return
+        screenModelScope.launch {
+            mutableState.update { it.copy(isSubmittingAction = true, announcementDialogError = null) }
+            runCatching { repository.createAnnouncement(draft) }
+                .onSuccess {
+                    mutableState.update {
+                        it.copy(
+                            isSubmittingAction = false,
+                            showCreateAnnouncementDialog = false,
+                            announcementDialogError = null,
+                            statusMessage = if (draft.publishImmediately) {
+                                "Announcement published across all anime."
+                            } else {
+                                "Announcement draft saved."
+                            },
+                        )
+                    }
+                    loadAnnouncements()
+                }
+                .onFailure { err ->
+                    mutableState.update {
+                        it.copy(
+                            isSubmittingAction = false,
+                            announcementDialogError = err.message ?: "Failed to save announcement.",
+                        )
+                    }
+                    syncRoleAfterAuthError(err)
+                }
+        }
     }
 
-    fun updateAnnouncement(announcementId: Long, draft: AnnouncementDraftPayload) = runAction(
-        successMessage = "Announcement updated.",
-        onSuccess = {
-            mutableState.update { it.copy(editingAnnouncementDetail = null) }
-            loadAnnouncements()
-        },
-    ) {
-        repository.updateAnnouncement(announcementId, draft)
+    fun updateAnnouncement(announcementId: Long, draft: AnnouncementDraftPayload) {
+        if (state.value.isSubmittingAction) return
+        screenModelScope.launch {
+            mutableState.update { it.copy(isSubmittingAction = true, announcementDialogError = null) }
+            runCatching { repository.updateAnnouncement(announcementId, draft) }
+                .onSuccess {
+                    mutableState.update {
+                        it.copy(
+                            isSubmittingAction = false,
+                            editingAnnouncementDetail = null,
+                            announcementDialogError = null,
+                            statusMessage = "Announcement updated.",
+                        )
+                    }
+                    loadAnnouncements()
+                }
+                .onFailure { err ->
+                    mutableState.update {
+                        it.copy(
+                            isSubmittingAction = false,
+                            announcementDialogError = err.message ?: "Failed to update announcement.",
+                        )
+                    }
+                    syncRoleAfterAuthError(err)
+                }
+        }
     }
 
     fun publishAnnouncement(announcementId: Long) = runAction(
-        successMessage = "Announcement published.",
+        successMessage = "Announcement published across all anime.",
         onSuccess = { loadAnnouncements() },
     ) {
         repository.publishAnnouncement(announcementId)
@@ -485,6 +630,26 @@ class CommunityManagementScreenModel(
 
     // region Staff (Super Admin & Owner)
 
+    fun setStaffSearchQuery(query: String) {
+        mutableState.update { it.copy(staffSearchQuery = query) }
+    }
+
+    fun openCreateStaffDialog() {
+        mutableState.update { it.copy(showCreateStaffDialog = true, staffDialogError = null) }
+    }
+
+    fun dismissCreateStaffDialog() {
+        mutableState.update { it.copy(showCreateStaffDialog = false, staffDialogError = null) }
+    }
+
+    fun openEditStaffDialog(member: CommentStaffMember) {
+        mutableState.update { it.copy(editingStaffMember = member, staffDialogError = null) }
+    }
+
+    fun dismissEditStaffDialog() {
+        mutableState.update { it.copy(editingStaffMember = null, staffDialogError = null) }
+    }
+
     fun loadStaff() {
         screenModelScope.launch {
             mutableState.update { it.copy(isLoadingStaff = true, staffError = null) }
@@ -503,18 +668,60 @@ class CommunityManagementScreenModel(
         }
     }
 
-    fun createStaff(payload: StaffCreatePayload) = runAction(
-        successMessage = "Created staff account @${payload.username.trim()}.",
-        onSuccess = { loadStaff() },
-    ) {
-        repository.createStaff(payload)
+    fun createStaff(payload: StaffCreatePayload) {
+        if (state.value.isSubmittingAction) return
+        screenModelScope.launch {
+            mutableState.update { it.copy(isSubmittingAction = true, staffDialogError = null) }
+            runCatching { repository.createStaff(payload) }
+                .onSuccess {
+                    mutableState.update {
+                        it.copy(
+                            isSubmittingAction = false,
+                            showCreateStaffDialog = false,
+                            staffDialogError = null,
+                            statusMessage = "Created staff account @${payload.username.trim()}.",
+                        )
+                    }
+                    loadStaff()
+                }
+                .onFailure { err ->
+                    mutableState.update {
+                        it.copy(
+                            isSubmittingAction = false,
+                            staffDialogError = err.message ?: "Failed to create staff account.",
+                        )
+                    }
+                    syncRoleAfterAuthError(err)
+                }
+        }
     }
 
-    fun updateStaff(staffId: Long, payload: StaffUpdatePayload) = runAction(
-        successMessage = "Staff member updated.",
-        onSuccess = { loadStaff() },
-    ) {
-        repository.updateStaff(staffId, payload)
+    fun updateStaff(staffId: Long, payload: StaffUpdatePayload) {
+        if (state.value.isSubmittingAction) return
+        screenModelScope.launch {
+            mutableState.update { it.copy(isSubmittingAction = true, staffDialogError = null) }
+            runCatching { repository.updateStaff(staffId, payload) }
+                .onSuccess {
+                    mutableState.update {
+                        it.copy(
+                            isSubmittingAction = false,
+                            editingStaffMember = null,
+                            staffDialogError = null,
+                            statusMessage = "Staff member updated.",
+                        )
+                    }
+                    loadStaff()
+                }
+                .onFailure { err ->
+                    mutableState.update {
+                        it.copy(
+                            isSubmittingAction = false,
+                            staffDialogError = err.message ?: "Failed to update staff member.",
+                        )
+                    }
+                    syncRoleAfterAuthError(err)
+                }
+        }
     }
 
     fun deleteStaff(staffId: Long) = runAction(
@@ -554,15 +761,14 @@ class CommunityManagementScreenModel(
     }
 
     private fun syncRoleAfterAuthError(err: Throwable) {
-        if (err is eu.kanade.tachiyomi.data.comments.CommentumUnauthorizedException ||
-            err is eu.kanade.tachiyomi.data.comments.CommentumForbiddenException
-        ) {
+        if (err is CommentumUnauthorizedException || err is CommentumForbiddenException) {
             refreshRoleAndActiveTab()
         }
     }
 
     companion object {
         private const val MIN_SEARCH_CHARS = 2
+        private const val SEARCH_DEBOUNCE_MS = 280L
         private const val STAFF_LIST_LIMIT = 100
 
         fun computeTabsForRole(role: CommentumRole): List<ManagementTab> {

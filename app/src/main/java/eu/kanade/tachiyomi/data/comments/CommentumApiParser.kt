@@ -26,7 +26,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -251,15 +250,20 @@ internal object CommentumApiParser {
     ): CommentumIdentity {
         val root = json.parseToJsonElement(rawBody).jsonObject
         val userObj = root["user"] as? JsonObject ?: root["profile"] as? JsonObject ?: return base
-        val roleRaw = userObj.strField("role") ?: userObj.strField("user_role")
+        val profileRole = (userObj.strField("role") ?: userObj.strField("user_role"))?.let(CommentumRole::fromApi)
+        val mergedRole = if (profileRole != null && profileRole.rank > base.role.rank) {
+            profileRole
+        } else {
+            base.role
+        }
         return base.copy(
             userId = userObj.strField("id")?.takeIf { it.isNotBlank() } ?: base.userId,
             username = userObj.strField("username")?.takeIf { it.isNotBlank() } ?: base.username,
             avatarUrl = userObj.strField("avatar") ?: userObj.strField("user_avatar") ?: base.avatarUrl,
-            role = if (roleRaw != null) CommentumRole.fromApi(roleRaw) else base.role,
-            isBanned = userObj.boolField("banned"),
-            isMuted = userObj.boolField("muted"),
-            isShadowBanned = userObj.boolField("shadow_banned"),
+            role = mergedRole,
+            isBanned = if (userObj.containsKey("banned")) userObj.boolField("banned") else base.isBanned,
+            isMuted = if (userObj.containsKey("muted")) userObj.boolField("muted") else base.isMuted,
+            isShadowBanned = if (userObj.containsKey("shadow_banned")) userObj.boolField("shadow_banned") else base.isShadowBanned,
             warnings = userObj.intField("warnings") ?: base.warnings,
         )
     }
@@ -353,27 +357,45 @@ internal object CommentumApiParser {
         val userObj = root["user"] as? JsonObject ?: return null
         val user = parseModerationUser(userObj)
         val historyArr = root["history"] as? JsonArray ?: JsonArray(emptyList())
-        val actions = historyArr.mapIndexedNotNull { idx, el ->
-            val obj = el as? JsonObject ?: return@mapIndexedNotNull null
-            CommentModerationActionRecord(
-                id = obj.strField("id") ?: "hist-$idx",
-                action = obj.strField("action") ?: obj.strField("action_type") ?: "action",
-                reason = obj.strField("reason"),
-                moderatorName = obj.strField("moderator_username")
-                    ?: obj.strField("moderator_name")
-                    ?: obj.strField("moderator_id"),
-                createdAt = obj.strField("created_at") ?: obj.strField("timestamp").orEmpty(),
-            )
-        }.toImmutableList()
-        val commentsArr = root["comments"] as? JsonArray ?: JsonArray(emptyList())
-        val comments = commentsArr.mapNotNull { el ->
+        val actionsList = mutableListOf<CommentModerationActionRecord>()
+        val historyComments = mutableListOf<CommentItem>()
+        historyArr.forEachIndexed { idx, el ->
+            val obj = el as? JsonObject ?: return@forEachIndexed
+            val actionType = obj.strField("action") ?: obj.strField("action_type") ?: "action"
+            if (actionType.equals("comment", ignoreCase = true) && obj["content"] != null) {
+                historyComments.add(
+                    parseComment(obj, identity).copy(
+                        userId = user.userId,
+                        username = user.username,
+                        clientType = user.clientType,
+                    ),
+                )
+            } else {
+                actionsList.add(
+                    CommentModerationActionRecord(
+                        id = obj.strField("id") ?: "hist-$idx",
+                        action = actionType,
+                        reason = obj.strField("reason") ?: obj.strField("moderation_reason"),
+                        moderatorName = obj.strField("moderator_username")
+                            ?: obj.strField("moderator_name")
+                            ?: obj.strField("moderator_id"),
+                        createdAt = obj.strField("created_at") ?: obj.strField("timestamp").orEmpty(),
+                    ),
+                )
+            }
+        }
+        val explicitCommentsArr = root["comments"] as? JsonArray ?: JsonArray(emptyList())
+        val explicitComments = explicitCommentsArr.mapNotNull { el ->
             (el as? JsonObject)?.let { parseComment(it, identity) }
-        }.toImmutableList()
-        val count = root.intField("commentCount") ?: comments.size
+        }
+        val mergedComments = (explicitComments + historyComments)
+            .distinctBy { it.commentId }
+            .toImmutableList()
+        val count = root.intField("commentCount") ?: mergedComments.size
         return CommentUserHistory(
             user = user,
-            actions = actions,
-            recentComments = comments,
+            actions = actionsList.toImmutableList(),
+            recentComments = mergedComments,
             commentCount = count,
         )
     }
@@ -399,11 +421,15 @@ internal object CommentumApiParser {
         )
     }
 
-    fun parseAnnouncements(rawBody: String, json: Json): List<CommentAnnouncement> {
+    fun parseAnnouncements(
+        rawBody: String,
+        json: Json,
+        fallbackStatus: String? = null,
+    ): List<CommentAnnouncement> {
         val root = json.parseToJsonElement(rawBody).jsonObject
         val arr = root["announcements"] as? JsonArray ?: return emptyList()
         return arr.mapNotNull { el ->
-            (el as? JsonObject)?.let(::parseAnnouncement)
+            (el as? JsonObject)?.let { parseAnnouncement(it, fallbackStatus) }
         }
     }
 
@@ -414,7 +440,12 @@ internal object CommentumApiParser {
         return parseAnnouncement(obj)
     }
 
-    fun parseAnnouncement(obj: JsonObject): CommentAnnouncement {
+    fun parseAnnouncement(
+        obj: JsonObject,
+        fallbackStatus: String? = null,
+    ): CommentAnnouncement {
+        val inferredStatus = fallbackStatus?.takeIf { it != "all" }
+            ?: if (obj.strField("published_at") != null) "published" else "draft"
         return CommentAnnouncement(
             id = obj.longField("id") ?: 0L,
             appId = obj.strField("app_id") ?: "hikaru",
@@ -422,15 +453,28 @@ internal object CommentumApiParser {
             shortDescription = obj.strField("short_description").orEmpty(),
             fullContent = obj.strField("full_content").orEmpty(),
             category = obj.strField("category") ?: "general",
-            status = obj.strField("status") ?: if (obj.strField("published_at") != null) "published" else "draft",
+            status = obj.strField("status") ?: inferredStatus,
             priority = obj.intField("priority") ?: 0,
             pinned = obj.boolField("pinned"),
             featured = obj.boolField("featured"),
             authorName = obj.strField("author_name").orEmpty(),
             viewCount = obj.intField("view_count") ?: 0,
+            isRead = obj.boolField("is_read"),
             publishedAt = obj.strField("published_at"),
             expiresAt = obj.strField("expires_at"),
         )
+    }
+
+    fun parseModerationQueueComments(
+        rawBody: String,
+        json: Json,
+        identity: CommentumIdentity?,
+    ): List<CommentItem> {
+        val root = json.parseToJsonElement(rawBody).jsonObject
+        val arr = root["comments"] as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { el ->
+            (el as? JsonObject)?.let { parseComment(it, identity) }
+        }
     }
 
     fun parseAnnouncementAnalytics(rawBody: String, json: Json): CommentAnnouncementAnalytics? {

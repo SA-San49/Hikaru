@@ -18,6 +18,8 @@ import eu.kanade.tachiyomi.data.comments.model.CommentumRole
 import eu.kanade.tachiyomi.data.comments.model.CommentumRoleState
 import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
 import eu.kanade.tachiyomi.data.comments.model.VoteResult
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -87,9 +89,31 @@ class CommentsRepository(
             _roleState.value = CommentumRoleState.Loading
         }
         return@withLock runCatching {
-            val baseIdentity = api.getRole(session)
-            val enriched = runCatching { api.getProfile(session, baseIdentity) }
-                .getOrDefault(baseIdentity)
+            val (baseIdentity, profileIdentity) = coroutineScope {
+                val roleDeferred = async { api.getRole(session) }
+                val profileDeferred = async {
+                    runCatching {
+                        api.getProfile(
+                            session = session,
+                            baseIdentity = CommentumIdentity(
+                                provider = session.provider,
+                                userId = "",
+                                username = session.trackerUsername,
+                                sessionFingerprint = session.fingerprint,
+                            ),
+                        )
+                    }.getOrNull()
+                }
+                roleDeferred.await() to profileDeferred.await()
+            }
+            val enriched = if (profileIdentity != null) {
+                baseIdentity.copy(
+                    avatarUrl = profileIdentity.avatarUrl ?: baseIdentity.avatarUrl,
+                    username = profileIdentity.username.takeIf { it.isNotBlank() } ?: baseIdentity.username,
+                )
+            } else {
+                baseIdentity
+            }
             lastVerifiedAtMs = System.currentTimeMillis()
             val verified = CommentumRoleState.Verified(enriched)
             _roleState.value = verified
@@ -167,6 +191,26 @@ class CommentsRepository(
         if (query.trim().length < MIN_MENTION_SEARCH_LENGTH) return emptyList()
         return runCatching { api.searchUsersPublic(session, query) }.getOrDefault(emptyList())
     }
+
+    suspend fun getPublishedAnnouncements(): List<CommentAnnouncement> {
+        return api.getPublishedAnnouncements(authProvider.activeSession())
+    }
+
+    suspend fun getPublicAnnouncementDetail(announcementId: Long): CommentAnnouncement? {
+        return api.getPublicAnnouncementDetail(authProvider.activeSession(), announcementId)
+    }
+
+    suspend fun markAnnouncementViewed(announcementId: Long) {
+        api.markAnnouncementViewed(authProvider.activeSession(), currentIdentity, announcementId)
+    }
+
+    suspend fun markAnnouncementRead(announcementId: Long) {
+        val session = authProvider.activeSession() ?: return
+        api.markAnnouncementRead(session, announcementId)
+    }
+
+    suspend fun getModerationQueue(): List<CommentItem> =
+        withStaffSession { session, identity -> api.getModerationQueue(session, identity) }
 
     // region Staff & Community Management Operations
 
@@ -286,7 +330,31 @@ class CommentsRepository(
     }
 
     suspend fun listAnnouncements(status: String = "all"): List<CommentAnnouncement> =
-        withStaffSession { session, _ -> api.listAnnouncements(session, status) }
+        withStaffSession { session, _ ->
+            if (status != "all") {
+                return@withStaffSession api.listAnnouncements(session, status)
+            }
+            coroutineScope {
+                val allDeferred = async { api.listAnnouncements(session, "all") }
+                val pubDeferred = async { runCatching { api.listAnnouncements(session, "published") }.getOrDefault(emptyList()) }
+                val draftDeferred = async { runCatching { api.listAnnouncements(session, "draft") }.getOrDefault(emptyList()) }
+                val archivedDeferred = async { runCatching { api.listAnnouncements(session, "archived") }.getOrDefault(emptyList()) }
+
+                val pubIds = pubDeferred.await().mapTo(HashSet()) { it.id }
+                val draftIds = draftDeferred.await().mapTo(HashSet()) { it.id }
+                val archivedIds = archivedDeferred.await().mapTo(HashSet()) { it.id }
+
+                allDeferred.await().map { item ->
+                    val exactStatus = when (item.id) {
+                        in pubIds -> "published"
+                        in draftIds -> "draft"
+                        in archivedIds -> "archived"
+                        else -> if (item.publishedAt != null) "archived" else "draft"
+                    }
+                    item.copy(status = exactStatus)
+                }
+            }
+        }
 
     suspend fun getAnnouncementDetail(announcementId: Long): CommentAnnouncement? =
         withStaffSession { session, _ -> api.getAnnouncementDetail(session, announcementId) }
@@ -335,12 +403,12 @@ class CommentsRepository(
         block: suspend (CommentumOAuthSession, CommentumIdentity) -> T,
     ): T {
         val session = authProvider.activeSession()
-            ?: throw CommentumUnauthorizedException("Sign in with AniList, MyAnimeList, or Simkl to continue.")
+            ?: throw CommentumUnauthorizedException("Sign in with AniList to continue.")
         val current = currentIdentity?.takeIf { it.sessionFingerprint == session.fingerprint }
             ?: when (val state = refreshRole(force = true)) {
                 is CommentumRoleState.Verified -> state.identity
                 is CommentumRoleState.Error -> throw CommentumUnauthorizedException(state.message)
-                else -> throw CommentumUnauthorizedException("Sign in with AniList, MyAnimeList, or Simkl to continue.")
+                else -> throw CommentumUnauthorizedException("Sign in with AniList to continue.")
             }
         return try {
             block(session, current)

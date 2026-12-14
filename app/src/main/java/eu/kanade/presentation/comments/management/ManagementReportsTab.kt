@@ -31,73 +31,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import eu.kanade.tachiyomi.data.comments.CommentTimestampFormatter
 import eu.kanade.tachiyomi.data.comments.model.CommentReportQueueItem
-import kotlinx.collections.immutable.ImmutableList
+import eu.kanade.tachiyomi.ui.comments.CommunityManagementState
 
-private const val MAX_PREVIEW_LINES = 5
-
-@Composable
-internal fun ManagementReportsTab(
-    reports: ImmutableList<CommentReportQueueItem>,
-    isLoading: Boolean,
-    error: String?,
-    isSubmitting: Boolean,
-    onRefresh: () -> Unit,
-    onResolveReport: (commentId: Long, resolution: String, deleteComment: Boolean, reviewNotes: String?) -> Unit,
-) {
-    var pendingAction by remember { mutableStateOf<PendingReportResolution?>(null) }
-
-    when {
-        isLoading && reports.isEmpty() -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
-        }
-        error != null && reports.isEmpty() -> {
-            ManagementErrorState(message = error, onRetry = onRefresh)
-        }
-        reports.isEmpty() -> {
-            ManagementEmptyState(
-                title = "No pending reports",
-                subtitle = "All reported comments have been reviewed.",
-            )
-        }
-        else -> {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                items(reports, key = { it.commentId }) { item ->
-                    ReportQueueCard(
-                        item = item,
-                        enabled = !isSubmitting,
-                        onDismissReport = {
-                            pendingAction = PendingReportResolution(item, "dismissed", deleteComment = false)
-                        },
-                        onResolveKeep = {
-                            pendingAction = PendingReportResolution(item, "resolved", deleteComment = false)
-                        },
-                        onResolveDelete = {
-                            pendingAction = PendingReportResolution(item, "resolved", deleteComment = true)
-                        },
-                    )
-                }
-            }
-        }
-    }
-
-    pendingAction?.let { action ->
-        ResolveReportConfirmDialog(
-            action = action,
-            onConfirm = { notes ->
-                onResolveReport(action.item.commentId, action.resolution, action.deleteComment, notes)
-                pendingAction = null
-            },
-            onDismiss = { pendingAction = null },
-        )
-    }
-}
+private const val MAX_PREVIEW_LINES = 4
+private const val MAX_REPORTER_ITEMS = 3
+private const val NOTES_MAX_LINES = 3
+private val CARD_CORNER = 14.dp
+private val CONTENT_BOX_CORNER = 10.dp
+private val OUTER_PAD_H = 16.dp
+private val OUTER_PAD_V = 8.dp
+private val LIST_SPACING = 10.dp
+private val CARD_PAD = 14.dp
+private val ITEM_GAP = 8.dp
+private val SMALL_GAP = 4.dp
 
 private data class PendingReportResolution(
     val item: CommentReportQueueItem,
@@ -106,6 +54,110 @@ private data class PendingReportResolution(
 )
 
 @Composable
+@Suppress("LongMethod")
+internal fun ManagementReportsTab(
+    state: CommunityManagementState,
+    actions: CommunityManagementActions,
+    modifier: Modifier = Modifier,
+) {
+    var pendingResolution by remember { mutableStateOf<PendingReportResolution?>(null) }
+    val filteredReports = remember(state.reports, state.reportSearchQuery) {
+        val q = state.reportSearchQuery.trim()
+        if (q.isEmpty()) {
+            state.reports
+        } else {
+            state.reports.filter { item -> matchesReportQuery(item, q) }
+        }
+    }
+
+    Column(modifier = modifier.fillMaxSize()) {
+        ManagementSearchBar(
+            query = state.reportSearchQuery,
+            onQueryChange = actions.onReportSearchChange,
+            placeholder = "Search reported user, comment, media, or reason…",
+            modifier = Modifier.padding(horizontal = OUTER_PAD_H, vertical = OUTER_PAD_V),
+        )
+
+        when {
+            state.isLoadingReports && state.reports.isEmpty() -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            }
+            state.reportsError != null && state.reports.isEmpty() -> {
+                ManagementErrorState(
+                    message = state.reportsError,
+                    onRetry = actions.onRefreshTab,
+                )
+            }
+            state.reports.isEmpty() -> {
+                ManagementEmptyState(
+                    title = "No pending reports",
+                    subtitle = "All reported comments have been reviewed.",
+                )
+            }
+            filteredReports.isEmpty() -> {
+                ManagementEmptyState(
+                    title = "No matching reports",
+                    subtitle = "Try a different username, media title, or reason.",
+                )
+            }
+            else -> {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = OUTER_PAD_H, vertical = OUTER_PAD_V),
+                    verticalArrangement = Arrangement.spacedBy(LIST_SPACING),
+                ) {
+                    items(filteredReports, key = { it.commentId }) { item ->
+                        ReportQueueCard(
+                            item = item,
+                            enabled = !state.isSubmittingAction,
+                            onDismissReport = {
+                                pendingResolution = PendingReportResolution(item, "dismissed", false)
+                            },
+                            onResolveKeep = {
+                                pendingResolution = PendingReportResolution(item, "resolved", false)
+                            },
+                            onResolveDelete = {
+                                pendingResolution = PendingReportResolution(item, "resolved", true)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    pendingResolution?.let { action ->
+        ResolveReportConfirmDialog(
+            action = action,
+            onConfirm = { notes ->
+                actions.onResolveReport(
+                    action.item.commentId,
+                    action.resolution,
+                    action.deleteComment,
+                    notes,
+                )
+                pendingResolution = null
+            },
+            onDismiss = { pendingResolution = null },
+        )
+    }
+}
+
+private fun matchesReportQuery(item: CommentReportQueueItem, query: String): Boolean {
+    if (item.authorUsername.contains(query, ignoreCase = true)) return true
+    if (item.content.contains(query, ignoreCase = true)) return true
+    if (item.mediaTitle.contains(query, ignoreCase = true)) return true
+    return item.reports.any { rep ->
+        rep.reason.contains(query, ignoreCase = true) ||
+            rep.reporterUsername.contains(query, ignoreCase = true) ||
+            rep.notes.orEmpty().contains(query, ignoreCase = true)
+    }
+}
+
+@Composable
+@Suppress("LongMethod")
 private fun ReportQueueCard(
     item: CommentReportQueueItem,
     enabled: Boolean,
@@ -113,50 +165,54 @@ private fun ReportQueueCard(
     onResolveKeep: () -> Unit,
     onResolveDelete: () -> Unit,
 ) {
+    val timeLabel = CommentTimestampFormatter.formatCommentTimestamp(item.createdAt)
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(CARD_CORNER),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(CARD_PAD),
+            verticalArrangement = Arrangement.spacedBy(ITEM_GAP),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "@${item.authorUsername} · ${item.authorClientType.uppercase()}",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(6.dp),
-                ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${item.totalReports} report(s)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                        text = "@${item.authorUsername}",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    if (timeLabel.isNotBlank()) {
+                        Text(
+                            text = timeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
+                ManagementStatusBadge(
+                    text = "${item.totalReports} report(s)",
+                    isError = true,
+                )
             }
+
             if (item.mediaTitle.isNotBlank()) {
                 Text(
                     text = "Media: ${item.mediaTitle}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+
             Surface(
-                shape = RoundedCornerShape(8.dp),
+                shape = RoundedCornerShape(CONTENT_BOX_CORNER),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -165,20 +221,24 @@ private fun ReportQueueCard(
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = MAX_PREVIEW_LINES,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(10.dp),
+                    modifier = Modifier.padding(LIST_SPACING),
                 )
             }
-            item.reports.take(3).forEach { rep ->
-                val notePart = rep.notes?.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
-                Text(
-                    text = "• ${rep.reason.uppercase()} by @${rep.reporterUsername}$notePart",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+
+            Column(verticalArrangement = Arrangement.spacedBy(SMALL_GAP)) {
+                item.reports.take(MAX_REPORTER_ITEMS).forEach { rep ->
+                    val notePart = rep.notes?.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty()
+                    Text(
+                        text = "• ${rep.reason.uppercase()} by @${rep.reporterUsername}$notePart",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(ITEM_GAP),
             ) {
                 OutlinedButton(
                     onClick = onDismissReport,
@@ -226,7 +286,7 @@ private fun ResolveReportConfirmDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(ITEM_GAP)) {
                 Text(
                     text = "Comment #${action.item.commentId} by @${action.item.authorUsername}",
                     style = MaterialTheme.typography.bodySmall,
@@ -236,7 +296,7 @@ private fun ResolveReportConfirmDialog(
                     value = notes,
                     onValueChange = { notes = it },
                     label = { Text("Moderator review notes (optional)") },
-                    maxLines = 3,
+                    maxLines = NOTES_MAX_LINES,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -262,59 +322,4 @@ private fun ResolveReportConfirmDialog(
             }
         },
     )
-}
-
-@Composable
-internal fun ManagementErrorState(
-    message: String,
-    onRetry: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error,
-            )
-            Button(onClick = onRetry) {
-                Text("Retry")
-            }
-        }
-    }
-}
-
-@Composable
-internal fun ManagementEmptyState(
-    title: String,
-    subtitle: String,
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
 }
