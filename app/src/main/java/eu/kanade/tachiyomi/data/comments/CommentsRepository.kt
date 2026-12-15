@@ -18,11 +18,11 @@ import eu.kanade.tachiyomi.data.comments.model.CommentumRole
 import eu.kanade.tachiyomi.data.comments.model.CommentumRoleState
 import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
 import eu.kanade.tachiyomi.data.comments.model.VoteResult
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -42,6 +42,22 @@ class CommentsRepository(
 
     private val roleMutex = Mutex()
     private var lastVerifiedAtMs: Long = 0L
+
+    private val _deletedAnnouncementIds = MutableStateFlow<Set<Long>>(emptySet())
+    private val _announcementSyncVersion = MutableStateFlow(0L)
+
+    fun currentDeletedAnnouncementIds(): Set<Long> = _deletedAnnouncementIds.value
+
+    fun currentAnnouncementSyncVersion(): Long = _announcementSyncVersion.value
+
+    fun notifyAnnouncementDeleted(announcementId: Long) {
+        _deletedAnnouncementIds.update { it + announcementId }
+        _announcementSyncVersion.update { it + 1L }
+    }
+
+    fun notifyAnnouncementsChanged() {
+        _announcementSyncVersion.update { it + 1L }
+    }
 
     val currentIdentity: CommentumIdentity?
         get() = (_roleState.value as? CommentumRoleState.Verified)?.identity
@@ -88,37 +104,31 @@ class CommentsRepository(
             // Immediately drop stale role from any previous account before hitting network.
             _roleState.value = CommentumRoleState.Loading
         }
+        val knownAvatar = existing?.takeIf { sameAccount }?.avatarUrl
         return@withLock runCatching {
-            val (baseIdentity, profileIdentity) = coroutineScope {
-                val roleDeferred = async { api.getRole(session) }
-                val profileDeferred = async {
-                    runCatching {
-                        api.getProfile(
-                            session = session,
-                            baseIdentity = CommentumIdentity(
-                                provider = session.provider,
-                                userId = "",
-                                username = session.trackerUsername,
-                                sessionFingerprint = session.fingerprint,
-                            ),
-                        )
-                    }.getOrNull()
+            val baseIdentity = executeWithAuthRecovery(session) { api.getRole(session) }
+            val needsAvatarLookup = baseIdentity.avatarUrl.isNullOrBlank() && knownAvatar.isNullOrBlank()
+            val enriched = if (needsAvatarLookup) {
+                val profile = runCatching { api.getProfile(session, baseIdentity) }.getOrNull()
+                if (profile != null) {
+                    baseIdentity.copy(
+                        avatarUrl = profile.avatarUrl ?: baseIdentity.avatarUrl,
+                        username = profile.username.takeIf { it.isNotBlank() } ?: baseIdentity.username,
+                    )
+                } else {
+                    baseIdentity
                 }
-                roleDeferred.await() to profileDeferred.await()
-            }
-            val enriched = if (profileIdentity != null) {
-                baseIdentity.copy(
-                    avatarUrl = profileIdentity.avatarUrl ?: baseIdentity.avatarUrl,
-                    username = profileIdentity.username.takeIf { it.isNotBlank() } ?: baseIdentity.username,
-                )
             } else {
-                baseIdentity
+                baseIdentity.copy(avatarUrl = baseIdentity.avatarUrl ?: knownAvatar)
             }
             lastVerifiedAtMs = System.currentTimeMillis()
             val verified = CommentumRoleState.Verified(enriched)
             _roleState.value = verified
             verified
         }.getOrElse { err ->
+            if (err is CommentumTransientAuthException && sameAccount && existing != null) {
+                return@getOrElse CommentumRoleState.Verified(existing)
+            }
             lastVerifiedAtMs = 0L
             val isUnauth = err is CommentumUnauthorizedException
             val errorState = CommentumRoleState.Error(
@@ -192,12 +202,31 @@ class CommentsRepository(
         return runCatching { api.searchUsersPublic(session, query) }.getOrDefault(emptyList())
     }
 
-    suspend fun getPublishedAnnouncements(): List<CommentAnnouncement> {
-        return api.getPublishedAnnouncements(authProvider.activeSession())
+    suspend fun getPublishedAnnouncements(includeAuth: Boolean = true): List<CommentAnnouncement> {
+        val session = if (includeAuth) authProvider.activeSession() else null
+        val list = if (session != null) {
+            runCatching { api.getPublishedAnnouncements(session) }
+                .getOrElse { api.getPublishedAnnouncements(session = null) }
+        } else {
+            api.getPublishedAnnouncements(session = null)
+        }
+        val deleted = _deletedAnnouncementIds.value
+        return if (deleted.isEmpty()) list else list.filterNot { it.id in deleted }
     }
 
     suspend fun getPublicAnnouncementDetail(announcementId: Long): CommentAnnouncement? {
-        return api.getPublicAnnouncementDetail(authProvider.activeSession(), announcementId)
+        val session = authProvider.activeSession()
+        return if (session != null) {
+            try {
+                api.getPublicAnnouncementDetail(session, announcementId)
+            } catch (_: CommentumUnauthorizedException) {
+                api.getPublicAnnouncementDetail(session = null, announcementId = announcementId)
+            } catch (_: CommentumRateLimitException) {
+                api.getPublicAnnouncementDetail(session = null, announcementId = announcementId)
+            }
+        } else {
+            api.getPublicAnnouncementDetail(session = null, announcementId = announcementId)
+        }
     }
 
     suspend fun markAnnouncementViewed(announcementId: Long) {
@@ -331,52 +360,88 @@ class CommentsRepository(
 
     suspend fun listAnnouncements(status: String = "all"): List<CommentAnnouncement> =
         withStaffSession { session, _ ->
+            val deleted = _deletedAnnouncementIds.value
             if (status != "all") {
                 return@withStaffSession api.listAnnouncements(session, status)
+                    .filterNot { it.id in deleted }
             }
-            coroutineScope {
-                val allDeferred = async { api.listAnnouncements(session, "all") }
-                val pubDeferred = async { runCatching { api.listAnnouncements(session, "published") }.getOrDefault(emptyList()) }
-                val draftDeferred = async { runCatching { api.listAnnouncements(session, "draft") }.getOrDefault(emptyList()) }
-                val archivedDeferred = async { runCatching { api.listAnnouncements(session, "archived") }.getOrDefault(emptyList()) }
+            val all = api.listAnnouncements(session, "all")
+                .filterNot { it.id in deleted }
+            if (all.isEmpty()) return@withStaffSession emptyList()
 
-                val pubIds = pubDeferred.await().mapTo(HashSet()) { it.id }
-                val draftIds = draftDeferred.await().mapTo(HashSet()) { it.id }
-                val archivedIds = archivedDeferred.await().mapTo(HashSet()) { it.id }
+            // Unauthenticated published read consumes zero AniList Viewer calls.
+            val pubIds = runCatching {
+                api.getPublishedAnnouncements(session = null, limit = PUBLIC_ANNOUNCEMENTS_RESOLVE_LIMIT)
+            }.getOrDefault(emptyList()).mapTo(HashSet()) { it.id }
 
-                allDeferred.await().map { item ->
-                    val exactStatus = when (item.id) {
-                        in pubIds -> "published"
-                        in draftIds -> "draft"
-                        in archivedIds -> "archived"
-                        else -> if (item.publishedAt != null) "archived" else "draft"
-                    }
-                    item.copy(status = exactStatus)
-                }
+            val hasNonPublished = all.any { it.id !in pubIds }
+            val draftIds = if (hasNonPublished) {
+                runCatching {
+                    executeWithAuthRecovery(session) { api.listAnnouncements(session, "draft") }
+                }.getOrDefault(emptyList()).mapTo(HashSet()) { it.id }
+            } else {
+                emptySet()
+            }
+
+            all.map { item ->
+                val exactStatus = resolveAnnouncementStatus(item, pubIds, draftIds)
+                item.copy(status = exactStatus)
             }
         }
+
+    private fun resolveAnnouncementStatus(
+        item: CommentAnnouncement,
+        publishedIds: Set<Long>,
+        draftIds: Set<Long>,
+    ): String = when {
+        item.id in publishedIds -> "published"
+        item.id in draftIds -> "draft"
+        item.status.equals("draft", ignoreCase = true) -> "draft"
+        item.status.equals("archived", ignoreCase = true) -> "archived"
+        item.publishedAt != null -> "archived"
+        else -> "draft"
+    }
 
     suspend fun getAnnouncementDetail(announcementId: Long): CommentAnnouncement? =
         withStaffSession { session, _ -> api.getAnnouncementDetail(session, announcementId) }
 
     suspend fun createAnnouncement(draft: AnnouncementDraftPayload): CommentAnnouncement? =
-        withStaffSession { session, _ -> api.createAnnouncement(session, draft) }
+        withStaffSession { session, _ ->
+            api.createAnnouncement(session, draft).also { created ->
+                if (created != null) {
+                    _deletedAnnouncementIds.update { it - created.id }
+                }
+                notifyAnnouncementsChanged()
+            }
+        }
 
     suspend fun updateAnnouncement(
         announcementId: Long,
         draft: AnnouncementDraftPayload,
     ): CommentAnnouncement? = withStaffSession { session, _ ->
-        api.updateAnnouncement(session, announcementId, draft)
+        api.updateAnnouncement(session, announcementId, draft).also {
+            notifyAnnouncementsChanged()
+        }
     }
 
     suspend fun publishAnnouncement(announcementId: Long) =
-        withStaffSession { session, _ -> api.publishAnnouncement(session, announcementId) }
+        withStaffSession { session, _ ->
+            api.publishAnnouncement(session, announcementId)
+            _deletedAnnouncementIds.update { it - announcementId }
+            notifyAnnouncementsChanged()
+        }
 
     suspend fun archiveAnnouncement(announcementId: Long) =
-        withStaffSession { session, _ -> api.archiveAnnouncement(session, announcementId) }
+        withStaffSession { session, _ ->
+            api.archiveAnnouncement(session, announcementId)
+            notifyAnnouncementsChanged()
+        }
 
     suspend fun deleteAnnouncement(announcementId: Long) =
-        withStaffSession { session, _ -> api.deleteAnnouncement(session, announcementId) }
+        withStaffSession { session, _ ->
+            api.deleteAnnouncement(session, announcementId)
+            notifyAnnouncementDeleted(announcementId)
+        }
 
     suspend fun getAnnouncementAnalytics(announcementId: Long): CommentAnnouncementAnalytics? =
         withStaffSession { session, _ -> api.getAnnouncementAnalytics(session, announcementId) }
@@ -399,6 +464,27 @@ class CommentsRepository(
 
     // endregion
 
+    private suspend fun <T> executeWithAuthRecovery(
+        session: CommentumOAuthSession,
+        block: suspend () -> T,
+    ): T {
+        for (attempt in 0..AUTH_RETRY_ATTEMPTS) {
+            try {
+                return block()
+            } catch (err: CommentumUnauthorizedException) {
+                val directStatus = api.verifyAnilistTokenDirectly(session.accessToken)
+                if (directStatus == DirectAnilistTokenStatus.EXPIRED_OR_REVOKED) {
+                    clearSessionState()
+                    throw err
+                }
+                if (attempt < AUTH_RETRY_ATTEMPTS) {
+                    delay(AUTH_RETRY_BASE_DELAY_MS * (attempt + 1))
+                }
+            }
+        }
+        throw CommentumTransientAuthException()
+    }
+
     private suspend fun <T> withVerifiedSession(
         block: suspend (CommentumOAuthSession, CommentumIdentity) -> T,
     ): T {
@@ -407,14 +493,15 @@ class CommentsRepository(
         val current = currentIdentity?.takeIf { it.sessionFingerprint == session.fingerprint }
             ?: when (val state = refreshRole(force = true)) {
                 is CommentumRoleState.Verified -> state.identity
-                is CommentumRoleState.Error -> throw CommentumUnauthorizedException(state.message)
+                is CommentumRoleState.Error -> if (state.isUnauthorized) {
+                    throw CommentumUnauthorizedException(state.message)
+                } else {
+                    throw CommentumTransientAuthException(state.message)
+                }
                 else -> throw CommentumUnauthorizedException("Sign in with AniList to continue.")
             }
         return try {
-            block(session, current)
-        } catch (err: CommentumUnauthorizedException) {
-            clearSessionState()
-            throw err
+            executeWithAuthRecovery(session) { block(session, current) }
         } catch (err: CommentumForbiddenException) {
             // Role may have been revoked on the backend; force fresh verification.
             refreshRole(force = true)
@@ -432,7 +519,10 @@ class CommentsRepository(
     }
 
     companion object {
-        private const val ROLE_FRESH_WINDOW_MS = 60_000L
+        private const val ROLE_FRESH_WINDOW_MS = 300_000L
         private const val MIN_MENTION_SEARCH_LENGTH = 2
+        private const val PUBLIC_ANNOUNCEMENTS_RESOLVE_LIMIT = 50
+        private const val AUTH_RETRY_ATTEMPTS = 2
+        private const val AUTH_RETRY_BASE_DELAY_MS = 650L
     }
 }

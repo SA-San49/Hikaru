@@ -203,6 +203,7 @@ class AnimeScreen(
                     onMarkAnnouncementRead = screenModel.commentsController::markAnnouncementRead,
                     onAcceptRules = screenModel.commentsController::acceptRules,
                     onRefresh = screenModel.commentsController::refreshFeed,
+                    onSyncAnnouncements = screenModel.commentsController::syncAnnouncementsSilent,
                     onLoadMore = screenModel.commentsController::loadMoreComments,
                     onRetryLoadMore = screenModel.commentsController::retryLoadMore,
                     onApplyFilter = screenModel.commentsController::applyFilter,

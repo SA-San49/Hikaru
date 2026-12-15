@@ -230,4 +230,62 @@ class CommentsSessionControllerTest {
         coVerify { repo.createReport(88L, CommentReportReason.SPAM, "bot link") }
         assertEquals("Report submitted for moderator review.", controller.state.value.statusMessage)
     }
+
+    @Test
+    fun `live announcement sync removes server-deleted items and 404 detail evicts immediately`() = runTest {
+        val ann10 = CommentAnnouncement(id = 10L, title = "Old", shortDescription = "Old", status = "published")
+        val ann11 = CommentAnnouncement(id = 11L, title = "Live", shortDescription = "Live", status = "published")
+        val repo = mockk<CommentsRepository>(relaxed = true)
+        every { repo.hasAnyLoggedInProvider() } returns true
+        every { repo.availableProviders() } returns listOf(CommentumProvider.ANILIST)
+        every { repo.currentDeletedAnnouncementIds() } returns emptySet()
+        coEvery { repo.refreshRole(any()) } returns CommentumRoleState.Verified(verifiedIdentity)
+        coEvery { repo.getPublishedAnnouncements(includeAuth = true) } returns listOf(ann10, ann11)
+        coEvery { repo.getPublishedAnnouncements(includeAuth = false) } returns listOf(ann11)
+        coEvery { repo.getPublicAnnouncementDetail(11L) } throws
+            CommentumApiException(CommentumApiException.HTTP_NOT_FOUND, "Not found")
+        coEvery {
+            repo.getMediaComments(154587L, page = 1, limit = 20, sort = CommentSort.NEWEST)
+        } returns CommentsPage(comments = emptyList(), page = 1, total = 0, totalPages = 1)
+
+        val controller = createController(this, repo)
+        controller.open(testAnime, emptyList(), emptyList(), currentEpisode = null)
+        advanceUntilIdle()
+        assertEquals(listOf(10L, 11L), controller.state.value.announcements.map { it.id }.sorted())
+
+        controller.syncAnnouncementsSilent()
+        advanceUntilIdle()
+        assertEquals(listOf(11L), controller.state.value.announcements.map { it.id })
+
+        controller.toggleAnnouncementExpanded(ann11)
+        advanceUntilIdle()
+        assertTrue(controller.state.value.announcements.isEmpty())
+    }
+
+    @Test
+    fun `non-unauthorized role refresh error keeps verified user in READY state`() = runTest {
+        val repo = mockk<CommentsRepository>(relaxed = true)
+        every { repo.hasAnyLoggedInProvider() } returns true
+        every { repo.availableProviders() } returns listOf(CommentumProvider.ANILIST)
+        every { repo.currentDeletedAnnouncementIds() } returns emptySet()
+        coEvery { repo.refreshRole(any()) } returnsMany listOf(
+            CommentumRoleState.Verified(verifiedIdentity),
+            CommentumRoleState.Error("Server busy", isUnauthorized = false),
+        )
+        coEvery { repo.getPublishedAnnouncements(any()) } returns emptyList()
+        coEvery {
+            repo.getMediaComments(154587L, page = 1, limit = 20, sort = CommentSort.NEWEST)
+        } returns CommentsPage(comments = emptyList(), page = 1, total = 0, totalPages = 1)
+
+        val controller = createController(this, repo)
+        controller.open(testAnime, emptyList(), emptyList(), currentEpisode = null)
+        advanceUntilIdle()
+        assertEquals(CommentAuthStep.READY, controller.state.value.authStep)
+        assertEquals(verifiedIdentity, controller.state.value.currentIdentity)
+
+        controller.syncAuth()
+        advanceUntilIdle()
+        assertEquals(CommentAuthStep.READY, controller.state.value.authStep)
+        assertEquals(verifiedIdentity, controller.state.value.currentIdentity)
+    }
 }

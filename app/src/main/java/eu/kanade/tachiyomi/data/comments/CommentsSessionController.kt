@@ -131,11 +131,13 @@ class CommentsSessionController(
         }
         currentAnime = anime
         currentTrackItems = trackItems
+        val deletedAnnouncementIds = repository.currentDeletedAnnouncementIds()
         _state.update {
             val base = if (switchingAnime) {
                 it.copy(
                     resolvedMedia = null,
                     threads = persistentListOf(),
+                    announcements = persistentListOf(),
                     page = 1,
                     totalPages = 1,
                     hasMorePages = false,
@@ -152,7 +154,11 @@ class CommentsSessionController(
                     ),
                 )
             } else {
-                it
+                val pruned = it.announcements.filterNot { ann -> ann.id in deletedAnnouncementIds }.toImmutableList()
+                it.copy(
+                    announcements = pruned,
+                    expandedAnnouncementId = it.expandedAnnouncementId?.takeUnless { id -> id in deletedAnnouncementIds },
+                )
             }
             base.copy(
                 isOpen = true,
@@ -180,6 +186,15 @@ class CommentsSessionController(
     }
 
     fun onHostResumed() {
+        val deletedIds = repository.currentDeletedAnnouncementIds()
+        if (deletedIds.isNotEmpty()) {
+            _state.update { st ->
+                st.copy(
+                    announcements = st.announcements.filterNot { it.id in deletedIds }.toImmutableList(),
+                    expandedAnnouncementId = st.expandedAnnouncementId?.takeUnless { it in deletedIds },
+                )
+            }
+        }
         if (!_state.value.isOpen) return
         _state.update {
             it.copy(availableProviders = repository.availableProviders().toImmutableList())
@@ -190,7 +205,14 @@ class CommentsSessionController(
             (activeSession != null && _state.value.authStep == CommentAuthStep.NEEDS_ANILIST_LOGIN)
         if (accountChanged) {
             evaluateSessionAndLoad(forceRoleRefresh = true)
+        } else if (_state.value.authStep == CommentAuthStep.READY) {
+            loadAnnouncements(silent = true, includeAuth = false)
         }
+    }
+
+    fun syncAnnouncementsSilent() {
+        if (!_state.value.isOpen || _state.value.authStep != CommentAuthStep.READY) return
+        loadAnnouncements(silent = true, includeAuth = false)
     }
 
     fun syncAuth() {
@@ -222,9 +244,10 @@ class CommentsSessionController(
     }
 
     fun refreshFeed() {
+        val needsRoleCheck = _state.value.currentIdentity == null || _state.value.authStep != CommentAuthStep.READY
         evaluateSessionAndLoad(
             skipResolveIfReady = true,
-            forceRoleRefresh = true,
+            forceRoleRefresh = needsRoleCheck,
         )
     }
 
@@ -237,33 +260,54 @@ class CommentsSessionController(
         _state.update { it.copy(expandedAnnouncementId = announcement.id) }
         scope.launch {
             runCatching { repository.markAnnouncementViewed(announcement.id) }
+                .onFailure { err ->
+                    if (err is CommentumApiException && err.isNotFound) {
+                        removeDeletedAnnouncementLocally(announcement.id)
+                    }
+                }
         }
         if (announcement.fullContent.isBlank()) {
             _state.update { it.copy(loadingAnnouncementDetailId = announcement.id) }
             scope.launch {
-                val detail = runCatching { repository.getPublicAnnouncementDetail(announcement.id) }
-                    .getOrNull()
-                _state.update { st ->
-                    val nextList = if (detail != null) {
-                        st.announcements.map { item ->
-                            if (item.id == announcement.id) {
-                                detail.copy(isRead = item.isRead || detail.isRead)
+                runCatching { repository.getPublicAnnouncementDetail(announcement.id) }
+                    .onSuccess { detail ->
+                        _state.update { st ->
+                            val nextList = if (detail != null) {
+                                st.announcements.map { item ->
+                                    if (item.id == announcement.id) {
+                                        detail.copy(isRead = item.isRead || detail.isRead)
+                                    } else {
+                                        item
+                                    }
+                                }.toImmutableList()
                             } else {
-                                item
+                                st.announcements
                             }
-                        }.toImmutableList()
-                    } else {
-                        st.announcements
+                            st.copy(
+                                announcements = nextList,
+                                loadingAnnouncementDetailId = if (st.loadingAnnouncementDetailId == announcement.id) {
+                                    null
+                                } else {
+                                    st.loadingAnnouncementDetailId
+                                },
+                            )
+                        }
                     }
-                    st.copy(
-                        announcements = nextList,
-                        loadingAnnouncementDetailId = if (st.loadingAnnouncementDetailId == announcement.id) {
-                            null
+                    .onFailure { err ->
+                        if (err is CommentumApiException && err.isNotFound) {
+                            removeDeletedAnnouncementLocally(announcement.id)
                         } else {
-                            st.loadingAnnouncementDetailId
-                        },
-                    )
-                }
+                            _state.update { st ->
+                                st.copy(
+                                    loadingAnnouncementDetailId = if (st.loadingAnnouncementDetailId == announcement.id) {
+                                        null
+                                    } else {
+                                        st.loadingAnnouncementDetailId
+                                    },
+                                )
+                            }
+                        }
+                    }
             }
         }
     }
@@ -279,6 +323,22 @@ class CommentsSessionController(
         }
         scope.launch {
             runCatching { repository.markAnnouncementRead(announcementId) }
+                .onFailure { err ->
+                    if (err is CommentumApiException && err.isNotFound) {
+                        removeDeletedAnnouncementLocally(announcementId)
+                    }
+                }
+        }
+    }
+
+    private fun removeDeletedAnnouncementLocally(announcementId: Long) {
+        repository.notifyAnnouncementDeleted(announcementId)
+        _state.update { st ->
+            st.copy(
+                announcements = st.announcements.filterNot { it.id == announcementId }.toImmutableList(),
+                expandedAnnouncementId = st.expandedAnnouncementId?.takeUnless { it == announcementId },
+                loadingAnnouncementDetailId = st.loadingAnnouncementDetailId?.takeUnless { it == announcementId },
+            )
         }
     }
 
@@ -1061,7 +1121,7 @@ class CommentsSessionController(
                                 isResolvingMedia = false,
                             )
                         }
-                    } else {
+                    } else if (_state.value.currentIdentity == null) {
                         _state.update { it.copy(authError = roleState.message) }
                     }
                 }
@@ -1086,24 +1146,44 @@ class CommentsSessionController(
         }
     }
 
-    private fun loadAnnouncements() {
+    private fun loadAnnouncements(
+        silent: Boolean = false,
+        includeAuth: Boolean = true,
+    ) {
         announcementsJob?.cancel()
-        _state.update { it.copy(isLoadingAnnouncements = true) }
+        if (!silent) {
+            _state.update { it.copy(isLoadingAnnouncements = true) }
+        }
         announcementsJob = scope.launch {
-            runCatching { repository.getPublishedAnnouncements() }
+            runCatching { repository.getPublishedAnnouncements(includeAuth = includeAuth) }
                 .onSuccess { list ->
-                    val sorted = list
-                        .filter { it.status.equals("published", ignoreCase = true) }
-                        .sortedWith(
-                            compareByDescending<CommentAnnouncement> { it.pinned }
-                                .thenByDescending { it.featured }
-                                .thenByDescending { it.priority }
-                                .thenByDescending { it.publishedAt.orEmpty() },
-                        )
-                        .toImmutableList()
-                    _state.update {
-                        it.copy(
+                    val deletedIds = repository.currentDeletedAnnouncementIds()
+                    _state.update { st ->
+                        val previousById = st.announcements.associateBy { it.id }
+                        val sorted = list
+                            .filter { it.status.equals("published", ignoreCase = true) && it.id !in deletedIds }
+                            .map { fresh ->
+                                val prev = previousById[fresh.id]
+                                if (prev != null) {
+                                    fresh.copy(
+                                        isRead = fresh.isRead || prev.isRead,
+                                        fullContent = fresh.fullContent.ifBlank { prev.fullContent },
+                                    )
+                                } else {
+                                    fresh
+                                }
+                            }
+                            .sortedWith(
+                                compareByDescending<CommentAnnouncement> { it.pinned }
+                                    .thenByDescending { it.featured }
+                                    .thenByDescending { it.priority }
+                                    .thenByDescending { it.publishedAt.orEmpty() },
+                            )
+                            .toImmutableList()
+                        val remainingIds = sorted.mapTo(HashSet()) { it.id }
+                        st.copy(
                             announcements = sorted,
+                            expandedAnnouncementId = st.expandedAnnouncementId?.takeIf { it in remainingIds },
                             isLoadingAnnouncements = false,
                         )
                     }

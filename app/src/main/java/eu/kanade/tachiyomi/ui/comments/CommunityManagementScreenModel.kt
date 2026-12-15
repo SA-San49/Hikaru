@@ -107,6 +107,7 @@ class CommunityManagementScreenModel(
 ) : StateScreenModel<CommunityManagementState>(CommunityManagementState()) {
 
     private var usersJob: Job? = null
+    private var usersBundleJob: Job? = null
 
     init {
         refreshRoleAndActiveTab()
@@ -142,13 +143,23 @@ class CommunityManagementScreenModel(
                     }
                 }
                 is CommentumRoleState.Error -> {
-                    mutableState.update {
-                        it.copy(
-                            isVerifyingRole = false,
-                            identity = null,
-                            visibleTabs = persistentListOf(),
-                            accessError = roleState.message,
-                        )
+                    val existingIdentity = state.value.identity
+                    if (!roleState.isUnauthorized && existingIdentity != null && existingIdentity.isStaff) {
+                        mutableState.update {
+                            it.copy(
+                                isVerifyingRole = false,
+                                statusMessage = roleState.message,
+                            )
+                        }
+                    } else {
+                        mutableState.update {
+                            it.copy(
+                                isVerifyingRole = false,
+                                identity = null,
+                                visibleTabs = persistentListOf(),
+                                accessError = roleState.message,
+                            )
+                        }
                     }
                 }
                 CommentumRoleState.SignedOut,
@@ -189,13 +200,7 @@ class CommunityManagementScreenModel(
     private fun loadTabData(tab: ManagementTab) {
         when (tab) {
             ManagementTab.REPORTS -> loadReports()
-            ManagementTab.USERS -> {
-                loadUserStats()
-                loadModerationQueue()
-                if (state.value.userFilter != UserDirectoryFilter.FLAGGED) {
-                    loadUsersImmediate(state.value.userFilter, state.value.userSearchQuery)
-                }
-            }
+            ManagementTab.USERS -> loadUsersTabSequentially()
             ManagementTab.ANNOUNCEMENTS -> loadAnnouncements(state.value.announcementStatusFilter)
             ManagementTab.STAFF -> loadStaff()
         }
@@ -232,10 +237,7 @@ class CommunityManagementScreenModel(
         reviewNotes: String?,
     ) = runAction(
         successMessage = if (deleteComment) "Report resolved and comment deleted." else "Report $resolution.",
-        onSuccess = {
-            loadReports()
-            loadModerationQueue()
-        },
+        onSuccess = { loadReports() },
     ) {
         repository.resolveReport(
             commentId = commentId,
@@ -249,37 +251,56 @@ class CommunityManagementScreenModel(
 
     // region Users & Moderation
 
-    private fun loadUserStats() {
-        screenModelScope.launch {
-            runCatching { repository.getUserStats() }
-                .onSuccess { stats ->
-                    mutableState.update { it.copy(userStats = stats) }
-                }
+    private fun loadUsersTabSequentially() {
+        usersBundleJob?.cancel()
+        usersJob?.cancel()
+        val filter = state.value.userFilter
+        val query = state.value.userSearchQuery
+        usersBundleJob = screenModelScope.launch {
+            if (filter == UserDirectoryFilter.FLAGGED) {
+                executeLoadModerationQueue()
+                executeLoadUserStats()
+            } else {
+                executeLoadUsers(filter, query)
+                executeLoadUserStats()
+                executeLoadModerationQueue()
+            }
         }
+    }
+
+    private suspend fun executeLoadUserStats() {
+        runCatching { repository.getUserStats() }
+            .onSuccess { stats ->
+                mutableState.update { it.copy(userStats = stats) }
+            }
     }
 
     fun loadModerationQueue() {
         screenModelScope.launch {
-            mutableState.update { it.copy(isLoadingModerationQueue = true, moderationQueueError = null) }
-            runCatching { repository.getModerationQueue() }
-                .onSuccess { list ->
-                    mutableState.update {
-                        it.copy(
-                            isLoadingModerationQueue = false,
-                            moderationQueue = list.filterNot { item -> item.isDeleted }.toImmutableList(),
-                        )
-                    }
-                }
-                .onFailure { err ->
-                    mutableState.update {
-                        it.copy(
-                            isLoadingModerationQueue = false,
-                            moderationQueueError = err.message ?: "Failed to load flagged queue.",
-                        )
-                    }
-                    syncRoleAfterAuthError(err)
-                }
+            executeLoadModerationQueue()
         }
+    }
+
+    private suspend fun executeLoadModerationQueue() {
+        mutableState.update { it.copy(isLoadingModerationQueue = true, moderationQueueError = null) }
+        runCatching { repository.getModerationQueue() }
+            .onSuccess { list ->
+                mutableState.update {
+                    it.copy(
+                        isLoadingModerationQueue = false,
+                        moderationQueue = list.filterNot { item -> item.isDeleted }.toImmutableList(),
+                    )
+                }
+            }
+            .onFailure { err ->
+                mutableState.update {
+                    it.copy(
+                        isLoadingModerationQueue = false,
+                        moderationQueueError = err.message ?: "Failed to load flagged queue.",
+                    )
+                }
+                syncRoleAfterAuthError(err)
+            }
     }
 
     fun setUserFilter(filter: UserDirectoryFilter) {
@@ -452,19 +473,31 @@ class CommunityManagementScreenModel(
     fun deleteFlaggedComment(commentId: Long) = runAction(
         successMessage = "Flagged comment deleted.",
         onSuccess = {
-            loadModerationQueue()
-            loadReports()
-            loadUserStats()
+            mutableState.update { st ->
+                st.copy(moderationQueue = st.moderationQueue.filterNot { it.commentId == commentId }.toImmutableList())
+            }
+            usersBundleJob?.cancel()
+            usersBundleJob = screenModelScope.launch {
+                executeLoadModerationQueue()
+                executeLoadUserStats()
+            }
         },
     ) {
         repository.deleteComment(commentId, asModerator = true)
     }
 
     private fun refreshUsersSection(affectedUser: CommentModerationUser) {
-        loadUserStats()
-        loadUsersImmediate(state.value.userFilter, state.value.userSearchQuery)
-        if (state.value.inspectedUserHistory?.user?.qualifiedId == affectedUser.qualifiedId) {
-            inspectUserHistory(affectedUser)
+        val filter = state.value.userFilter
+        val query = state.value.userSearchQuery
+        val shouldReloadHistory = state.value.inspectedUserHistory?.user?.qualifiedId == affectedUser.qualifiedId
+        usersBundleJob?.cancel()
+        usersJob?.cancel()
+        usersBundleJob = screenModelScope.launch {
+            executeLoadUsers(filter, query)
+            executeLoadUserStats()
+            if (shouldReloadHistory) {
+                inspectUserHistory(affectedUser)
+            }
         }
     }
 
@@ -486,8 +519,12 @@ class CommunityManagementScreenModel(
             mutableState.update { it.copy(isLoadingAnnouncements = true, announcementsError = null) }
             runCatching { repository.listAnnouncements(status) }
                 .onSuccess { list ->
+                    val deletedIds = repository.currentDeletedAnnouncementIds()
                     mutableState.update {
-                        it.copy(isLoadingAnnouncements = false, announcements = list.toImmutableList())
+                        it.copy(
+                            isLoadingAnnouncements = false,
+                            announcements = list.filterNot { ann -> ann.id in deletedIds }.toImmutableList(),
+                        )
                     }
                 }
                 .onFailure { err ->
@@ -602,8 +639,17 @@ class CommunityManagementScreenModel(
     }
 
     fun deleteAnnouncement(announcementId: Long) = runAction(
-        successMessage = "Announcement deleted.",
-        onSuccess = { loadAnnouncements() },
+        successMessage = "Announcement deleted across all anime.",
+        onSuccess = {
+            mutableState.update { st ->
+                st.copy(
+                    announcements = st.announcements.filterNot { it.id == announcementId }.toImmutableList(),
+                    editingAnnouncementDetail = st.editingAnnouncementDetail?.takeUnless { it.id == announcementId },
+                    selectedAnalytics = st.selectedAnalytics?.takeUnless { it.announcementId == announcementId },
+                )
+            }
+            loadAnnouncements()
+        },
     ) {
         repository.deleteAnnouncement(announcementId)
     }

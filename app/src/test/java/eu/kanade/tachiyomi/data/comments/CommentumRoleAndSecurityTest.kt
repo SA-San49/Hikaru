@@ -196,4 +196,94 @@ class CommentumRoleAndSecurityTest {
         assertEquals(CommentumRole.USER, repo.currentRole)
         coVerify(exactly = 2) { api.getRole(modSession) }
     }
+
+    @Test
+    fun `transient 401 when AniList token is valid retries and records deleted announcement`() = runTest {
+        val api = mockk<CommentumApi>()
+        val authProvider = mockk<CommentumAuthProvider>()
+        val repo = CommentsRepository(api, authProvider)
+
+        val ownerSession = CommentumOAuthSession(CommentumProvider.ANILIST, "tok-valid", "owner", "al:owner:1")
+        every { authProvider.activeSession(any()) } returns ownerSession
+        coEvery { api.getRole(ownerSession) } returns CommentumIdentity(
+            provider = CommentumProvider.ANILIST,
+            userId = "7681631",
+            username = "owner",
+            avatarUrl = "https://example.com/a.png",
+            role = CommentumRole.OWNER,
+            sessionFingerprint = ownerSession.fingerprint,
+        )
+        coEvery { api.verifyAnilistTokenDirectly("tok-valid") } returns DirectAnilistTokenStatus.VALID
+        var calls = 0
+        coEvery { api.deleteAnnouncement(ownerSession, 42L) } coAnswers {
+            calls += 1
+            if (calls == 1) {
+                throw CommentumUnauthorizedException("Invalid or expired access token")
+            }
+            ""
+        }
+
+        repo.refreshRole(force = true)
+        repo.deleteAnnouncement(42L)
+
+        assertEquals(2, calls)
+        assertEquals(CommentumRole.OWNER, repo.currentRole)
+        assertTrue(42L in repo.currentDeletedAnnouncementIds())
+    }
+
+    @Test
+    fun `repeated transient 401 throws CommentumTransientAuthException without clearing verified identity`() = runTest {
+        val api = mockk<CommentumApi>()
+        val authProvider = mockk<CommentumAuthProvider>()
+        val repo = CommentsRepository(api, authProvider)
+
+        val ownerSession = CommentumOAuthSession(CommentumProvider.ANILIST, "tok-busy", "owner", "al:owner:2")
+        every { authProvider.activeSession(any()) } returns ownerSession
+        coEvery { api.getRole(ownerSession) } returns CommentumIdentity(
+            provider = CommentumProvider.ANILIST,
+            userId = "7681631",
+            username = "owner",
+            avatarUrl = "https://example.com/a.png",
+            role = CommentumRole.OWNER,
+            sessionFingerprint = ownerSession.fingerprint,
+        )
+        coEvery { api.verifyAnilistTokenDirectly("tok-busy") } returns DirectAnilistTokenStatus.VALID
+        coEvery { api.deleteAnnouncement(ownerSession, 99L) } throws
+            CommentumUnauthorizedException("Invalid or expired access token")
+
+        repo.refreshRole(force = true)
+        val err = runCatching { repo.deleteAnnouncement(99L) }.exceptionOrNull()
+
+        assertTrue(err is CommentumTransientAuthException)
+        assertEquals(CommentumRole.OWNER, repo.currentRole)
+        assertFalse(99L in repo.currentDeletedAnnouncementIds())
+    }
+
+    @Test
+    fun `confirmed expired AniList token clears session and throws unauthorized`() = runTest {
+        val api = mockk<CommentumApi>()
+        val authProvider = mockk<CommentumAuthProvider>()
+        val repo = CommentsRepository(api, authProvider)
+
+        val ownerSession = CommentumOAuthSession(CommentumProvider.ANILIST, "tok-dead", "owner", "al:owner:3")
+        every { authProvider.activeSession(any()) } returns ownerSession
+        coEvery { api.getRole(ownerSession) } returns CommentumIdentity(
+            provider = CommentumProvider.ANILIST,
+            userId = "7681631",
+            username = "owner",
+            avatarUrl = "https://example.com/a.png",
+            role = CommentumRole.OWNER,
+            sessionFingerprint = ownerSession.fingerprint,
+        )
+        coEvery { api.verifyAnilistTokenDirectly("tok-dead") } returns DirectAnilistTokenStatus.EXPIRED_OR_REVOKED
+        coEvery { api.deleteAnnouncement(ownerSession, 77L) } throws
+            CommentumUnauthorizedException("Invalid or expired access token")
+
+        repo.refreshRole(force = true)
+        val err = runCatching { repo.deleteAnnouncement(77L) }.exceptionOrNull()
+
+        assertTrue(err is CommentumUnauthorizedException)
+        assertNull(repo.currentIdentity)
+        assertEquals(CommentumRoleState.SignedOut, repo.roleState.value)
+    }
 }

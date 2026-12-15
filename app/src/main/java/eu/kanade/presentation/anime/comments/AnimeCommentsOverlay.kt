@@ -3,7 +3,6 @@ package eu.kanade.presentation.anime.comments
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -155,6 +154,7 @@ import eu.kanade.tachiyomi.util.system.copyToClipboard
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val INITIAL_SHEET_FRACTION = 0.72f
@@ -197,6 +197,7 @@ private val ANNOUNCEMENT_DOT_SIZE = 7.dp
 private val ANNOUNCEMENT_PROGRESS_SIZE = 16.dp
 private val ANNOUNCEMENT_PROGRESS_STROKE = 2.dp
 private const val ANNOUNCEMENT_PINNED_BG_ALPHA = 0.45f
+private const val ANNOUNCEMENT_LIVE_SYNC_MS = 12_000L
 private val SKELETON_TOP_PADDING = 12.dp
 private val SKELETON_ANNOUNCEMENT_TOP_PADDING = 6.dp
 private val ANNOUNCEMENT_SECTION_PAD_H = 16.dp
@@ -260,6 +261,7 @@ data class AnimeCommentsOverlayActions(
     val onDismissWarning: () -> Unit,
     val onClearStatusMessage: () -> Unit,
     val onEpisodeJump: (Int) -> Unit,
+    val onSyncAnnouncements: () -> Unit = {},
 )
 
 // ANZ -->
@@ -304,6 +306,15 @@ fun AnimeCommentsOverlay(
     // ANZ <--
     var pendingReport by remember { mutableStateOf<CommentItem?>(null) }
     var lightboxUrl by remember { mutableStateOf<String?>(null) }
+    val latestSyncAnnouncements by rememberUpdatedState(actions.onSyncAnnouncements)
+
+    LaunchedEffect(uiState.isOpen, uiState.authStep) {
+        if (!uiState.isOpen || uiState.authStep != CommentAuthStep.READY) return@LaunchedEffect
+        while (true) {
+            delay(ANNOUNCEMENT_LIVE_SYNC_MS)
+            latestSyncAnnouncements()
+        }
+    }
 
     // Layer 3 -> Layer 2 -> Layer 1 BackHandler unwinding
     BackHandler(enabled = uiState.isOpen) {

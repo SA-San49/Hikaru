@@ -23,6 +23,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.CacheControl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -64,6 +65,16 @@ class CommentumRateLimitException(
     val retryAfterSeconds: Long,
     message: String = "Too many requests. Try again in ${retryAfterSeconds}s.",
 ) : CommentumApiException(HTTP_TOO_MANY_REQUESTS, message)
+
+class CommentumTransientAuthException(
+    message: String = "Comment server is temporarily busy verifying your AniList session. Please retry in a moment.",
+) : CommentumApiException(HTTP_TOO_MANY_REQUESTS, message)
+
+enum class DirectAnilistTokenStatus {
+    VALID,
+    EXPIRED_OR_REVOKED,
+    INDETERMINATE,
+}
 
 data class AnnouncementDraftPayload(
     val title: String,
@@ -121,6 +132,7 @@ class CommentumApi(
     private val baseUrl: String = DEFAULT_BASE_URL,
 ) {
     private val client = networkHelper.client.newBuilder()
+        .cache(null)
         .connectTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .readTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .writeTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -147,6 +159,7 @@ class CommentumApi(
             .build()
         val request = Request.Builder()
             .url(url)
+            .noCache()
             .get()
             .build()
         val body = executeWithGuards(request)
@@ -622,7 +635,8 @@ class CommentumApi(
             .addQueryParameter("status", "published")
             .addQueryParameter("include_read", "true")
             .addQueryParameter("limit", limit.coerceIn(1, ANNOUNCEMENTS_PAGE_LIMIT).toString())
-        val reqBuilder = Request.Builder().url(urlBuilder.build()).get()
+            .addQueryParameter("_ts", System.currentTimeMillis().toString())
+        val reqBuilder = Request.Builder().url(urlBuilder.build()).noCache().get()
         if (session != null) {
             reqBuilder
                 .header("x-client-type", session.provider.apiValue)
@@ -638,8 +652,9 @@ class CommentumApi(
     ): CommentAnnouncement? = withIOContext {
         val url = "$baseUrl/announcements/$announcementId".toHttpUrl().newBuilder()
             .addQueryParameter("app_id", HIKARU_APP_ID)
+            .addQueryParameter("_ts", System.currentTimeMillis().toString())
             .build()
-        val reqBuilder = Request.Builder().url(url).get()
+        val reqBuilder = Request.Builder().url(url).noCache().get()
         if (session != null) {
             reqBuilder
                 .header("x-client-type", session.provider.apiValue)
@@ -688,9 +703,11 @@ class CommentumApi(
             .addQueryParameter("status", status)
             .addQueryParameter("include_read", "true")
             .addQueryParameter("limit", ANNOUNCEMENTS_PAGE_LIMIT.toString())
+            .addQueryParameter("_ts", System.currentTimeMillis().toString())
             .build()
         val request = Request.Builder()
             .url(url)
+            .noCache()
             .header("x-client-type", session.provider.apiValue)
             .header("x-access-token", session.accessToken)
             .get()
@@ -705,9 +722,11 @@ class CommentumApi(
     ): CommentAnnouncement? = withIOContext {
         val url = "$baseUrl/announcements/$announcementId".toHttpUrl().newBuilder()
             .addQueryParameter("app_id", HIKARU_APP_ID)
+            .addQueryParameter("_ts", System.currentTimeMillis().toString())
             .build()
         val request = Request.Builder()
             .url(url)
+            .noCache()
             .header("x-client-type", session.provider.apiValue)
             .header("x-access-token", session.accessToken)
             .get()
@@ -790,9 +809,11 @@ class CommentumApi(
     ): CommentAnnouncementAnalytics? = withIOContext {
         val url = "$baseUrl/announcements/$announcementId/analytics".toHttpUrl().newBuilder()
             .addQueryParameter("app_id", HIKARU_APP_ID)
+            .addQueryParameter("_ts", System.currentTimeMillis().toString())
             .build()
         val request = Request.Builder()
             .url(url)
+            .noCache()
             .header("x-client-type", session.provider.apiValue)
             .header("x-access-token", session.accessToken)
             .get()
@@ -802,8 +823,12 @@ class CommentumApi(
     }
 
     suspend fun listStaff(session: CommentumOAuthSession): List<CommentStaffMember> = withIOContext {
+        val url = "$baseUrl/announcements/staff".toHttpUrl().newBuilder()
+            .addQueryParameter("_ts", System.currentTimeMillis().toString())
+            .build()
         val request = Request.Builder()
-            .url("$baseUrl/announcements/staff")
+            .url(url)
+            .noCache()
             .header("x-client-type", session.provider.apiValue)
             .header("x-access-token", session.accessToken)
             .get()
@@ -867,6 +892,43 @@ class CommentumApi(
     }
 
     // endregion
+
+    /**
+     * Queries AniList directly from the user's device to distinguish a genuinely expired/revoked
+     * OAuth token from a transient 401 caused by Supabase Edge Functions hitting AniList rate limits.
+     */
+    suspend fun verifyAnilistTokenDirectly(accessToken: String): DirectAnilistTokenStatus = withIOContext {
+        if (accessToken.isBlank()) return@withIOContext DirectAnilistTokenStatus.EXPIRED_OR_REVOKED
+        val payload = JsonObject(mapOf("query" to JsonPrimitive("query { Viewer { id } }")))
+        val request = Request.Builder()
+            .url(ANILIST_GRAPHQL_URL)
+            .noCache()
+            .header("Authorization", "Bearer $accessToken")
+            .header("Accept", "application/json")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        runCatching {
+            client.newCall(request).await().use { response ->
+                val body = response.body.string()
+                val code = response.code
+                val invalidTokenBody = body.contains("Invalid token", ignoreCase = true)
+                when {
+                    code == HTTP_OK && body.contains("\"Viewer\"") && !body.contains("\"Viewer\":null") -> {
+                        DirectAnilistTokenStatus.VALID
+                    }
+                    code == CommentumApiException.HTTP_UNAUTHORIZED || (code == HTTP_BAD_REQUEST && invalidTokenBody) -> {
+                        DirectAnilistTokenStatus.EXPIRED_OR_REVOKED
+                    }
+                    else -> DirectAnilistTokenStatus.INDETERMINATE
+                }
+            }
+        }.getOrDefault(DirectAnilistTokenStatus.INDETERMINATE)
+    }
+
+    private fun Request.Builder.noCache(): Request.Builder = this
+        .cacheControl(CacheControl.FORCE_NETWORK)
+        .header("Cache-Control", "no-cache, no-store, must-revalidate")
+        .header("Pragma", "no-cache")
 
     private suspend fun postJson(url: String, body: JsonObject): String {
         val request = Request.Builder()
@@ -933,6 +995,9 @@ class CommentumApi(
     companion object {
         const val DEFAULT_BASE_URL = "https://zlozrvndksllbijznuho.supabase.co/functions/v1"
         const val HIKARU_APP_ID = "hikaru"
+        private const val ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
+        private const val HTTP_OK = 200
+        private const val HTTP_BAD_REQUEST = 400
         private const val TIMEOUT_SECONDS = 25L
         private const val MAX_PAGE_LIMIT = 50
         private const val MAX_USER_LIST_LIMIT = 100
