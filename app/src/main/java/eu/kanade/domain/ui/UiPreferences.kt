@@ -245,6 +245,7 @@ class UiPreferences(
     fun hazeEnabled() = preferenceStore.getBoolean("pref_haze_enabled", false)
 
     fun animeDetailsFabOnLeft() = preferenceStore.getBoolean("anime_details_fab_on_left", false)
+    fun showComments() = preferenceStore.getBoolean("pref_show_comments", true)
     // SY <--
 
     companion object {

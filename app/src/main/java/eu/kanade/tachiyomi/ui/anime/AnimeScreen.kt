@@ -19,6 +19,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import cafe.adriel.voyager.core.model.rememberScreenModel
@@ -29,6 +30,9 @@ import eu.kanade.core.util.ifSourcesLoaded
 import eu.kanade.domain.anime.model.hasCustomCover
 import tachiyomi.domain.anime.model.toSAnime
 import eu.kanade.presentation.anime.AnimeScreen
+import eu.kanade.presentation.anime.comments.AnimeCommentsOverlay
+import eu.kanade.presentation.anime.comments.AnimeCommentsOverlayActions
+import eu.kanade.tachiyomi.ui.comments.CommunityManagementScreen
 import eu.kanade.presentation.theme.DynamicTachiyomiTheme
 import eu.kanade.tachiyomi.util.system.CoverColorObserver
 import tachiyomi.domain.anime.model.asAnimeCover
@@ -39,6 +43,11 @@ import eu.kanade.presentation.anime.EpisodeSettingsDialog
 import eu.kanade.domain.connections.service.ConnectionsPreferences
 import eu.kanade.presentation.anime.components.AnimeCoverDialog
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
+import eu.kanade.tachiyomi.data.track.TrackerManager
+import eu.kanade.tachiyomi.data.track.anilist.AnilistApi
+import eu.kanade.tachiyomi.util.system.openInBrowser
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import eu.kanade.presentation.anime.components.ClearAnimeDialog
 import eu.kanade.presentation.anime.components.DeleteEpisodesDialog
@@ -165,6 +174,75 @@ class AnimeScreen(
         val vibrantColor = vibrantColors[successState.anime.id] ?: successState.anime.asAnimeCover().vibrantCoverColor
 
         DynamicTachiyomiTheme(colorSeed = vibrantColor) {
+            val commentsState by screenModel.commentsController.state.collectAsStateWithLifecycle()
+            val trackerManager: TrackerManager = remember { Injekt.get() }
+            var jumpToEpisodeNumber by remember { mutableStateOf<Int?>(null) }
+
+            LifecycleResumeEffect(commentsState.isOpen) {
+                if (commentsState.isOpen) {
+                    screenModel.commentsController.onHostResumed()
+                }
+                onPauseOrDispose { }
+            }
+
+            val commentsActions = remember(screenModel, context, navigator) {
+                AnimeCommentsOverlayActions(
+                    onDismiss = screenModel.commentsController::close,
+                    onAnilistLogin = {
+                        context.openInBrowser(
+                            AnilistApi.authUrl(),
+                            forceDefaultBrowser = true,
+                        )
+                    },
+                    onSyncAuth = screenModel.commentsController::syncAuth,
+                    onOpenCommunityManagement = {
+                        screenModel.commentsController.close()
+                        navigator.push(CommunityManagementScreen())
+                    },
+                    onToggleAnnouncement = screenModel.commentsController::toggleAnnouncementExpanded,
+                    onMarkAnnouncementRead = screenModel.commentsController::markAnnouncementRead,
+                    onAcceptRules = screenModel.commentsController::acceptRules,
+                    onRefresh = screenModel.commentsController::refreshFeed,
+                    onSyncAnnouncements = screenModel.commentsController::syncAnnouncementsSilent,
+                    onLoadMore = screenModel.commentsController::loadMoreComments,
+                    onRetryLoadMore = screenModel.commentsController::retryLoadMore,
+                    onApplyFilter = screenModel.commentsController::applyFilter,
+                    onSearchQuery = screenModel.commentsController::setSearchQuery,
+                    onSearchMedia = screenModel.commentsController::searchMediaCandidates,
+                    onSelectMedia = screenModel.commentsController::selectManualMedia,
+                    onVote = screenModel.commentsController::voteComment,
+                    onReply = screenModel.commentsController::startReply,
+                    onEdit = screenModel.commentsController::startEdit,
+                    onDelete = screenModel.commentsController::deleteComment,
+                    onTogglePin = screenModel.commentsController::togglePinComment,
+                    onToggleLock = screenModel.commentsController::toggleLockThread,
+                    onWarnUser = screenModel.commentsController::warnUserFromComment,
+                    onMuteUser = screenModel.commentsController::muteUserFromComment,
+                    onBanUser = screenModel.commentsController::banUserFromComment,
+                    onReport = screenModel.commentsController::reportComment,
+                    onToggleReplies = screenModel.commentsController::toggleReplies,
+                    onLoadMoreReplies = screenModel.commentsController::loadMoreReplies,
+                    onRetryReplies = screenModel.commentsController::retryReplies,
+                    onAttachImageUri = screenModel.commentsController::attachImageUri,
+                    onRetryAttachment = screenModel.commentsController::retryAttachmentUpload,
+                    onSearchGifsCatalog = screenModel.commentsController::searchGifsCatalog,
+                    onLoadGifSuggestions = screenModel.commentsController::loadGifSuggestions,
+                    onSelectGifItem = screenModel.commentsController::selectGifItem,
+                    onToggleFavoriteGif = screenModel.commentsController::toggleFavoriteGif,
+                    onAttachGifUrl = screenModel.commentsController::attachExternalGifUrl,
+                    onRemoveAttachment = screenModel.commentsController::removeAttachment,
+                    onCancelComposerContext = screenModel.commentsController::cancelReplyOrEdit,
+                    onSetComposerEpisodeTag = screenModel.commentsController::setComposerEpisodeTag,
+                    onSubmit = screenModel.commentsController::submitComment,
+                    onDismissWarning = screenModel.commentsController::dismissPreSubmitWarning,
+                    onClearStatusMessage = screenModel.commentsController::clearStatusMessage,
+                    onEpisodeJump = { epNumber ->
+                        screenModel.commentsController.close()
+                        jumpToEpisodeNumber = epNumber
+                    },
+                )
+            }
+
             AnimeScreen(
                 state = successState,
                 snackbarHostState = screenModel.snackbarHostState,
@@ -260,6 +338,17 @@ class AnimeScreen(
                 onEpisodeSelected = screenModel::toggleSelection,
                 onAllEpisodeSelected = screenModel::toggleAllSelection,
                 onInvertSelection = screenModel::invertSelection,
+                onCommentsClicked = screenModel::openCommentsOverlay,
+                jumpToEpisodeNumber = jumpToEpisodeNumber,
+                onJumpEpisodeConsumed = { jumpToEpisodeNumber = null },
+                commentsOverlay = {
+                    AnimeCommentsOverlay(
+                        animeTitle = successState.anime.title,
+                        uiState = commentsState,
+                        hasAnilistAccount = trackerManager.aniList.isLoggedIn,
+                        actions = commentsActions,
+                    )
+                },
                 onEditIntervalClicked = screenModel::showSetAnimeFetchIntervalDialog.takeIf { successState.anime.favorite },
                 onToggleDiscoveryExpansion = screenModel::toggleDiscoveryExpansion,
                 onSettingsClicked = {

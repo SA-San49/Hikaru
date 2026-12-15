@@ -29,7 +29,10 @@ import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.DiscordScreen
+import eu.kanade.tachiyomi.data.comments.CommentsRepository
+import eu.kanade.tachiyomi.data.comments.model.CommentumRoleState
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.ui.comments.CommunityManagementScreen
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
 import eu.kanade.tachiyomi.ui.download.DownloadQueueScreen
 import eu.kanade.tachiyomi.ui.libraryUpdateError.LibraryUpdateErrorScreen
@@ -71,6 +74,11 @@ data object MoreTab : Tab {
         val navigator = LocalNavigator.currentOrThrow
         val screenModel = rememberScreenModel { MoreScreenModel() }
         val downloadQueueState by screenModel.downloadQueueState.collectAsState()
+        val commentumRoleState by screenModel.commentumRoleState.collectAsState()
+        val verifiedStaffRole = (commentumRoleState as? CommentumRoleState.Verified)
+            ?.identity
+            ?.takeIf { it.isStaff }
+            ?.role
         val uiPreferences = remember { Injekt.get<UiPreferences>() }
         val hideTabsCompletely by uiPreferences.hideTabsCompletely().collectAsStatePref()
         val hiddenTabsId by uiPreferences.bottomNavHiddenTabs().collectAsStatePref()
@@ -99,11 +107,14 @@ data object MoreTab : Tab {
                 onClickPlayerSettings = { navigator.push(PlayerSettingsScreen) },
                 onClickSettings = { navigator.push(SettingsScreen()) },
                 onClickAbout = { navigator.push(SettingsScreen(SettingsScreen.Destination.About)) },
+                communityStaffRole = verifiedStaffRole,
+                onClickCommunityManagement = { navigator.push(CommunityManagementScreen()) },
             )
         }
 
         LaunchedEffect(Unit) {
             (context as? MainActivity)?.ready = true
+            screenModel.refreshCommentumRole()
             // AM (DISCORD) -->
             DiscordRPCService.setAnimeScreen(context, DiscordScreen.APP)
             // <-- AM (DISCORD)
@@ -113,8 +124,16 @@ data object MoreTab : Tab {
 
 private class MoreScreenModel(
     private val downloadManager: DownloadManager = Injekt.get(),
+    private val commentsRepository: CommentsRepository = Injekt.get(),
     preferences: BasePreferences = Injekt.get(),
 ) : ScreenModel {
+    val commentumRoleState: StateFlow<CommentumRoleState> = commentsRepository.roleState
+
+    fun refreshCommentumRole() {
+        screenModelScope.launchIO {
+            commentsRepository.refreshRole()
+        }
+    }
 
     var downloadedOnly by preferences.downloadedOnly().asState(screenModelScope)
     var incognitoMode by preferences.incognitoMode().asState(screenModelScope)
