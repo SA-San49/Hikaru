@@ -2,18 +2,31 @@ package tachiyomi.domain.library.model
 
 import kotlin.math.roundToInt
 
+private const val PRESET_HEIGHT_360 = 360
+private const val PRESET_HEIGHT_480 = 480
+private const val PRESET_HEIGHT_720 = 720
+private const val PRESET_HEIGHT_1080 = 1080
+private const val PRESET_HEIGHT_1440 = 1440
+private const val PRESET_HEIGHT_2160 = 2160
+private const val DISPLAY_BUCKET_360 = 400
+private const val DISPLAY_BUCKET_480 = 540
+private const val DISPLAY_BUCKET_720 = 800
+private const val DISPLAY_BUCKET_1080 = 1200
+private const val DISPLAY_BUCKET_1440 = 1600
+private const val DEFAULT_POSTER_RATIO = 2f / 3f
+
 enum class PosterResolutionPreset(
     val targetLongEdgePx: Int?,
     val label: String,
     val shortLabel: String,
 ) {
     AUTO(targetLongEdgePx = null, label = "Auto (Matches display)", shortLabel = "Auto"),
-    P360(targetLongEdgePx = HEIGHT_360, label = "360p", shortLabel = "360p"),
-    P480(targetLongEdgePx = HEIGHT_480, label = "480p", shortLabel = "480p"),
-    P720(targetLongEdgePx = HEIGHT_720, label = "720p", shortLabel = "720p"),
-    P1080(targetLongEdgePx = HEIGHT_1080, label = "1080p", shortLabel = "1080p"),
-    P1440(targetLongEdgePx = HEIGHT_1440, label = "1440p (2K)", shortLabel = "1440p (2K)"),
-    P2160(targetLongEdgePx = HEIGHT_2160, label = "4K", shortLabel = "4K"),
+    P360(targetLongEdgePx = PRESET_HEIGHT_360, label = "360p", shortLabel = "360p"),
+    P480(targetLongEdgePx = PRESET_HEIGHT_480, label = "480p", shortLabel = "480p"),
+    P720(targetLongEdgePx = PRESET_HEIGHT_720, label = "720p", shortLabel = "720p"),
+    P1080(targetLongEdgePx = PRESET_HEIGHT_1080, label = "1080p", shortLabel = "1080p"),
+    P1440(targetLongEdgePx = PRESET_HEIGHT_1440, label = "1440p (2K)", shortLabel = "1440p (2K)"),
+    P2160(targetLongEdgePx = PRESET_HEIGHT_2160, label = "4K", shortLabel = "4K"),
     ;
 
     fun effectivePreset(displayShortEdgePx: Int): PosterResolutionPreset {
@@ -47,19 +60,12 @@ enum class PosterResolutionPreset(
     }
 
     companion object {
-        const val HEIGHT_360 = 360
-        const val HEIGHT_480 = 480
-        const val HEIGHT_720 = 720
-        const val HEIGHT_1080 = 1080
-        const val HEIGHT_1440 = 1440
-        const val HEIGHT_2160 = 2160
-
-        private const val DISPLAY_BUCKET_360 = 400
-        private const val DISPLAY_BUCKET_480 = 540
-        private const val DISPLAY_BUCKET_720 = 800
-        private const val DISPLAY_BUCKET_1080 = 1200
-        private const val DISPLAY_BUCKET_1440 = 1600
-        private const val DEFAULT_POSTER_RATIO = 2f / 3f
+        const val HEIGHT_360 = PRESET_HEIGHT_360
+        const val HEIGHT_480 = PRESET_HEIGHT_480
+        const val HEIGHT_720 = PRESET_HEIGHT_720
+        const val HEIGHT_1080 = PRESET_HEIGHT_1080
+        const val HEIGHT_1440 = PRESET_HEIGHT_1440
+        const val HEIGHT_2160 = PRESET_HEIGHT_2160
 
         fun resolveForDisplay(displayShortEdgePx: Int): PosterResolutionPreset {
             val shortEdge = displayShortEdgePx.coerceAtLeast(1)
