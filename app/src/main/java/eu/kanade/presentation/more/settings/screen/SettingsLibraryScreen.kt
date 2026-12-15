@@ -17,6 +17,8 @@ import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.category.visualName
 import eu.kanade.presentation.more.settings.Preference
+import eu.kanade.presentation.more.settings.widget.PosterResolutionPreferenceWidget
+import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
 import eu.kanade.presentation.more.settings.widget.TriStateListDialog
 import eu.kanade.tachiyomi.data.library.LibraryUpdateJob
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
@@ -297,6 +299,27 @@ object SettingsLibraryScreen : SearchableSettings {
                         LibraryPreferences.SeasonGrouping.Headers to "Headers",
                         LibraryPreferences.SeasonGrouping.Tabs to "Tabs",
                     ),
+                ),
+                Preference.PreferenceItem.CustomPreference(
+                    title = "Global Poster Resolution",
+                    content = {
+                        val globalEnabled by libraryPreferences.globalPosterResolutionEnabled().collectAsState()
+                        val globalPreset by libraryPreferences.globalPosterResolutionPreset().collectAsState()
+                        PosterResolutionPreferenceWidget(
+                            title = "Global Poster Resolution",
+                            shortDescription = "Resamples & caches posters app-wide",
+                            enabled = globalEnabled,
+                            selectedPreset = globalPreset,
+                            onEnabledChange = { enabled ->
+                                libraryPreferences.globalPosterResolutionEnabled().set(enabled)
+                                GlobalPosterResolutionHolder.update(enabled, globalPreset)
+                            },
+                            onPresetChange = { preset ->
+                                libraryPreferences.globalPosterResolutionPreset().set(preset)
+                                GlobalPosterResolutionHolder.update(globalEnabled, preset)
+                            },
+                        )
+                    },
                 ),
             ),
         )

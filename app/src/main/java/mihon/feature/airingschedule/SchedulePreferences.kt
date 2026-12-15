@@ -2,6 +2,7 @@ package mihon.feature.airingschedule
 
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.preference.getEnum
+import tachiyomi.domain.library.model.PosterResolutionPreset
 
 class SchedulePreferences(
     private val preferenceStore: PreferenceStore,
@@ -67,6 +68,16 @@ class SchedulePreferences(
     fun adaptivePosterResolution() = preferenceStore.getBoolean(
         "schedule_adaptive_poster_resolution",
         true,
+    )
+
+    fun adaptivePosterResolutionPreset() = preferenceStore.getEnum(
+        "schedule_adaptive_poster_resolution_preset",
+        PosterResolutionPreset.AUTO,
+    )
+
+    fun posterCardScalePercent() = preferenceStore.getInt(
+        "schedule_poster_card_scale_percent",
+        DEFAULT_POSTER_CARD_SCALE_PERCENT,
     )
 
     /**
@@ -160,6 +171,14 @@ class SchedulePreferences(
     }
 
     companion object {
+        const val MIN_POSTER_CARD_SCALE_PERCENT = 25
+        const val MAX_POSTER_CARD_SCALE_PERCENT = 180
+        const val DEFAULT_POSTER_CARD_SCALE_PERCENT = 100
+        const val POSTER_CARD_SCALE_STEP_PERCENT = 5
+
+        fun clampPosterCardScalePercent(percent: Int): Int =
+            percent.coerceIn(MIN_POSTER_CARD_SCALE_PERCENT, MAX_POSTER_CARD_SCALE_PERCENT)
+
         fun parseCustomDelayMinutes(raw: String): Long =
             raw.trim().toLongOrNull()?.coerceIn(-24 * 60L, 24 * 60L) ?: 0L
 

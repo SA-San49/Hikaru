@@ -67,6 +67,7 @@ import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -83,6 +84,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -97,6 +99,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.size.Precision
+import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
+import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
+import eu.kanade.tachiyomi.data.coil.globalPosterResolution
 import coil3.request.crossfade
 import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.model.markdownAnnotatorConfig
@@ -170,9 +176,29 @@ fun AnimeInfoBox(
         val context = LocalContext.current
         val uiPreferences = remember { Injekt.get<eu.kanade.domain.ui.UiPreferences>() }
         val animatedTransitions by uiPreferences.animatedTransitions().collectAsState()
-        val backdropImageRequest = remember(anime.id, anime.thumbnailUrl, anime.coverLastModified, animatedTransitions) {
+        val globalPosterState by GlobalPosterResolutionHolder.state.collectAsState()
+        val displayShortEdgePx = remember(context) { context.displayShortEdgePx() }
+        val backdropImageRequest = remember(
+            anime.id,
+            anime.thumbnailUrl,
+            anime.coverLastModified,
+            animatedTransitions,
+            globalPosterState,
+            displayShortEdgePx,
+        ) {
             ImageRequest.Builder(context)
                 .data(anime.asAnimeCover())
+                .apply {
+                    if (globalPosterState.enabled) {
+                        val (targetW, targetH) = globalPosterState.preset.resolveTargetDimensions(
+                            displayShortEdgePx = displayShortEdgePx,
+                            aspectRatio = BACKDROP_ASPECT_RATIO,
+                        )
+                        size(targetW, targetH)
+                        precision(Precision.EXACT)
+                        globalPosterResolution(globalPosterState.preset, targetW, targetH)
+                    }
+                }
                 .crossfade(animatedTransitions)
                 .build()
         }
@@ -180,6 +206,7 @@ fun AnimeInfoBox(
             model = backdropImageRequest,
             contentDescription = null,
             contentScale = ContentScale.Crop,
+            filterQuality = if (globalPosterState.enabled) FilterQuality.High else FilterQuality.Low,
             modifier = Modifier
                 .matchParentSize()
                 .clipToBounds()
@@ -1024,3 +1051,4 @@ private fun RowScope.AnimeActionButton(
         }
     }
 }
+private const val BACKDROP_ASPECT_RATIO = 1.5f

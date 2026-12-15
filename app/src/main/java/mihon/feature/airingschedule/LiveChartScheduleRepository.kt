@@ -244,10 +244,9 @@ internal object LiveChartScheduleParser {
                     ?.attr("href")
                     ?.let { scheduleIdRegex.find(it)?.groupValues?.getOrNull(1)?.toIntOrNull() }
                     ?: liveChartAnimeId
-                val coverImageUrl = element
-                    .selectFirst("img[data-schedule-anime-target='poster']")
-                    ?.absUrl("src")
-                    .orEmpty()
+                val coverImageUrl = extractBestPosterUrl(
+                    element.selectFirst("img[data-schedule-anime-target='poster']"),
+                )
                 val totalEpisodes = element
                     .attr("data-schedule-anime-total-episodes-value")
                     .toIntOrNull()

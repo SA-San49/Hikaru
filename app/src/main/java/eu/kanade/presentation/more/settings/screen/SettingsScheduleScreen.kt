@@ -11,6 +11,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import eu.kanade.presentation.more.settings.Preference
+import eu.kanade.presentation.more.settings.widget.PosterResolutionPreferenceWidget
+import eu.kanade.presentation.more.settings.widget.SchedulePosterSizePreferenceWidget
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableMap
@@ -284,11 +286,38 @@ object SettingsScheduleScreen : SearchableSettings {
                         title = "Show 18+ anime",
                         subtitle = "Include adult-only (18+) anime in both weekly and monthly schedules",
                     ),
-                    Preference.PreferenceItem.SwitchPreference(
-                        pref = schedulePreferences.adaptivePosterResolution(),
+                    Preference.PreferenceItem.CustomPreference(
                         title = "Adaptive Poster Resolution",
-                        subtitle = "Resamples schedule posters with Lanczos filtering to match " +
-                            "their on-screen card size cleanly and caches the result",
+                        content = {
+                            val adaptiveEnabled by schedulePreferences.adaptivePosterResolution().collectAsState()
+                            val adaptivePreset by schedulePreferences.adaptivePosterResolutionPreset().collectAsState()
+                            PosterResolutionPreferenceWidget(
+                                title = "Adaptive Poster Resolution",
+                                shortDescription = "Resamples & caches schedule posters",
+                                enabled = adaptiveEnabled,
+                                selectedPreset = adaptivePreset,
+                                onEnabledChange = { schedulePreferences.adaptivePosterResolution().set(it) },
+                                onPresetChange = { schedulePreferences.adaptivePosterResolutionPreset().set(it) },
+                            )
+                        },
+                    ),
+                    Preference.PreferenceItem.CustomPreference(
+                        title = "Schedule poster size",
+                        content = {
+                            val cardScale by schedulePreferences.posterCardScalePercent().collectAsState()
+                            val adaptiveEnabled by schedulePreferences.adaptivePosterResolution().collectAsState()
+                            val adaptivePreset by schedulePreferences.adaptivePosterResolutionPreset().collectAsState()
+                            SchedulePosterSizePreferenceWidget(
+                                scalePercent = cardScale,
+                                adaptiveResolutionEnabled = adaptiveEnabled,
+                                resolutionPreset = adaptivePreset,
+                                onScaleChange = { updated ->
+                                    schedulePreferences.posterCardScalePercent().set(
+                                        SchedulePreferences.clampPosterCardScalePercent(updated),
+                                    )
+                                },
+                            )
+                        },
                     ),
                 ),
             ),

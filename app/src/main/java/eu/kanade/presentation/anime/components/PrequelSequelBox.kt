@@ -17,17 +17,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import coil3.request.ImageRequest
+import coil3.size.Precision
+import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
+import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
+import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.dp
 import tachiyomi.presentation.core.util.collectAsState
 import tachiyomi.presentation.core.util.tvFocusHighlight
@@ -133,11 +140,38 @@ private fun RelationBanner(
             .padding(4.dp)
     ) {
         // Background Image
+        val context = LocalContext.current
+        val globalPosterState by GlobalPosterResolutionHolder.state.collectAsState()
+        val displayShortEdgePx = remember(context) { context.displayShortEdgePx() }
+        val coverUrl = edge.node.coverImage?.large
+        val coverModel = remember(coverUrl, globalPosterState, displayShortEdgePx, context) {
+            if (!coverUrl.isNullOrBlank() && globalPosterState.enabled) {
+                val (targetW, targetH) = globalPosterState.preset.resolveTargetDimensions(
+                    displayShortEdgePx = displayShortEdgePx,
+                    aspectRatio = AnimeCover.Book.ratio,
+                )
+                ImageRequest.Builder(context)
+                    .data(
+                        AdaptivePosterRequest(
+                            url = coverUrl,
+                            targetWidthPx = targetW,
+                            targetHeightPx = targetH,
+                            presetKey = globalPosterState.preset.name,
+                        ),
+                    )
+                    .size(targetW, targetH)
+                    .precision(Precision.EXACT)
+                    .build()
+            } else {
+                coverUrl
+            }
+        }
         AsyncImage(
-            model = edge.node.coverImage?.large,
+            model = coverModel,
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize()
+            filterQuality = if (globalPosterState.enabled) FilterQuality.High else FilterQuality.Low,
+            modifier = Modifier.fillMaxSize(),
         )
 
         // Gradient Scrim

@@ -61,6 +61,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import mihon.feature.airingschedule.components.BellNotifyState
 import mihon.feature.airingschedule.components.ScheduleAnimeCard
+import mihon.feature.airingschedule.components.SchedulePosterOptions
 import mihon.feature.airingschedule.components.ScheduleFilterSheet
 import mihon.feature.airingschedule.components.calendar.ScheduleMonthView
 import mihon.feature.airingschedule.match.ScheduleLibraryMatch
@@ -231,7 +232,7 @@ data object AiringScheduleTab : Tab {
                         },
                         titleLanguage = state.titleLanguage,
                         customDelayMinutes = state.customDelayMinutes,
-                        adaptivePosterResolution = state.adaptivePosterResolution,
+                        posterOptions = state.posterOptions,
                         libraryMatches = state.libraryMatches,
                         onceMediaIds = state.notifyOnceMediaIds,
                         seriesMediaIds = state.notifySeriesMediaIds,
@@ -269,7 +270,7 @@ data object AiringScheduleTab : Tab {
                             entries = entries,
                             titleLanguage = state.titleLanguage,
                             customDelayMinutes = state.customDelayMinutes,
-                            adaptivePosterResolution = state.adaptivePosterResolution,
+                            posterOptions = state.posterOptions,
                             libraryMatches = state.libraryMatches,
                             onEntryClick = onEntryClick,
                             onEntryLongClick = onEntryLongClick,
@@ -372,7 +373,7 @@ private fun ScheduleDayContent(
     entries: List<AiringScheduleEntry>,
     titleLanguage: SchedulePreferences.TitleLanguage,
     customDelayMinutes: Long?,
-    adaptivePosterResolution: Boolean,
+    posterOptions: SchedulePosterOptions,
     libraryMatches: Map<Int, ScheduleLibraryMatch>,
     onEntryClick: (AiringScheduleEntry, String) -> Unit,
     onEntryLongClick: (AiringScheduleEntry, String) -> Unit,
@@ -410,7 +411,7 @@ private fun ScheduleDayContent(
                 entry = entry,
                 titleLanguage = titleLanguage,
                 customDelayMinutes = customDelayMinutes,
-                adaptivePosterResolution = adaptivePosterResolution,
+                posterOptions = posterOptions,
                 isInLibrary = isInLibrary,
                 notifyState = notifyState,
                 currentTimeEpochSecond = currentEpochSecond,

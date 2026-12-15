@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Search
@@ -29,22 +30,26 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.size.Precision
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
+import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
+import tachiyomi.domain.library.model.PosterResolutionPreset
 import mihon.feature.airingschedule.AiringScheduleEntry
 import mihon.feature.airingschedule.SchedulePreferences
 import java.time.Instant
@@ -54,13 +59,37 @@ import java.time.format.DateTimeFormatter
 private val timeFormatter12h = DateTimeFormatter.ofPattern("h:mm a")
 private val ScoreGold = Color(0xFFFFC107)
 
+private const val BASE_POSTER_WIDTH_DP = 56f
+private const val BASE_POSTER_HEIGHT_DP = 80f
+private const val BASE_POSTER_CORNER_DP = 10f
+private const val MIN_POSTER_CORNER_DP = 4f
+private const val MAX_POSTER_CORNER_DP = 14f
+private const val PERCENT_DIVISOR = 100f
+private const val SCHEDULE_POSTER_ASPECT_RATIO = BASE_POSTER_WIDTH_DP / BASE_POSTER_HEIGHT_DP
+private const val PLACEHOLDER_ICON_RATIO = 0.42f
+private const val MIN_PLACEHOLDER_ICON_DP = 10f
+private const val MAX_PLACEHOLDER_ICON_DP = 36f
+private const val PLACEHOLDER_ICON_ALPHA = 0.7f
+
+@Immutable
+data class SchedulePosterOptions(
+    val adaptiveResolution: Boolean = true,
+    val resolutionPreset: PosterResolutionPreset = PosterResolutionPreset.AUTO,
+    val cardScalePercent: Int = SchedulePreferences.DEFAULT_POSTER_CARD_SCALE_PERCENT,
+)
+
+fun schedulePosterDimensionsDp(scalePercent: Int): Pair<Dp, Dp> {
+    val scale = SchedulePreferences.clampPosterCardScalePercent(scalePercent) / PERCENT_DIVISOR
+    return (BASE_POSTER_WIDTH_DP * scale).dp to (BASE_POSTER_HEIGHT_DP * scale).dp
+}
+
 @Composable
 fun ScheduleAnimeCard(
     entry: AiringScheduleEntry,
     titleLanguage: SchedulePreferences.TitleLanguage,
     customDelayMinutes: Long?,
     isInLibrary: Boolean,
-    adaptivePosterResolution: Boolean = true,
+    posterOptions: SchedulePosterOptions = SchedulePosterOptions(),
     notifyState: BellNotifyState,
     onSearchClick: (String) -> Unit,
     onAddToLibraryClick: (String) -> Unit,
@@ -117,7 +146,7 @@ fun ScheduleAnimeCard(
                 coverUrl = entry.coverImageUrl,
                 title = displayTitle,
                 isAdult = entry.isAdult,
-                adaptivePosterResolution = adaptivePosterResolution,
+                posterOptions = posterOptions,
             )
 
             ScheduleAnimeInfo(
@@ -153,16 +182,39 @@ private fun ScheduleAnimeCover(
     coverUrl: String?,
     title: String,
     isAdult: Boolean,
-    adaptivePosterResolution: Boolean,
+    posterOptions: SchedulePosterOptions,
 ) {
     val context = LocalContext.current
-    val density = LocalDensity.current
-    val targetWidthPx = remember(density) { with(density) { 56.dp.roundToPx() }.coerceAtLeast(1) }
-    val targetHeightPx = remember(density) { with(density) { 80.dp.roundToPx() }.coerceAtLeast(1) }
-    val imageModel = remember(coverUrl, adaptivePosterResolution, targetWidthPx, targetHeightPx, context) {
-        if (coverUrl != null && adaptivePosterResolution) {
+    val displayShortEdgePx = remember(context) { context.displayShortEdgePx() }
+    val clampedScale = SchedulePreferences.clampPosterCardScalePercent(posterOptions.cardScalePercent)
+    val scaleFactor = clampedScale / PERCENT_DIVISOR
+    val (posterWidthDp, posterHeightDp) = schedulePosterDimensionsDp(clampedScale)
+    val cornerRadius = (BASE_POSTER_CORNER_DP * scaleFactor)
+        .coerceIn(MIN_POSTER_CORNER_DP, MAX_POSTER_CORNER_DP)
+        .dp
+    val posterShape = RoundedCornerShape(cornerRadius)
+
+    val imageModel = remember(
+        coverUrl,
+        posterOptions.adaptiveResolution,
+        posterOptions.resolutionPreset,
+        displayShortEdgePx,
+        context,
+    ) {
+        if (!coverUrl.isNullOrBlank() && posterOptions.adaptiveResolution) {
+            val (targetWidthPx, targetHeightPx) = posterOptions.resolutionPreset.resolveTargetDimensions(
+                displayShortEdgePx = displayShortEdgePx,
+                aspectRatio = SCHEDULE_POSTER_ASPECT_RATIO,
+            )
             ImageRequest.Builder(context)
-                .data(AdaptivePosterRequest(coverUrl, targetWidthPx, targetHeightPx))
+                .data(
+                    AdaptivePosterRequest(
+                        url = coverUrl,
+                        targetWidthPx = targetWidthPx,
+                        targetHeightPx = targetHeightPx,
+                        presetKey = posterOptions.resolutionPreset.name,
+                    ),
+                )
                 .size(targetWidthPx, targetHeightPx)
                 .precision(Precision.EXACT)
                 .build()
@@ -172,15 +224,39 @@ private fun ScheduleAnimeCover(
     }
 
     Box {
-        AsyncImage(
-            model = imageModel,
-            contentDescription = title,
-            contentScale = ContentScale.Crop,
-            filterQuality = if (adaptivePosterResolution) FilterQuality.High else FilterQuality.Low,
-            modifier = Modifier
-                .size(width = 56.dp, height = 80.dp)
-                .clip(RoundedCornerShape(10.dp)),
+        val placeholderBrush = Brush.verticalGradient(
+            colors = listOf(
+                MaterialTheme.colorScheme.primaryContainer,
+                MaterialTheme.colorScheme.secondaryContainer,
+            ),
         )
+        Box(
+            modifier = Modifier
+                .size(width = posterWidthDp, height = posterHeightDp)
+                .clip(posterShape)
+                .background(placeholderBrush),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (coverUrl.isNullOrBlank()) {
+                val iconSize = (posterWidthDp.value * PLACEHOLDER_ICON_RATIO)
+                    .coerceIn(MIN_PLACEHOLDER_ICON_DP, MAX_PLACEHOLDER_ICON_DP)
+                    .dp
+                Icon(
+                    imageVector = Icons.Outlined.Movie,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = PLACEHOLDER_ICON_ALPHA),
+                    modifier = Modifier.size(iconSize),
+                )
+            } else {
+                AsyncImage(
+                    model = imageModel,
+                    contentDescription = title,
+                    contentScale = ContentScale.Crop,
+                    filterQuality = if (posterOptions.adaptiveResolution) FilterQuality.High else FilterQuality.Low,
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
+        }
         if (isAdult) {
             Box(
                 modifier = Modifier

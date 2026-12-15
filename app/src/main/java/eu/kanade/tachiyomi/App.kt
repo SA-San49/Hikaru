@@ -38,6 +38,7 @@ import eu.kanade.domain.DomainModule
 import eu.kanade.domain.KMKDomainModule
 import eu.kanade.domain.SYDomainModule
 import eu.kanade.domain.base.BasePreferences
+import tachiyomi.domain.library.service.LibraryPreferences
 import eu.kanade.domain.connections.service.ConnectionsPreferences
 import eu.kanade.domain.sync.SyncPreferences
 import eu.kanade.domain.ui.UiPreferences
@@ -47,6 +48,8 @@ import eu.kanade.tachiyomi.crash.CrashActivity
 import eu.kanade.tachiyomi.crash.GlobalExceptionHandler
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterFetcher
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterKeyer
+import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
+import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
 import eu.kanade.tachiyomi.data.coil.AnimeCoverFetcher
 import eu.kanade.tachiyomi.data.coil.AnimeCoverKeyer
 import eu.kanade.tachiyomi.data.coil.AnimeKeyer
@@ -130,6 +133,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         Injekt.importModule(SYPreferenceModule(this))
         Injekt.importModule(SYDomainModule())
         Injekt.importModule(KMKDomainModule())
+        GlobalPosterResolutionHolder.init(Injekt.get<LibraryPreferences>())
 
         setupExhLogging()
         LogcatLogger.install(XLogLogcatLogger())
@@ -285,8 +289,11 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             val processorCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
             val isLowCoreDevice = processorCount <= 2
             val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().client }
+            val posterResampleExecutor = PosterResampleExecutor(isLowRamDevice || isLowCoreDevice).also {
+                PosterResampleExecutor.shared = it
+            }
             components {
-                add(AdaptivePosterFetcher.Factory(this@App, callFactoryLazy, isLowRamDevice || isLowCoreDevice))
+                add(AdaptivePosterFetcher.Factory(callFactoryLazy, posterResampleExecutor))
                 add(AdaptivePosterKeyer())
                 add(OkHttpNetworkFetcherFactory(callFactoryLazy::value))
                 add(LocalVideoThumbnailFetcher.Factory(this@App, isLowRamDevice || isLowCoreDevice))

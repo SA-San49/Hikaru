@@ -21,6 +21,7 @@ import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Request
 import okhttp3.Response
+import okio.Buffer
 import okio.FileSystem
 import okio.Path.Companion.toOkioPath
 import okio.Source
@@ -36,11 +37,13 @@ import java.io.File
 import java.io.IOException
 
 /**
- * A [Fetcher] that fetches cover image for [Anime] object.
+ * A [Fetcher] that fetches cover images for [Anime] and [AnimeCover] objects.
  *
- * It uses [Anime.thumbnailUrl] if custom cover is not set by the user.
- * Disk caching for library items is handled by [CoverCache], otherwise
- * handled by Coil's [DiskCache].
+ * Uses [Anime.thumbnailUrl] if no custom cover is set by the user. Disk caching for library
+ * items is handled by [CoverCache], otherwise by Coil's [DiskCache]. When Global Poster
+ * Resolution is enabled via [GlobalPosterResolutionExtras], resamples the original cover on
+ * [resampleExecutor] and caches the processed variant under a preset-scoped Coil DiskCache key
+ * without modifying the original [CoverCache] file.
  *
  * Available request parameter:
  * - [USE_CUSTOM_COVER_KEY]: Use custom cover if set by user, default is true
@@ -60,10 +63,86 @@ class AnimeCoverFetcher(
     private val diskCacheKey: String
         get() = diskCacheKeyLazy.value
 
+    private val rawDiskCacheKey: String
+        get() = diskCacheKey.substringBefore(GLOBAL_KEY_DELIMITER)
+
     /**
-     * Called each time a cover is displayed
+     * Called each time a cover is displayed.
      */
     override suspend fun fetch(): FetchResult {
+        val globalEnabled = options.extras.getOrDefault(GlobalPosterResolutionExtras.ENABLED_KEY)
+        val targetWidth = options.extras.getOrDefault(GlobalPosterResolutionExtras.TARGET_WIDTH_KEY)
+        val targetHeight = options.extras.getOrDefault(GlobalPosterResolutionExtras.TARGET_HEIGHT_KEY)
+        val executor = PosterResampleExecutor.shared
+        if (globalEnabled && executor != null && targetWidth > 0 && targetHeight > 0) {
+            return fetchWithGlobalResolution(executor, targetWidth, targetHeight)
+        }
+        return fetchOriginal()
+    }
+
+    private suspend fun fetchWithGlobalResolution(
+        executor: PosterResampleExecutor,
+        targetWidth: Int,
+        targetHeight: Int,
+    ): FetchResult {
+        val processedKey = "$PROCESSED_KEY_PREFIX:$diskCacheKey"
+        return executor.runDeduplicated(
+            cacheKey = processedKey,
+            onCacheHit = {
+                readProcessedSnapshot(processedKey)?.let { snapshot ->
+                    SourceFetchResult(
+                        source = snapshot.toImageSource(processedKey),
+                        mimeType = AdaptivePosterResampler.processedMimeType(),
+                        dataSource = DataSource.DISK,
+                    )
+                }
+            },
+            block = {
+                val original = fetchOriginal() as? SourceFetchResult ?: return@runDeduplicated fetchOriginal()
+                val rawBytes = original.source.use { imageSource ->
+                    imageSource.source().readByteArray()
+                }
+                val processedBytes = executor.resampleBytes(
+                    rawBytes = rawBytes,
+                    targetWidthPx = targetWidth,
+                    targetHeightPx = targetHeight,
+                )
+                if (processedBytes == null) {
+                    return@runDeduplicated SourceFetchResult(
+                        source = ImageSource(
+                            source = Buffer().write(rawBytes),
+                            fileSystem = FileSystem.SYSTEM,
+                        ),
+                        mimeType = original.mimeType,
+                        dataSource = original.dataSource,
+                    )
+                }
+                val cachedSnapshot = if (options.diskCachePolicy.writeEnabled) {
+                    writeProcessedSnapshot(processedKey, processedBytes)
+                } else {
+                    null
+                }
+                if (cachedSnapshot != null) {
+                    SourceFetchResult(
+                        source = cachedSnapshot.toImageSource(processedKey),
+                        mimeType = AdaptivePosterResampler.processedMimeType(),
+                        dataSource = original.dataSource,
+                    )
+                } else {
+                    SourceFetchResult(
+                        source = ImageSource(
+                            source = Buffer().write(processedBytes),
+                            fileSystem = FileSystem.SYSTEM,
+                        ),
+                        mimeType = AdaptivePosterResampler.processedMimeType(),
+                        dataSource = original.dataSource,
+                    )
+                }
+            },
+        )
+    }
+
+    private suspend fun fetchOriginal(): FetchResult {
         // Use custom cover if exists
         val useCustomCover = options.extras.getOrDefault(USE_CUSTOM_COVER_KEY)
         if (useCustomCover) {
@@ -88,7 +167,7 @@ class AnimeCoverFetcher(
             source = ImageSource(
                 file = file.toOkioPath(),
                 fileSystem = FileSystem.SYSTEM,
-                diskCacheKey = diskCacheKey,
+                diskCacheKey = rawDiskCacheKey,
             ),
             mimeType = "image/*",
             dataSource = DataSource.DISK,
@@ -130,7 +209,7 @@ class AnimeCoverFetcher(
 
                 // Read from snapshot
                 return SourceFetchResult(
-                    source = snapshot.toImageSource(),
+                    source = snapshot.toImageSource(rawDiskCacheKey),
                     mimeType = "image/*",
                     dataSource = DataSource.DISK,
                 )
@@ -150,7 +229,7 @@ class AnimeCoverFetcher(
                 snapshot = writeToDiskCache(response)
                 if (snapshot != null) {
                     return SourceFetchResult(
-                        source = snapshot.toImageSource(),
+                        source = snapshot.toImageSource(rawDiskCacheKey),
                         mimeType = "image/*",
                         dataSource = DataSource.NETWORK,
                     )
@@ -185,7 +264,6 @@ class AnimeCoverFetcher(
     private fun newRequest(): Request {
         val request = Request.Builder().apply {
             url(url!!)
-
             val sourceHeaders = sourceLazy.value?.headers
             if (sourceHeaders != null) {
                 headers(sourceHeaders)
@@ -213,7 +291,7 @@ class AnimeCoverFetcher(
                 fileSystem.source(snapshot.data).use { input ->
                     writeSourceToCoverCache(input, cacheFile)
                 }
-                remove(diskCacheKey)
+                remove(rawDiskCacheKey)
             }
             cacheFile.takeIf { it.exists() }
         } catch (e: Exception) {
@@ -250,8 +328,27 @@ class AnimeCoverFetcher(
 
     private fun readFromDiskCache(): DiskCache.Snapshot? {
         return if (options.diskCachePolicy.readEnabled) {
-            imageLoader.diskCache?.openSnapshot(diskCacheKey)
+            imageLoader.diskCache?.openSnapshot(rawDiskCacheKey)
         } else {
+            null
+        }
+    }
+
+    private fun readProcessedSnapshot(processedKey: String): DiskCache.Snapshot? {
+        if (!options.diskCachePolicy.readEnabled) return null
+        return imageLoader.diskCache?.openSnapshot(processedKey)
+    }
+
+    private fun writeProcessedSnapshot(processedKey: String, bytes: ByteArray): DiskCache.Snapshot? {
+        val diskCache = imageLoader.diskCache ?: return null
+        val editor = diskCache.openEditor(processedKey) ?: return null
+        return try {
+            diskCache.fileSystem.write(editor.data) {
+                write(bytes)
+            }
+            editor.commitAndOpenSnapshot()
+        } catch (e: IOException) {
+            runCatching { editor.abort() }
             null
         }
     }
@@ -260,7 +357,7 @@ class AnimeCoverFetcher(
         response: Response,
     ): DiskCache.Snapshot? {
         val diskCache = imageLoader.diskCache
-        val editor = diskCache?.openEditor(diskCacheKey) ?: return null
+        val editor = diskCache?.openEditor(rawDiskCacheKey) ?: return null
         try {
             diskCache.fileSystem.write(editor.data) {
                 response.body.source().readAll(this)
@@ -275,11 +372,11 @@ class AnimeCoverFetcher(
         }
     }
 
-    private fun DiskCache.Snapshot.toImageSource(): ImageSource {
+    private fun DiskCache.Snapshot.toImageSource(cacheKey: String): ImageSource {
         return ImageSource(
             file = data,
             fileSystem = FileSystem.SYSTEM,
-            diskCacheKey = diskCacheKey,
+            diskCacheKey = cacheKey,
             closeable = this,
         )
     }
@@ -351,5 +448,7 @@ class AnimeCoverFetcher(
         private val CACHE_CONTROL_NO_NETWORK_NO_CACHE = CacheControl.Builder().noCache().onlyIfCached().build()
 
         private const val HTTP_NOT_MODIFIED = 304
+        private const val GLOBAL_KEY_DELIMITER = ";gpr="
+        private const val PROCESSED_KEY_PREFIX = "global_poster_v2"
     }
 }

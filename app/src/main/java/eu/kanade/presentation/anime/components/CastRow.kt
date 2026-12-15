@@ -26,6 +26,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,7 +40,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.SubcomposeAsyncImage
+import androidx.compose.ui.graphics.FilterQuality
 import coil3.request.ImageRequest
+import coil3.size.Precision
+import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
+import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
+import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
 import coil3.request.crossfade
 import eu.kanade.tachiyomi.animesource.model.Credit
 
@@ -126,17 +133,41 @@ fun CastRow(
                         )
 
                     val ctx = LocalContext.current
-                    if (!credit.image_url.isNullOrBlank()) {
-                        val request = remember(credit.image_url) {
-                            ImageRequest.Builder(ctx)
-                                .data(credit.image_url)
-                                .crossfade(false)
-                                .build()
+                    val globalPosterState by GlobalPosterResolutionHolder.state.collectAsState()
+                    val displayShortEdgePx = remember(ctx) { ctx.displayShortEdgePx() }
+                    val imageUrl = credit.image_url
+                    if (!imageUrl.isNullOrBlank()) {
+                        val request = remember(imageUrl, globalPosterState, displayShortEdgePx, ctx) {
+                            if (globalPosterState.enabled) {
+                                val (targetW, targetH) = globalPosterState.preset.resolveTargetDimensions(
+                                    displayShortEdgePx = displayShortEdgePx,
+                                    aspectRatio = 1f,
+                                )
+                                ImageRequest.Builder(ctx)
+                                    .data(
+                                        AdaptivePosterRequest(
+                                            url = imageUrl,
+                                            targetWidthPx = targetW,
+                                            targetHeightPx = targetH,
+                                            presetKey = globalPosterState.preset.name,
+                                        ),
+                                    )
+                                    .size(targetW, targetH)
+                                    .precision(Precision.EXACT)
+                                    .crossfade(false)
+                                    .build()
+                            } else {
+                                ImageRequest.Builder(ctx)
+                                    .data(imageUrl)
+                                    .crossfade(false)
+                                    .build()
+                            }
                         }
 
                         SubcomposeAsyncImage(
                             model = request,
                             contentDescription = credit.name,
+                            filterQuality = if (globalPosterState.enabled) FilterQuality.High else FilterQuality.Low,
                             modifier = imageModifier,
                             loading = { PersonPlaceholder(modifier = imageModifier) },
                             error = {

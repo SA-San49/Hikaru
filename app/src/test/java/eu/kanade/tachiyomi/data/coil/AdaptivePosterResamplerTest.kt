@@ -1,8 +1,11 @@
 package eu.kanade.tachiyomi.data.coil
 
+import mihon.feature.airingschedule.SchedulePreferences
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import tachiyomi.domain.library.model.PosterResolutionPreset
 
 class AdaptivePosterResamplerTest {
 
@@ -64,7 +67,6 @@ class AdaptivePosterResamplerTest {
         )
         assertTrue(yielded)
         assertEquals(16, dst.size)
-        // High-frequency black/white checkerboard downsampled by 4x averages into neutral gray (~128).
         for (pixel in dst) {
             val r = (pixel ushr 16) and 0xFF
             assertTrue(r in 96..160, "Expected anti-aliased mid-gray channel, got $r")
@@ -74,8 +76,10 @@ class AdaptivePosterResamplerTest {
     @Test
     fun `resampleArgbPixels upscales low-res posters smoothly while preserving flat borders`() {
         val src = intArrayOf(
-            0xFFFF0000.toInt(), 0xFFFF0000.toInt(),
-            0xFF0000FF.toInt(), 0xFF0000FF.toInt(),
+            0xFFFF0000.toInt(),
+            0xFFFF0000.toInt(),
+            0xFF0000FF.toInt(),
+            0xFF0000FF.toInt(),
         )
         val dst = AdaptivePosterResampler.resampleArgbPixels(
             srcPixels = src,
@@ -85,10 +89,44 @@ class AdaptivePosterResamplerTest {
             dstHeight = 6,
         )
         assertEquals(36, dst.size)
-        // Top row should stay strongly red; bottom row should stay strongly blue.
         val topPixel = dst[1]
         val bottomPixel = dst[34]
         assertTrue(((topPixel ushr 16) and 0xFF) > 200)
         assertTrue((bottomPixel and 0xFF) > 200)
+    }
+
+    @Test
+    fun `PosterResolutionPreset resolves display buckets and portrait or panorama target dimensions`() {
+        assertEquals(PosterResolutionPreset.P720, PosterResolutionPreset.resolveForDisplay(720))
+        assertEquals(PosterResolutionPreset.P1080, PosterResolutionPreset.resolveForDisplay(1080))
+        assertEquals(PosterResolutionPreset.P1440, PosterResolutionPreset.resolveForDisplay(1440))
+        assertEquals(PosterResolutionPreset.P2160, PosterResolutionPreset.resolveForDisplay(2160))
+
+        assertEquals(240 to 360, PosterResolutionPreset.P360.resolveTargetDimensions(1080, 2f / 3f))
+        assertEquals(720 to 1080, PosterResolutionPreset.AUTO.resolveTargetDimensions(1080, 2f / 3f))
+        assertEquals(1440 to 2160, PosterResolutionPreset.P2160.resolveTargetDimensions(1080, 2f / 3f))
+        assertEquals(1080 to 720, PosterResolutionPreset.P1080.resolveTargetDimensions(1080, 3f / 2f))
+        assertEquals("Auto (1080p)", PosterResolutionPreset.AUTO.summaryLabel(1080))
+    }
+
+    @Test
+    fun `clampDimensions bounds 4K safely for low-memory devices while preserving aspect ratio`() {
+        val (clampedW, clampedH) = AdaptivePosterResampler.clampDimensions(1440, 2160, 1440)
+        assertEquals(960, clampedW)
+        assertEquals(1440, clampedH)
+    }
+
+    @Test
+    fun `schedule card scale clamps cleanly between 25 and 180 percent`() {
+        assertEquals(25, SchedulePreferences.clampPosterCardScalePercent(10))
+        assertEquals(100, SchedulePreferences.clampPosterCardScalePercent(100))
+        assertEquals(180, SchedulePreferences.clampPosterCardScalePercent(220))
+    }
+
+    @Test
+    fun `AdaptivePosterRequest generates distinct cache keys per resolution preset`() {
+        val low = AdaptivePosterRequest("https://example.com/a.jpg", 240, 360, PosterResolutionPreset.P360.name)
+        val high = AdaptivePosterRequest("https://example.com/a.jpg", 720, 1080, PosterResolutionPreset.P1080.name)
+        assertNotEquals(low.processedCacheKey(), high.processedCacheKey())
     }
 }

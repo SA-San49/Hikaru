@@ -41,6 +41,10 @@ import coil3.asDrawable
 import coil3.imageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import coil3.size.Precision
+import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
+import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
+import eu.kanade.tachiyomi.data.coil.globalPosterResolution
 import coil3.size.Size
 import eu.kanade.presentation.anime.EditCoverAction
 import eu.kanade.presentation.components.AppBar
@@ -165,9 +169,22 @@ fun AnimeCoverDialog(
                         }
                     },
                     update = { view ->
+                        val globalPosterState = GlobalPosterResolutionHolder.state.value
                         val request = ImageRequest.Builder(view.context)
                             .data(anime)
-                            .size(Size.ORIGINAL)
+                            .apply {
+                                if (globalPosterState.enabled) {
+                                    val (targetW, targetH) = globalPosterState.preset.resolveTargetDimensions(
+                                        displayShortEdgePx = view.context.displayShortEdgePx(),
+                                        aspectRatio = AnimeCover.Book.ratio,
+                                    )
+                                    size(targetW, targetH)
+                                    precision(Precision.EXACT)
+                                    globalPosterResolution(globalPosterState.preset, targetW, targetH)
+                                } else {
+                                    size(Size.ORIGINAL)
+                                }
+                            }
                             .memoryCachePolicy(CachePolicy.DISABLED)
                             .target { image ->
                                 val drawable = image.asDrawable(view.context.resources)

@@ -32,6 +32,7 @@ import mihon.feature.airingschedule.AiringScheduleEntry
 import mihon.feature.airingschedule.SchedulePreferences
 import mihon.feature.airingschedule.components.BellNotifyState
 import mihon.feature.airingschedule.components.ScheduleAnimeCard
+import mihon.feature.airingschedule.components.SchedulePosterOptions
 import mihon.feature.airingschedule.match.ScheduleLibraryMatch
 import tachiyomi.presentation.core.components.material.padding
 import java.time.Instant
@@ -50,7 +51,7 @@ fun ScheduleMonthView(
     onRetry: () -> Unit = {},
     titleLanguage: SchedulePreferences.TitleLanguage = SchedulePreferences.TitleLanguage.USER_PREFERRED,
     customDelayMinutes: Long? = null,
-    adaptivePosterResolution: Boolean = true,
+    posterOptions: SchedulePosterOptions = SchedulePosterOptions(),
     libraryMatches: Map<Int, ScheduleLibraryMatch> = emptyMap(),
     onceMediaIds: Set<String> = emptySet(),
     seriesMediaIds: Set<String> = emptySet(),
@@ -183,7 +184,7 @@ fun ScheduleMonthView(
                             entry = entry,
                             titleLanguage = titleLanguage,
                             customDelayMinutes = customDelayMinutes,
-                            adaptivePosterResolution = adaptivePosterResolution,
+                            posterOptions = posterOptions,
                             isInLibrary = isInLibrary,
                             notifyState = bellState,
                             currentTimeEpochSecond = currentEpochSecond,
@@ -277,7 +278,7 @@ fun ScheduleMonthView(
                         entry = entry,
                         titleLanguage = titleLanguage,
                         customDelayMinutes = customDelayMinutes,
-                        adaptivePosterResolution = adaptivePosterResolution,
+                        posterOptions = posterOptions,
                         isInLibrary = isInLibrary,
                         notifyState = bellState,
                         currentTimeEpochSecond = currentEpochSecond,

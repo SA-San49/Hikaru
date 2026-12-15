@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import mihon.feature.airingschedule.components.BellNotifyState
 import mihon.feature.airingschedule.match.ScheduleBindingRequest
+import mihon.feature.airingschedule.components.SchedulePosterOptions
 import mihon.feature.airingschedule.match.ScheduleLibraryMatch
 import mihon.feature.airingschedule.match.ScheduleLibraryRef
 import mihon.feature.airingschedule.match.ScheduleLibraryResolver
@@ -62,6 +63,14 @@ class AiringScheduleScreenModel(
         observePreferences()
         observeLibrary()
     }
+
+    private fun currentPosterOptions(): SchedulePosterOptions = SchedulePosterOptions(
+        adaptiveResolution = schedulePrefs.adaptivePosterResolution().get(),
+        resolutionPreset = schedulePrefs.adaptivePosterResolutionPreset().get(),
+        cardScalePercent = SchedulePreferences.clampPosterCardScalePercent(
+            schedulePrefs.posterCardScalePercent().get(),
+        ),
+    )
 
     private fun currentMonthCacheKey(yearMonth: YearMonth): MonthCacheKey = MonthCacheKey(
         yearMonth = yearMonth,
@@ -116,6 +125,8 @@ class AiringScheduleScreenModel(
                 schedulePrefs.notifyOnceMediaIds().changes(),
                 schedulePrefs.notifySeriesMediaIds().changes(),
                 schedulePrefs.adaptivePosterResolution().changes(),
+                schedulePrefs.adaptivePosterResolutionPreset().changes(),
+                schedulePrefs.posterCardScalePercent().changes(),
             ) { _ -> Unit }.collectLatest {
                 withIOContext { runCatching { ScheduleNotifications.rearmAll(application) } }
                 val titleLanguage = schedulePrefs.titleLanguage().get()
@@ -607,7 +618,7 @@ class AiringScheduleScreenModel(
                 activeDelayLabel = activeDelayLabel,
                 onlyLibrary = onlyLibrary,
                 showAdult = showAdult,
-                adaptivePosterResolution = schedulePrefs.adaptivePosterResolution().get(),
+                posterOptions = currentPosterOptions(),
                 notifyOnceMediaIds = schedulePrefs.notifyOnceMediaIds().get(),
                 notifySeriesMediaIds = schedulePrefs.notifySeriesMediaIds().get(),
             )
@@ -647,7 +658,7 @@ class AiringScheduleScreenModel(
                 customDelayMinutes = customDelayMinutes,
                 onlyLibrary = onlyLibrary,
                 showAdult = showAdult,
-                adaptivePosterResolution = schedulePrefs.adaptivePosterResolution().get(),
+                posterOptions = currentPosterOptions(),
                 notifyOnceMediaIds = schedulePrefs.notifyOnceMediaIds().get(),
                 notifySeriesMediaIds = schedulePrefs.notifySeriesMediaIds().get(),
             )
@@ -878,7 +889,7 @@ class AiringScheduleScreenModel(
         val onlyLibrary: Boolean = false,
         val hideAired: Boolean = false,
         val showAdult: Boolean = false,
-        val adaptivePosterResolution: Boolean = true,
+        val posterOptions: SchedulePosterOptions = SchedulePosterOptions(),
         val selectedFormats: Set<String> = emptySet(),
     ) {
         val hasActiveFilters: Boolean

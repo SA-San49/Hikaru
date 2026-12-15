@@ -2,19 +2,24 @@ package eu.kanade.tachiyomi.data.coil
 
 import coil3.key.Keyer
 import coil3.request.Options
+import tachiyomi.domain.library.model.PosterResolutionPreset
 
 /**
- * Request model representing a schedule poster targeted to its exact on-screen pixel box
- * ([targetWidthPx] x [targetHeightPx]) so [AdaptivePosterFetcher] can resample once and reuse
- * the exact-resolution result from Coil's memory and disk caches.
+ * Coil model representing a poster URL coupled with its requested resolution preset and exact
+ * target pixel dimensions so [AdaptivePosterFetcher] can resample once and cache cleanly per tier.
  */
 data class AdaptivePosterRequest(
     val url: String,
     val targetWidthPx: Int,
     val targetHeightPx: Int,
+    val presetKey: String = PosterResolutionPreset.AUTO.name,
 ) {
     fun processedCacheKey(): String =
-        "adaptive_poster:${targetWidthPx}x${targetHeightPx}:$url"
+        "$PROCESSED_KEY_PREFIX:$presetKey:${targetWidthPx}x${targetHeightPx}:$url"
+
+    companion object {
+        const val PROCESSED_KEY_PREFIX = "adaptive_poster_v2"
+    }
 }
 
 class AdaptivePosterKeyer : Keyer<AdaptivePosterRequest> {

@@ -42,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,7 +63,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
+import androidx.compose.ui.graphics.FilterQuality
 import coil3.request.ImageRequest
+import coil3.size.Precision
+import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
+import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
+import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
 import coil3.request.crossfade
 import eu.kanade.tachiyomi.animesource.model.Credit
 import kotlinx.coroutines.delay
@@ -286,13 +292,40 @@ private fun CreditPageContent(
                 shape = CircleShape,
             )
 
-        if (!credit.image_url.isNullOrBlank()) {
+        val globalPosterState by GlobalPosterResolutionHolder.state.collectAsState()
+        val displayShortEdgePx = remember(ctx) { ctx.displayShortEdgePx() }
+        val profileUrl = credit.image_url
+        if (!profileUrl.isNullOrBlank()) {
+            val profileModel = remember(profileUrl, globalPosterState, displayShortEdgePx, ctx) {
+                if (globalPosterState.enabled) {
+                    val (targetW, targetH) = globalPosterState.preset.resolveTargetDimensions(
+                        displayShortEdgePx = displayShortEdgePx,
+                        aspectRatio = 1f,
+                    )
+                    ImageRequest.Builder(ctx)
+                        .data(
+                            AdaptivePosterRequest(
+                                url = profileUrl,
+                                targetWidthPx = targetW,
+                                targetHeightPx = targetH,
+                                presetKey = globalPosterState.preset.name,
+                            ),
+                        )
+                        .size(targetW, targetH)
+                        .precision(Precision.EXACT)
+                        .crossfade(true)
+                        .build()
+                } else {
+                    ImageRequest.Builder(ctx)
+                        .data(profileUrl)
+                        .crossfade(true)
+                        .build()
+                }
+            }
             AsyncImage(
-                model = ImageRequest.Builder(ctx)
-                    .data(credit.image_url)
-                    .crossfade(true)
-                    .build(),
+                model = profileModel,
                 contentDescription = credit.name,
+                filterQuality = if (globalPosterState.enabled) FilterQuality.High else FilterQuality.Low,
                 modifier = imageModifier,
             )
         } else {
