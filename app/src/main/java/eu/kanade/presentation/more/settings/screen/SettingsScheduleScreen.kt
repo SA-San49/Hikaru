@@ -7,25 +7,18 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import eu.kanade.presentation.more.settings.Preference
-import eu.kanade.presentation.more.settings.widget.PosterResolutionPreferenceWidget
 import eu.kanade.presentation.more.settings.widget.SchedulePosterSizePreferenceWidget
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableMap
-import kotlinx.coroutines.launch
 import mihon.feature.airingschedule.AiringScheduleRepository
 import mihon.feature.airingschedule.ScheduleDataRefreshWorker
 import coil3.imageLoader
-import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
-import eu.kanade.tachiyomi.network.NetworkHelper
-import eu.kanade.tachiyomi.util.system.DeviceUtil
 import mihon.feature.airingschedule.SchedulePosterCacheManager
 import mihon.feature.airingschedule.SchedulePreferences
-import tachiyomi.domain.library.model.PosterResolutionPreset
 import mihon.feature.airingschedule.notification.ScheduleNotifications
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
@@ -48,7 +41,6 @@ object SettingsScheduleScreen : SearchableSettings {
     @Composable
     override fun getPreferences(): List<Preference> {
         val context = LocalContext.current
-        val scope = rememberCoroutineScope()
         val schedulePreferences = remember { Injekt.get<SchedulePreferences>() }
 
         val autoRefreshEnabledPref = schedulePreferences.scheduleAutoRefreshEnabled()
@@ -176,7 +168,9 @@ object SettingsScheduleScreen : SearchableSettings {
                             if (enabled) {
                                 ScheduleDataRefreshWorker.preloadNextWeekNow(context)
                             } else {
-                                ScheduleDataRefreshWorker.clearNextWeekCache(context, context.imageLoader)
+                                scope.launch(Dispatchers.IO) {
+                                    ScheduleDataRefreshWorker.clearNextWeekCache(context, context.imageLoader)
+                                }
                             }
                             true
                         },
@@ -209,12 +203,14 @@ object SettingsScheduleScreen : SearchableSettings {
                         onValueChanged = { newSource ->
                             schedulePreferences.lastActiveScheduleSource().set(newSource.name)
                             schedulePreferences.lastScheduleSourceStatus().set("Switched — refreshing…")
-                            ScheduleDataRefreshWorker.clearAllScheduleDataCaches(context)
-                            SchedulePosterCacheManager.shared(context).invalidateForSourceChange(
-                                newSource = newSource,
-                                imageLoader = context.imageLoader,
-                            )
-                            ScheduleDataRefreshWorker.refreshNow(context)
+                            scope.launch(Dispatchers.IO) {
+                                ScheduleDataRefreshWorker.clearAllScheduleDataCaches(context)
+                                SchedulePosterCacheManager.shared(context).invalidateForSourceChange(
+                                    newSource = newSource,
+                                    imageLoader = context.imageLoader,
+                                )
+                                ScheduleDataRefreshWorker.refreshNow(context)
+                            }
                             true
                         },
                     ),
@@ -312,65 +308,14 @@ object SettingsScheduleScreen : SearchableSettings {
                         subtitle = "Include adult-only (18+) anime in both weekly and monthly schedules",
                     ),
                     Preference.PreferenceItem.CustomPreference(
-                        title = "Adaptive Poster Resolution",
-                        content = {
-                            val adaptiveEnabled by schedulePreferences.adaptivePosterResolution().collectAsState()
-                            val adaptivePreset by schedulePreferences.adaptivePosterResolutionPreset().collectAsState()
-                            val cardScale by schedulePreferences.posterCardScalePercent().collectAsState()
-                            PosterResolutionPreferenceWidget(
-                                title = "Adaptive Poster Resolution",
-                                shortDescription = "Matches card display pixels without oversharpening",
-                                enabled = adaptiveEnabled,
-                                selectedPreset = adaptivePreset,
-                                onEnabledChange = { nextEnabled ->
-                                    schedulePreferences.adaptivePosterResolution().set(nextEnabled)
-                                    scope.launch {
-                                        reconcileAdaptivePosterCache(
-                                            context = context,
-                                            schedulePreferences = schedulePreferences,
-                                            adaptiveEnabled = nextEnabled,
-                                            preset = adaptivePreset,
-                                            cardScalePercent = cardScale,
-                                        )
-                                    }
-                                },
-                                onPresetChange = { nextPreset ->
-                                    schedulePreferences.adaptivePosterResolutionPreset().set(nextPreset)
-                                    scope.launch {
-                                        reconcileAdaptivePosterCache(
-                                            context = context,
-                                            schedulePreferences = schedulePreferences,
-                                            adaptiveEnabled = adaptiveEnabled,
-                                            preset = nextPreset,
-                                            cardScalePercent = cardScale,
-                                        )
-                                    }
-                                },
-                            )
-                        },
-                    ),
-                    Preference.PreferenceItem.CustomPreference(
                         title = "Schedule poster size",
                         content = {
                             val cardScale by schedulePreferences.posterCardScalePercent().collectAsState()
-                            val adaptiveEnabled by schedulePreferences.adaptivePosterResolution().collectAsState()
-                            val adaptivePreset by schedulePreferences.adaptivePosterResolutionPreset().collectAsState()
                             SchedulePosterSizePreferenceWidget(
                                 scalePercent = cardScale,
-                                adaptiveResolutionEnabled = adaptiveEnabled,
-                                resolutionPreset = adaptivePreset,
                                 onScaleChange = { updated ->
                                     val clamped = SchedulePreferences.clampPosterCardScalePercent(updated)
                                     schedulePreferences.posterCardScalePercent().set(clamped)
-                                    scope.launch {
-                                        reconcileAdaptivePosterCache(
-                                            context = context,
-                                            schedulePreferences = schedulePreferences,
-                                            adaptiveEnabled = adaptiveEnabled,
-                                            preset = adaptivePreset,
-                                            cardScalePercent = clamped,
-                                        )
-                                    }
                                 },
                             )
                         },
@@ -422,34 +367,5 @@ object SettingsScheduleScreen : SearchableSettings {
         return Instant.ofEpochMilli(epochMillis)
             .atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
-    }
-
-    private suspend fun reconcileAdaptivePosterCache(
-        context: android.content.Context,
-        schedulePreferences: SchedulePreferences,
-        adaptiveEnabled: Boolean,
-        preset: PosterResolutionPreset,
-        cardScalePercent: Int,
-    ) {
-        val manager = SchedulePosterCacheManager.shared(context)
-        val changed = manager.invalidateForAdaptiveChange(
-            adaptiveEnabled = adaptiveEnabled,
-            preset = preset,
-            cardScalePercent = cardScalePercent,
-            imageLoader = context.imageLoader,
-        )
-        if (!changed) return
-        val cachedWeek = ScheduleDataRefreshWorker.readCache(context) ?: return
-        if (cachedWeek.entries.isEmpty()) return
-        val executor = PosterResampleExecutor.shared
-            ?: PosterResampleExecutor(isLowResourceDevice = DeviceUtil.isLowRamDevice(context))
-        val networkHelper = Injekt.get<NetworkHelper>()
-        manager.launchPreload(
-            entries = cachedWeek.entries,
-            weekStartEpoch = cachedWeek.weekStartEpoch,
-            schedulePrefs = schedulePreferences,
-            callFactory = networkHelper.client,
-            executor = executor,
-        )
     }
 }

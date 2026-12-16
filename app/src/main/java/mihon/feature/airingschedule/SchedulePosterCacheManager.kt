@@ -2,13 +2,12 @@ package mihon.feature.airingschedule
 
 import android.content.Context
 import coil3.ImageLoader
-import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
-import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
-import eu.kanade.tachiyomi.data.coil.displayResolutionPx
-import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
+import eu.kanade.tachiyomi.data.coil.SchedulePosterKeyer
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.await
+import eu.kanade.tachiyomi.util.system.DeviceUtil
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,14 +23,13 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.Request
-import tachiyomi.domain.library.model.PosterResolutionPreset
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.roundToInt
 
 /**
  * Dedicated disk & lifecycle manager for Schedule posters (`filesDir/schedule_poster_cache`).
@@ -41,31 +39,47 @@ import kotlin.math.roundToInt
  * cached files + Coil caches when:
  * 1. A week ends (old-week title caches are totally removed from disk and app cache).
  * 2. The user switches primary schedule source (old source posters are removed & re-cached).
- * 3. Adaptive poster resolution settings change (old processed variants are removed & re-cached).
  */
 class SchedulePosterCacheManager private constructor(
     private val appContext: Context,
 ) {
+
     private val rootDir = File(appContext.filesDir, CACHE_DIR_NAME)
     private val rawDir = File(rootDir, RAW_DIR_NAME)
-    private val processedDir = File(rootDir, PROCESSED_DIR_NAME)
     private val metadataFile = File(rootDir, METADATA_FILE_NAME)
-
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val stateLock = Any()
     private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeCounter = AtomicLong(0L)
+    private val inFlightDownloads = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     @Volatile
     private var preloadJob: Job? = null
 
     @Volatile
-    private var metadata: CacheMetadata = loadMetadataFromDisk()
+    private var metadataLoaded = false
+
+    @Volatile
+    private var metadataState: CacheMetadata = CacheMetadata()
+
+    private fun getMetadataLocked(): CacheMetadata {
+        if (!metadataLoaded) {
+            metadataState = loadMetadataFromDisk()
+            metadataLoaded = true
+            // Remove legacy processed directory if left over from an older version.
+            File(rootDir, LEGACY_PROCESSED_DIR_NAME).takeIf { it.exists() }?.deleteRecursively()
+        }
+        return metadataState
+    }
 
     fun readRawFile(url: String): File? {
         if (url.isBlank()) return null
         val file = cacheFile(rawDir, url)
         return file.takeIf { it.isFile && it.length() > 0L }
+    }
+
+    suspend fun awaitInFlightDownload(url: String) {
+        inFlightDownloads[url]?.await()
     }
 
     fun writeRawBytes(
@@ -75,56 +89,19 @@ class SchedulePosterCacheManager private constructor(
     ): File {
         val file = cacheFile(rawDir, url)
         writeBytesAtomically(file, bytes)
-        synchronized(stateLock) {
-            var changed = false
-            if (weekStartEpoch != null) {
-                val existing = metadata.weekUrls[weekStartEpoch].orEmpty()
+        if (weekStartEpoch != null) {
+            synchronized(stateLock) {
+                val current = getMetadataLocked()
+                val existing = current.weekUrls[weekStartEpoch].orEmpty()
                 if (url !in existing) {
-                    val updatedWeeks = metadata.weekUrls.toMutableMap()
+                    val updatedWeeks = current.weekUrls.toMutableMap()
                     updatedWeeks[weekStartEpoch] = (existing + url).distinct()
-                    metadata = metadata.copy(weekUrls = updatedWeeks)
-                    changed = true
+                    metadataState = current.copy(weekUrls = updatedWeeks)
+                    saveMetadataLocked()
                 }
             }
-            if (!metadata.urlToProcessedKeys.containsKey(url)) {
-                val updatedKeys = metadata.urlToProcessedKeys.toMutableMap()
-                updatedKeys[url] = emptyList()
-                metadata = metadata.copy(urlToProcessedKeys = updatedKeys)
-                changed = true
-            }
-            if (changed) saveMetadataLocked()
         }
         return file
-    }
-
-    fun readProcessedFile(processedKey: String): File? {
-        if (processedKey.isBlank()) return null
-        val file = cacheFile(processedDir, processedKey)
-        return file.takeIf { it.isFile && it.length() > 0L }
-    }
-
-    fun writeProcessedBytes(
-        processedKey: String,
-        url: String,
-        bytes: ByteArray,
-    ): File {
-        val file = cacheFile(processedDir, processedKey)
-        writeBytesAtomically(file, bytes)
-        recordProcessedKey(url = url, processedKey = processedKey)
-        return file
-    }
-
-    fun recordProcessedKey(url: String, processedKey: String) {
-        if (url.isBlank() || processedKey.isBlank()) return
-        synchronized(stateLock) {
-            val existing = metadata.urlToProcessedKeys[url].orEmpty()
-            if (processedKey !in existing) {
-                val updated = metadata.urlToProcessedKeys.toMutableMap()
-                updated[url] = existing + processedKey
-                metadata = metadata.copy(urlToProcessedKeys = updated)
-                saveMetadataLocked()
-            }
-        }
     }
 
     fun registerWeekEntries(
@@ -134,9 +111,10 @@ class SchedulePosterCacheManager private constructor(
     ) {
         val urls = entries.mapNotNull { it.coverImageUrl.takeIf(String::isNotBlank) }.distinct()
         synchronized(stateLock) {
-            val updatedWeeks = metadata.weekUrls.toMutableMap()
+            val current = getMetadataLocked()
+            val updatedWeeks = current.weekUrls.toMutableMap()
             updatedWeeks[weekStartEpoch] = urls
-            metadata = metadata.copy(
+            metadataState = current.copy(
                 activeSource = source.name,
                 weekUrls = updatedWeeks,
             )
@@ -147,9 +125,10 @@ class SchedulePosterCacheManager private constructor(
     fun registerMonthEntries(entries: List<AiringScheduleEntry>) {
         val urls = entries.mapNotNull { it.coverImageUrl.takeIf(String::isNotBlank) }.distinct()
         synchronized(stateLock) {
-            val merged = (metadata.monthUrls + urls).distinct()
-            if (merged != metadata.monthUrls) {
-                metadata = metadata.copy(monthUrls = merged)
+            val current = getMetadataLocked()
+            val merged = (current.monthUrls + urls).distinct()
+            if (merged != current.monthUrls) {
+                metadataState = current.copy(monthUrls = merged)
                 saveMetadataLocked()
             }
         }
@@ -167,16 +146,14 @@ class SchedulePosterCacheManager private constructor(
         imageLoader: ImageLoader? = null,
     ) {
         val urlsToDelete = mutableSetOf<String>()
-        val keysToEvict = mutableSetOf<String>()
-
         synchronized(stateLock) {
-            val endedWeekEpochs = metadata.weekUrls.keys.filter { it < currentWeekStartEpoch }
-            val protectedUrls = activeWeekUrls + nextWeekUrls + metadata.monthUrls
+            val current = getMetadataLocked()
+            val endedWeekEpochs = current.weekUrls.keys.filter { it < currentWeekStartEpoch }
+            val protectedUrls = activeWeekUrls + nextWeekUrls + current.monthUrls
             if (endedWeekEpochs.isEmpty() && activeWeekUrls.isEmpty()) {
                 return
             }
-
-            val updatedWeeks = metadata.weekUrls.toMutableMap()
+            val updatedWeeks = current.weekUrls.toMutableMap()
             for (endedEpoch in endedWeekEpochs) {
                 val oldUrls = updatedWeeks.remove(endedEpoch).orEmpty()
                 for (url in oldUrls) {
@@ -185,7 +162,6 @@ class SchedulePosterCacheManager private constructor(
                     }
                 }
             }
-
             if (activeWeekUrls.isNotEmpty()) {
                 val previousCurrentUrls = updatedWeeks[currentWeekStartEpoch].orEmpty()
                 for (oldUrl in previousCurrentUrls) {
@@ -195,125 +171,92 @@ class SchedulePosterCacheManager private constructor(
                 }
                 updatedWeeks[currentWeekStartEpoch] = activeWeekUrls.toList()
             }
-
-            val updatedKeyMap = metadata.urlToProcessedKeys.toMutableMap()
-            for (url in urlsToDelete) {
-                keysToEvict += url
-                val pKeys = updatedKeyMap.remove(url).orEmpty()
-                keysToEvict.addAll(pKeys)
-            }
-            metadata = metadata.copy(weekUrls = updatedWeeks, urlToProcessedKeys = updatedKeyMap)
+            metadataState = current.copy(weekUrls = updatedWeeks)
             saveMetadataLocked()
         }
 
-        if (urlsToDelete.isNotEmpty() || keysToEvict.isNotEmpty()) {
+        if (urlsToDelete.isNotEmpty()) {
             for (url in urlsToDelete) {
                 cacheFile(rawDir, url).delete()
-            }
-            for (key in keysToEvict) {
-                cacheFile(processedDir, key).delete()
             }
             evictFromCoilCaches(
                 imageLoader = imageLoader,
                 urls = urlsToDelete,
-                processedKeys = keysToEvict,
-                evictAllCardEntries = false,
+                evictAllScheduleKeys = false,
             )
         }
     }
 
     /**
-     * Invalidation Case (2): User chose another primary source -> cancel stale preloads,
-     * delete all old source poster caches from disk & app cache, and reset metadata for [newSource].
+     * Removes preloaded next-week posters when next-week preloading is turned off,
+     * keeping any posters still referenced by [activeWeekUrls] or cached months.
+     */
+    fun purgeFutureWeeks(
+        currentWeekStartEpoch: Long,
+        activeWeekUrls: Set<String> = emptySet(),
+        imageLoader: ImageLoader? = null,
+    ) {
+        val urlsToDelete = mutableSetOf<String>()
+        synchronized(stateLock) {
+            val current = getMetadataLocked()
+            val futureWeekEpochs = current.weekUrls.keys.filter { it > currentWeekStartEpoch }
+            if (futureWeekEpochs.isEmpty()) {
+                return
+            }
+            val currentWeekUrls = current.weekUrls[currentWeekStartEpoch].orEmpty()
+            val protectedUrls = activeWeekUrls + currentWeekUrls + current.monthUrls
+            val updatedWeeks = current.weekUrls.toMutableMap()
+            for (futureEpoch in futureWeekEpochs) {
+                val oldUrls = updatedWeeks.remove(futureEpoch).orEmpty()
+                for (url in oldUrls) {
+                    if (url !in protectedUrls) {
+                        urlsToDelete += url
+                    }
+                }
+            }
+            metadataState = current.copy(weekUrls = updatedWeeks)
+            saveMetadataLocked()
+        }
+
+        if (urlsToDelete.isNotEmpty()) {
+            for (url in urlsToDelete) {
+                cacheFile(rawDir, url).delete()
+            }
+            evictFromCoilCaches(
+                imageLoader = imageLoader,
+                urls = urlsToDelete,
+                evictAllScheduleKeys = false,
+            )
+        }
+    }
+
+    /**
+     * Invalidation Case (2): Primary source switched -> completely purge the previous source's
+     * schedule poster cache from disk and Coil memory/disk caches so the new source re-caches cleanly.
      */
     fun invalidateForSourceChange(
         newSource: SchedulePreferences.ScheduleSource,
         imageLoader: ImageLoader? = null,
     ) {
         val urlsToEvict = mutableSetOf<String>()
-        val keysToEvict = mutableSetOf<String>()
-
         synchronized(stateLock) {
-            val isEmptyForSource = metadata.weekUrls.isEmpty() && metadata.urlToProcessedKeys.isEmpty()
-            if (metadata.activeSource == newSource.name && isEmptyForSource) {
+            val current = getMetadataLocked()
+            if (current.activeSource == newSource.name) {
                 return
             }
             preloadJob?.cancel()
             preloadJob = null
-
-            urlsToEvict += metadata.monthUrls
-            metadata.weekUrls.values.forEach { urlsToEvict.addAll(it) }
-            metadata.urlToProcessedKeys.forEach { (url, pKeys) ->
-                urlsToEvict += url
-                keysToEvict.addAll(pKeys)
-            }
-
+            current.weekUrls.values.forEach { urlsToEvict.addAll(it) }
             rawDir.deleteRecursively()
-            processedDir.deleteRecursively()
             rawDir.mkdirs()
-            processedDir.mkdirs()
-
-            metadata = CacheMetadata(
-                activeSource = newSource.name,
-                adaptiveSignature = metadata.adaptiveSignature,
-            )
+            metadataState = CacheMetadata(activeSource = newSource.name)
             saveMetadataLocked()
         }
-
         evictFromCoilCaches(
             imageLoader = imageLoader,
             urls = urlsToEvict,
-            processedKeys = keysToEvict,
-            evictAllCardEntries = true,
+            evictAllScheduleKeys = true,
         )
-    }
-
-    /**
-     * Invalidation Case (3): Adaptive Poster Resolution setting, preset, or card scale changed ->
-     * delete all processed schedule posters from disk and Coil memory/disk caches so they are
-     * cleanly replaced and re-cached under the updated resolution settings.
-     */
-    fun invalidateForAdaptiveChange(
-        adaptiveEnabled: Boolean,
-        preset: PosterResolutionPreset,
-        cardScalePercent: Int,
-        imageLoader: ImageLoader? = null,
-    ): Boolean {
-        val clampedScale = SchedulePreferences.clampPosterCardScalePercent(cardScalePercent)
-        val newSig = buildAdaptiveSignature(adaptiveEnabled, preset, clampedScale)
-        val urlsToEvict = mutableSetOf<String>()
-        val keysToEvict = mutableSetOf<String>()
-
-        synchronized(stateLock) {
-            if (metadata.adaptiveSignature == newSig) {
-                return false
-            }
-            preloadJob?.cancel()
-            preloadJob = null
-
-            metadata.weekUrls.values.forEach { urlsToEvict.addAll(it) }
-            metadata.urlToProcessedKeys.forEach { (url, pKeys) ->
-                urlsToEvict += url
-                keysToEvict.addAll(pKeys)
-            }
-
-            processedDir.deleteRecursively()
-            processedDir.mkdirs()
-
-            metadata = metadata.copy(
-                adaptiveSignature = newSig,
-                urlToProcessedKeys = emptyMap(),
-            )
-            saveMetadataLocked()
-        }
-
-        evictFromCoilCaches(
-            imageLoader = imageLoader,
-            urls = urlsToEvict,
-            processedKeys = keysToEvict,
-            evictAllCardEntries = true,
-        )
-        return true
     }
 
     fun launchPreload(
@@ -321,7 +264,6 @@ class SchedulePosterCacheManager private constructor(
         weekStartEpoch: Long,
         schedulePrefs: SchedulePreferences,
         callFactory: Call.Factory,
-        executor: PosterResampleExecutor,
     ) {
         if (entries.isEmpty()) return
         preloadJob?.cancel()
@@ -331,7 +273,6 @@ class SchedulePosterCacheManager private constructor(
                 weekStartEpoch = weekStartEpoch,
                 schedulePrefs = schedulePrefs,
                 callFactory = callFactory,
-                executor = executor,
             )
         }
     }
@@ -341,37 +282,19 @@ class SchedulePosterCacheManager private constructor(
         weekStartEpoch: Long,
         schedulePrefs: SchedulePreferences,
         callFactory: Call.Factory,
-        executor: PosterResampleExecutor,
     ) = withContext(Dispatchers.IO) {
         if (entries.isEmpty()) return@withContext
-
-        val adaptiveEnabled = schedulePrefs.adaptivePosterResolution().get()
-        val preset = schedulePrefs.adaptivePosterResolutionPreset().get()
-        val cardScalePercent = SchedulePreferences.clampPosterCardScalePercent(
-            schedulePrefs.posterCardScalePercent().get(),
-        )
         val source = schedulePrefs.primarySource().get()
-        val (targetW, targetH) = computeCardTargetPx(
-            context = appContext,
-            adaptiveEnabled = adaptiveEnabled,
-            preset = preset,
-            cardScalePercent = cardScalePercent,
-        )
-
-        synchronized(stateLock) {
-            if (metadata.adaptiveSignature.isBlank()) {
-                metadata = metadata.copy(
-                    adaptiveSignature = buildAdaptiveSignature(adaptiveEnabled, preset, cardScalePercent),
-                )
-                saveMetadataLocked()
-            }
-        }
         registerWeekEntries(weekStartEpoch, source, entries)
-
         val prioritizedUrls = prioritizeUrls(entries)
         if (prioritizedUrls.isEmpty()) return@withContext
 
-        val downloadSemaphore = Semaphore(executor.preloadDownloadConcurrency)
+        val concurrency = if (DeviceUtil.isLowRamDevice(appContext)) {
+            LOW_RESOURCE_DOWNLOAD_CONCURRENCY
+        } else {
+            STANDARD_DOWNLOAD_CONCURRENCY
+        }
+        val downloadSemaphore = Semaphore(concurrency)
         coroutineScope {
             prioritizedUrls.map { url ->
                 async {
@@ -379,12 +302,7 @@ class SchedulePosterCacheManager private constructor(
                         ensurePosterCached(
                             url = url,
                             weekStartEpoch = weekStartEpoch,
-                            adaptiveEnabled = adaptiveEnabled,
-                            preset = preset,
-                            targetWidthPx = targetW,
-                            targetHeightPx = targetH,
                             callFactory = callFactory,
-                            executor = executor,
                         )
                     }
                 }
@@ -395,66 +313,30 @@ class SchedulePosterCacheManager private constructor(
     private suspend fun ensurePosterCached(
         url: String,
         weekStartEpoch: Long,
-        adaptiveEnabled: Boolean,
-        preset: PosterResolutionPreset,
-        targetWidthPx: Int,
-        targetHeightPx: Int,
         callFactory: Call.Factory,
-        executor: PosterResampleExecutor,
     ) {
-        val request = AdaptivePosterRequest(
-            url = url,
-            targetWidthPx = targetWidthPx,
-            targetHeightPx = targetHeightPx,
-            presetKey = if (adaptiveEnabled) preset.name else RAW_PRESET_KEY,
-            adaptiveEnabled = adaptiveEnabled,
-        )
-        val processedKey = request.processedCacheKey()
-        recordProcessedKey(url = url, processedKey = processedKey)
-
-        if (adaptiveEnabled && readProcessedFile(processedKey) != null) {
+        if (readRawFile(url) != null) return
+        val created = CompletableDeferred<Boolean>()
+        val existing = inFlightDownloads.putIfAbsent(url, created)
+        if (existing != null) {
+            existing.await()
             return
         }
-        if (!adaptiveEnabled && readRawFile(url) != null) {
-            return
-        }
-
         try {
-            executor.runDeduplicated(
-                cacheKey = processedKey,
-                onCacheHit = {
-                    if (adaptiveEnabled) {
-                        readProcessedFile(processedKey) != null
-                    } else {
-                        readRawFile(url) != null
-                    }.takeIf { it }
-                },
-                block = {
-                    val rawBytes = readRawFile(url)?.readBytes()
-                        ?: downloadRawBytes(url = url, callFactory = callFactory).also { bytes ->
-                            writeRawBytes(url = url, bytes = bytes, weekStartEpoch = weekStartEpoch)
-                        }
-                    if (adaptiveEnabled) {
-                        val resampled = executor.resampleBytes(
-                            rawBytes = rawBytes,
-                            targetWidthPx = targetWidthPx,
-                            targetHeightPx = targetHeightPx,
-                        )
-                        if (resampled != null) {
-                            writeProcessedBytes(
-                                processedKey = processedKey,
-                                url = url,
-                                bytes = resampled,
-                            )
-                        }
-                    }
-                    true
-                },
-            )
+            if (readRawFile(url) == null) {
+                val bytes = downloadRawBytes(url = url, callFactory = callFactory)
+                if (bytes.isNotEmpty()) {
+                    writeRawBytes(url = url, bytes = bytes, weekStartEpoch = weekStartEpoch)
+                }
+            }
+            created.complete(true)
         } catch (e: CancellationException) {
+            created.complete(false)
             throw e
         } catch (_: Exception) {
-            // Individual poster failures are non-fatal; UI fetches on demand cleanly
+            created.complete(false)
+        } finally {
+            inFlightDownloads.remove(url, created)
         }
     }
 
@@ -477,7 +359,6 @@ class SchedulePosterCacheManager private constructor(
         val todayStart = LocalDate.now(zone).atStartOfDay(zone).toEpochSecond()
         val todayEnd = todayStart + SECONDS_PER_DAY
         val nowEpoch = System.currentTimeMillis() / MILLIS_PER_SECOND
-
         return entries
             .filter { it.coverImageUrl.isNotBlank() }
             .sortedWith(
@@ -499,20 +380,20 @@ class SchedulePosterCacheManager private constructor(
     private fun evictFromCoilCaches(
         imageLoader: ImageLoader?,
         urls: Collection<String>,
-        processedKeys: Collection<String>,
-        evictAllCardEntries: Boolean,
+        evictAllScheduleKeys: Boolean,
     ) {
         if (imageLoader == null) return
-        val keysToEvict = HashSet<String>(urls.size + processedKeys.size).apply {
-            addAll(urls)
-            addAll(processedKeys)
+        val keysToEvict = HashSet<String>(urls.size * 2).apply {
+            for (url in urls) {
+                add(url)
+                add("${SchedulePosterKeyer.KEY_PREFIX}:$url")
+            }
         }
         runCatching {
             imageLoader.memoryCache?.let { memCache ->
                 memCache.keys.filter { memKey ->
-                    val isScheduleCardKey = memKey.key.startsWith(AdaptivePosterRequest.PROCESSED_KEY_PREFIX) ||
-                        memKey.key.startsWith(AdaptivePosterRequest.RAW_CARD_KEY_PREFIX)
-                    memKey.key in keysToEvict || (evictAllCardEntries && isScheduleCardKey)
+                    val isScheduleKey = memKey.key.startsWith(SchedulePosterKeyer.KEY_PREFIX)
+                    memKey.key in keysToEvict || (evictAllScheduleKeys && isScheduleKey)
                 }.forEach { memCache.remove(it) }
             }
         }
@@ -558,12 +439,12 @@ class SchedulePosterCacheManager private constructor(
             rootDir.mkdirs()
             val seq = writeCounter.incrementAndGet()
             val tmp = File(rootDir, "$METADATA_FILE_NAME.$seq.tmp")
-            tmp.writeText(json.encodeToString(CacheMetadata.serializer(), metadata))
+            tmp.writeText(json.encodeToString(CacheMetadata.serializer(), metadataState))
             if (metadataFile.exists()) {
                 metadataFile.delete()
             }
             if (!tmp.renameTo(metadataFile)) {
-                metadataFile.writeText(json.encodeToString(CacheMetadata.serializer(), metadata))
+                metadataFile.writeText(json.encodeToString(CacheMetadata.serializer(), metadataState))
                 tmp.delete()
             }
         } catch (_: IOException) {
@@ -574,10 +455,8 @@ class SchedulePosterCacheManager private constructor(
     @Serializable
     private data class CacheMetadata(
         val activeSource: String = "",
-        val adaptiveSignature: String = "",
         val weekUrls: Map<Long, List<String>> = emptyMap(),
         val monthUrls: List<String> = emptyList(),
-        val urlToProcessedKeys: Map<String, List<String>> = emptyMap(),
     )
 
     companion object {
@@ -589,43 +468,6 @@ class SchedulePosterCacheManager private constructor(
                 instance ?: SchedulePosterCacheManager(context.applicationContext).also {
                     instance = it
                 }
-            }
-        }
-
-        fun buildAdaptiveSignature(
-            adaptiveEnabled: Boolean,
-            preset: PosterResolutionPreset,
-            cardScalePercent: Int,
-        ): String = "$adaptiveEnabled:${preset.name}:$cardScalePercent"
-
-        private fun computeCardTargetPx(
-            context: Context,
-            adaptiveEnabled: Boolean,
-            preset: PosterResolutionPreset,
-            cardScalePercent: Int,
-        ): Pair<Int, Int> {
-            val clampedScale = SchedulePreferences.clampPosterCardScalePercent(cardScalePercent)
-            val scaleFactor = clampedScale / PERCENT_DIVISOR
-            val density = context.resources.displayMetrics.density
-            val desiredW = (BASE_POSTER_WIDTH_DP * scaleFactor * density).roundToInt().coerceAtLeast(1)
-            val desiredH = (BASE_POSTER_HEIGHT_DP * scaleFactor * density).roundToInt().coerceAtLeast(1)
-            val (displayW, displayH) = context.displayResolutionPx()
-            val (verifiedW, verifiedH) = PosterResolutionPreset.verifyCardPhysicalCeiling(
-                cardWidthPx = desiredW,
-                cardHeightPx = desiredH,
-                displayWidthPx = displayW,
-                displayHeightPx = displayH,
-            )
-            return if (!adaptiveEnabled) {
-                verifiedW to verifiedH
-            } else {
-                preset.resolveCardTargetDimensions(
-                    cardWidthPx = verifiedW,
-                    cardHeightPx = verifiedH,
-                    displayShortEdgePx = context.displayShortEdgePx(),
-                    displayWidthPx = displayW,
-                    displayHeightPx = displayH,
-                )
             }
         }
 
@@ -642,23 +484,17 @@ class SchedulePosterCacheManager private constructor(
 
         private const val CACHE_DIR_NAME = "schedule_poster_cache"
         private const val RAW_DIR_NAME = "raw"
-        private const val PROCESSED_DIR_NAME = "processed"
+        private const val LEGACY_PROCESSED_DIR_NAME = "processed"
         private const val METADATA_FILE_NAME = "metadata.json"
         private const val IMAGE_EXT = ".img"
-        private const val RAW_PRESET_KEY = "RAW"
-
-        private const val BASE_POSTER_WIDTH_DP = 56f
-        private const val BASE_POSTER_HEIGHT_DP = 80f
-        private const val PERCENT_DIVISOR = 100f
-
+        private const val LOW_RESOURCE_DOWNLOAD_CONCURRENCY = 4
+        private const val STANDARD_DOWNLOAD_CONCURRENCY = 6
         private const val SECONDS_PER_DAY = 24L * 60L * 60L
         private const val MILLIS_PER_SECOND = 1000L
         private const val HTTP_NOT_MODIFIED = 304
-
         private const val PRIORITY_TODAY = 0
         private const val PRIORITY_UPCOMING = 1
         private const val PRIORITY_PAST = 2
-
         private const val BYTE_MASK = 0xFF
         private const val HEX_SHIFT = 4
         private const val HEX_LOW_MASK = 0x0F

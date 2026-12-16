@@ -6,7 +6,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -40,7 +39,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -50,10 +48,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.size.Precision
-import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
-import eu.kanade.tachiyomi.data.coil.displayResolutionPx
-import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
-import tachiyomi.domain.library.model.PosterResolutionPreset
+import eu.kanade.tachiyomi.data.coil.SchedulePosterRequest
 import mihon.feature.airingschedule.AiringScheduleEntry
 import mihon.feature.airingschedule.SchedulePreferences
 import java.time.Instant
@@ -76,8 +71,6 @@ private const val PLACEHOLDER_ICON_ALPHA = 0.7f
 
 @Immutable
 data class SchedulePosterOptions(
-    val adaptiveResolution: Boolean = true,
-    val resolutionPreset: PosterResolutionPreset = PosterResolutionPreset.AUTO,
     val cardScalePercent: Int = SchedulePreferences.DEFAULT_POSTER_CARD_SCALE_PERCENT,
 )
 
@@ -188,12 +181,7 @@ private fun ScheduleAnimeCover(
     posterOptions: SchedulePosterOptions,
 ) {
     val context = LocalContext.current
-    val configuration = LocalConfiguration.current
     val density = LocalDensity.current
-    val displayShortEdgePx = remember(context, configuration) { context.displayShortEdgePx() }
-    val (displayWidthPx, displayHeightPx) = remember(context, configuration) {
-        context.displayResolutionPx()
-    }
     val clampedScale = SchedulePreferences.clampPosterCardScalePercent(posterOptions.cardScalePercent)
     val scaleFactor = clampedScale / PERCENT_DIVISOR
     val (posterWidthDp, posterHeightDp) = schedulePosterDimensionsDp(clampedScale)
@@ -203,7 +191,6 @@ private fun ScheduleAnimeCover(
         .coerceIn(MIN_POSTER_CORNER_DP, MAX_POSTER_CORNER_DP)
         .dp
     val posterShape = RoundedCornerShape(cornerRadius)
-
     Box {
         val placeholderBrush = Brush.verticalGradient(
             colors = listOf(
@@ -211,95 +198,24 @@ private fun ScheduleAnimeCover(
                 MaterialTheme.colorScheme.secondaryContainer,
             ),
         )
-        BoxWithConstraints(
+        Box(
             modifier = Modifier
                 .size(width = posterWidthDp, height = posterHeightDp)
                 .clip(posterShape)
                 .background(placeholderBrush),
             contentAlignment = Alignment.Center,
         ) {
-            val renderedBoxWidthPx = if (constraints.hasBoundedWidth) {
-                constraints.maxWidth.coerceIn(1, desiredCardWidthPx)
-            } else {
-                desiredCardWidthPx
-            }
-            val renderedBoxHeightPx = if (constraints.hasBoundedHeight) {
-                constraints.maxHeight.coerceIn(1, desiredCardHeightPx)
-            } else {
-                desiredCardHeightPx
-            }
-            val (verifiedCardW, verifiedCardH) = remember(
-                renderedBoxWidthPx,
-                renderedBoxHeightPx,
-                displayWidthPx,
-                displayHeightPx,
-            ) {
-                PosterResolutionPreset.verifyCardPhysicalCeiling(
-                    cardWidthPx = renderedBoxWidthPx,
-                    cardHeightPx = renderedBoxHeightPx,
-                    displayWidthPx = displayWidthPx,
-                    displayHeightPx = displayHeightPx,
-                )
-            }
-            val (targetWidthPx, targetHeightPx) = remember(
-                posterOptions.resolutionPreset,
-                verifiedCardW,
-                verifiedCardH,
-                displayShortEdgePx,
-                displayWidthPx,
-                displayHeightPx,
-            ) {
-                posterOptions.resolutionPreset.resolveCardTargetDimensions(
-                    cardWidthPx = verifiedCardW,
-                    cardHeightPx = verifiedCardH,
-                    displayShortEdgePx = displayShortEdgePx,
-                    displayWidthPx = displayWidthPx,
-                    displayHeightPx = displayHeightPx,
-                )
-            }
-            val imageModel = remember(
-                coverUrl,
-                posterOptions.adaptiveResolution,
-                posterOptions.resolutionPreset,
-                targetWidthPx,
-                targetHeightPx,
-                verifiedCardW,
-                verifiedCardH,
-                context,
-            ) {
+            val imageModel = remember(coverUrl, desiredCardWidthPx, desiredCardHeightPx, context) {
                 if (coverUrl.isNullOrBlank()) {
                     null
-                } else if (posterOptions.adaptiveResolution) {
-                    ImageRequest.Builder(context)
-                        .data(
-                            AdaptivePosterRequest(
-                                url = coverUrl,
-                                targetWidthPx = targetWidthPx,
-                                targetHeightPx = targetHeightPx,
-                                presetKey = posterOptions.resolutionPreset.name,
-                                adaptiveEnabled = true,
-                            ),
-                        )
-                        .size(targetWidthPx, targetHeightPx)
-                        .precision(Precision.EXACT)
-                        .build()
                 } else {
                     ImageRequest.Builder(context)
-                        .data(
-                            AdaptivePosterRequest(
-                                url = coverUrl,
-                                targetWidthPx = verifiedCardW,
-                                targetHeightPx = verifiedCardH,
-                                presetKey = "RAW",
-                                adaptiveEnabled = false,
-                            ),
-                        )
-                        .size(verifiedCardW, verifiedCardH)
+                        .data(SchedulePosterRequest(url = coverUrl))
+                        .size(desiredCardWidthPx, desiredCardHeightPx)
                         .precision(Precision.EXACT)
                         .build()
                 }
             }
-
             if (coverUrl.isNullOrBlank()) {
                 val iconSize = (posterWidthDp.value * PLACEHOLDER_ICON_RATIO)
                     .coerceIn(MIN_PLACEHOLDER_ICON_DP, MAX_PLACEHOLDER_ICON_DP)

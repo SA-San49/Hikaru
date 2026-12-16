@@ -45,10 +45,9 @@ import eu.kanade.domain.ui.model.setAppCompatDelegateThemeMode
 import eu.kanade.tachiyomi.core.security.PrivacyPreferences
 import eu.kanade.tachiyomi.crash.CrashActivity
 import eu.kanade.tachiyomi.crash.GlobalExceptionHandler
-import eu.kanade.tachiyomi.data.coil.AdaptivePosterFetcher
-import eu.kanade.tachiyomi.data.coil.AdaptivePosterKeyer
+import eu.kanade.tachiyomi.data.coil.SchedulePosterFetcher
+import eu.kanade.tachiyomi.data.coil.SchedulePosterKeyer
 import mihon.feature.airingschedule.SchedulePosterCacheManager
-import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
 import eu.kanade.tachiyomi.data.coil.AnimeCoverFetcher
 import eu.kanade.tachiyomi.data.coil.AnimeCoverKeyer
 import eu.kanade.tachiyomi.data.coil.AnimeKeyer
@@ -288,20 +287,14 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             val isLowCoreDevice = processorCount <= 2
             val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().client }
             val schedulePosterCacheManager = SchedulePosterCacheManager.shared(this@App)
-            val posterResampleExecutor = PosterResampleExecutor(
-                isLowResourceDevice = isLowRamDevice || isLowCoreDevice,
-            ).also {
-                PosterResampleExecutor.shared = it
-            }
             components {
                 add(
-                    AdaptivePosterFetcher.Factory(
+                    SchedulePosterFetcher.Factory(
                         callFactoryLazy = callFactoryLazy,
-                        executor = posterResampleExecutor,
                         cacheManager = schedulePosterCacheManager,
                     ),
                 )
-                add(AdaptivePosterKeyer())
+                add(SchedulePosterKeyer())
                 add(OkHttpNetworkFetcherFactory(callFactoryLazy::value))
                 add(LocalVideoThumbnailFetcher.Factory(this@App, isLowRamDevice || isLowCoreDevice))
                 add(TachiyomiImageDecoder.Factory())

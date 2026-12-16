@@ -36,7 +36,6 @@ import mihon.feature.airingschedule.components.BellNotifyState
 import mihon.feature.airingschedule.components.ScheduleAnimeCard
 import mihon.feature.airingschedule.components.SchedulePosterOptions
 import mihon.feature.airingschedule.components.schedulePosterDimensionsDp
-import tachiyomi.domain.library.model.PosterResolutionPreset
 import java.time.Instant
 import kotlin.math.roundToInt
 
@@ -71,8 +70,6 @@ private val SmallSpacing = 8.dp
 @Composable
 fun SchedulePosterSizePreferenceWidget(
     scalePercent: Int,
-    adaptiveResolutionEnabled: Boolean,
-    resolutionPreset: PosterResolutionPreset,
     onScaleChange: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -95,8 +92,6 @@ fun SchedulePosterSizePreferenceWidget(
     if (showDialog) {
         SchedulePosterSizeDialog(
             initialScalePercent = clampedScale,
-            adaptiveResolutionEnabled = adaptiveResolutionEnabled,
-            resolutionPreset = resolutionPreset,
             onDismiss = { showDialog = false },
             onConfirm = { updated ->
                 onScaleChange(updated)
@@ -109,8 +104,6 @@ fun SchedulePosterSizePreferenceWidget(
 @Composable
 private fun SchedulePosterSizeDialog(
     initialScalePercent: Int,
-    adaptiveResolutionEnabled: Boolean,
-    resolutionPreset: PosterResolutionPreset,
     onDismiss: () -> Unit,
     onConfirm: (Int) -> Unit,
 ) {
@@ -203,8 +196,6 @@ private fun SchedulePosterSizeDialog(
                         customDelayMinutes = null,
                         isInLibrary = true,
                         posterOptions = SchedulePosterOptions(
-                            adaptiveResolution = adaptiveResolutionEnabled,
-                            resolutionPreset = resolutionPreset,
                             cardScalePercent = draftScale,
                         ),
                         notifyState = BellNotifyState.SERIES,

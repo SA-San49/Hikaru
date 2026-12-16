@@ -243,7 +243,7 @@ data object AiringScheduleTab : Tab {
                         modifier = Modifier.padding(paddingValues),
                     )
                 }
-                state.isLoading && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() -> {
+                state.showWeeklyLoading -> {
                     LoadingScreen(modifier = Modifier.padding(paddingValues))
                 }
                 state.error != null && state.scheduleByDay.isEmpty() && state.allFilteredEntries.isEmpty() -> {
