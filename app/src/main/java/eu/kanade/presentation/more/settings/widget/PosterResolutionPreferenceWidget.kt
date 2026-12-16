@@ -26,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -35,7 +36,7 @@ import androidx.compose.ui.unit.dp
 import eu.kanade.presentation.more.components.ExpressiveSwitch
 import eu.kanade.presentation.more.settings.LocalPreferenceHighlighted
 import eu.kanade.presentation.more.settings.LocalPreferenceMinHeight
-import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
+import eu.kanade.tachiyomi.data.coil.displayResolutionPx
 import tachiyomi.domain.library.model.PosterResolutionPreset
 
 private const val LEFT_SECTION_WEIGHT = 3f
@@ -62,12 +63,15 @@ fun PosterResolutionPreferenceWidget(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
     val haptic = LocalHapticFeedback.current
     val highlighted = LocalPreferenceHighlighted.current
     val minHeight = LocalPreferenceMinHeight.current
-    val displayShortEdgePx = remember(context) { context.displayShortEdgePx() }
-    val presetSummary = remember(selectedPreset, displayShortEdgePx) {
-        selectedPreset.summaryLabel(displayShortEdgePx)
+    val (displayWidthPx, displayHeightPx) = remember(context, configuration) {
+        context.displayResolutionPx()
+    }
+    val presetSummary = remember(selectedPreset, displayWidthPx, displayHeightPx) {
+        selectedPreset.summaryLabel(displayWidthPx, displayHeightPx)
     }
     var showResolutionDialog by remember { mutableStateOf(false) }
 
@@ -149,7 +153,8 @@ fun PosterResolutionPreferenceWidget(
         PosterResolutionPickerDialog(
             title = title,
             selectedPreset = selectedPreset,
-            displayShortEdgePx = displayShortEdgePx,
+            displayWidthPx = displayWidthPx,
+            displayHeightPx = displayHeightPx,
             onDismiss = { showResolutionDialog = false },
             onSelect = { chosen ->
                 onPresetChange(chosen)
@@ -163,12 +168,13 @@ fun PosterResolutionPreferenceWidget(
 private fun PosterResolutionPickerDialog(
     title: String,
     selectedPreset: PosterResolutionPreset,
-    displayShortEdgePx: Int,
+    displayWidthPx: Int,
+    displayHeightPx: Int,
     onDismiss: () -> Unit,
     onSelect: (PosterResolutionPreset) -> Unit,
 ) {
-    val autoDetected = remember(displayShortEdgePx) {
-        PosterResolutionPreset.resolveForDisplay(displayShortEdgePx).shortLabel
+    val realResolutionLabel = remember(displayWidthPx, displayHeightPx) {
+        PosterResolutionPreset.formatRealResolution(displayWidthPx, displayHeightPx)
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -184,7 +190,7 @@ private fun PosterResolutionPickerDialog(
                 PosterResolutionPreset.entries.forEach { preset ->
                     val isSelected = preset == selectedPreset
                     val optionLabel = if (preset == PosterResolutionPreset.AUTO) {
-                        "${preset.label} ($autoDetected)"
+                        "${preset.label} ($realResolutionLabel)"
                     } else {
                         preset.label
                     }

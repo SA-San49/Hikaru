@@ -7,6 +7,9 @@ import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.jsonMime
 import eu.kanade.tachiyomi.network.parseAs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -215,31 +218,69 @@ class AiringScheduleRepository {
         rangeEnd: Long,
         maxPages: Int? = null,
     ): List<AiringScheduleEntry> {
-        var page = 1
+        if (maxPages != null && maxPages < 1) return emptyList()
         val allEntries = mutableListOf<AiringScheduleEntry>()
         val seenScheduleIds = HashSet<Int>()
-        var hasNextPage = true
 
-        while (hasNextPage && (maxPages == null || page <= maxPages)) {
-            val result = fetchPageWithRetry(rangeStart, rangeEnd, page)
-            var addedNew = false
-            for (entry in result.entries) {
-                if (entry.airingAt in rangeStart until rangeEnd && seenScheduleIds.add(entry.scheduleId)) {
-                    allEntries.add(entry)
-                    addedNew = true
+        val firstPage = fetchPageWithRetry(rangeStart, rangeEnd, page = 1)
+        appendInRangeEntries(
+            entries = firstPage.entries,
+            rangeStart = rangeStart,
+            rangeEnd = rangeEnd,
+            seenScheduleIds = seenScheduleIds,
+            target = allEntries,
+        )
+        if (!firstPage.hasNextPage || firstPage.entries.isEmpty() || maxPages == 1) {
+            return allEntries
+        }
+
+        var nextPage = 2
+        while (maxPages == null || nextPage <= maxPages) {
+            val endPage = maxPages?.let { min(it, nextPage + PAGE_BATCH_SIZE - 1) }
+                ?: (nextPage + PAGE_BATCH_SIZE - 1)
+            val batchPages = (nextPage..endPage).toList()
+            val batchResults = coroutineScope {
+                batchPages.map { p ->
+                    async { p to fetchPageWithRetry(rangeStart, rangeEnd, p) }
+                }.awaitAll()
+            }.sortedBy { it.first }
+
+            var shouldContinue = true
+            for ((_, pageResult) in batchResults) {
+                val addedNew = appendInRangeEntries(
+                    entries = pageResult.entries,
+                    rangeStart = rangeStart,
+                    rangeEnd = rangeEnd,
+                    seenScheduleIds = seenScheduleIds,
+                    target = allEntries,
+                )
+                if (!pageResult.hasNextPage || (!addedNew && pageResult.entries.isEmpty())) {
+                    shouldContinue = false
+                    break
                 }
             }
-            if (!addedNew && result.entries.isEmpty()) {
-                break
-            }
-            hasNextPage = result.hasNextPage
-            page++
-            if (hasNextPage && (maxPages == null || page <= maxPages)) {
-                delay(PAGE_DELAY_MS)
-            }
+            if (!shouldContinue) break
+            nextPage = endPage + 1
         }
 
         return allEntries
+    }
+
+    private fun appendInRangeEntries(
+        entries: List<AiringScheduleEntry>,
+        rangeStart: Long,
+        rangeEnd: Long,
+        seenScheduleIds: MutableSet<Int>,
+        target: MutableList<AiringScheduleEntry>,
+    ): Boolean {
+        var addedNew = false
+        for (entry in entries) {
+            if (entry.airingAt in rangeStart until rangeEnd && seenScheduleIds.add(entry.scheduleId)) {
+                target.add(entry)
+                addedNew = true
+            }
+        }
+        return addedNew
     }
 
     private suspend fun fetchPageWithRetry(
@@ -370,7 +411,7 @@ class AiringScheduleRepository {
         private const val MAX_RETRIES = 5
         private const val BASE_DELAY_MS = 1000L
         private const val MAX_DELAY_MS = 20_000L
-        private const val PAGE_DELAY_MS = 100L
+        private const val PAGE_BATCH_SIZE = 3
     }
 }
 

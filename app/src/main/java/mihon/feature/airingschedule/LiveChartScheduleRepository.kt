@@ -3,9 +3,14 @@ package mihon.feature.airingschedule
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.await
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
@@ -47,16 +52,31 @@ class LiveChartScheduleRepository {
             }
         }
 
-        val allEntries = mutableListOf<AiringScheduleEntry>()
-        for (date in datesToFetch) {
-            val html = fetchSchedulePage(date)
-            allEntries.addAll(
+        val allEntries = if (datesToFetch.size <= 1) {
+            datesToFetch.flatMap { date ->
+                val html = fetchSchedulePage(date)
                 LiveChartScheduleParser.parse(
                     html = html,
                     weekStart = weekStart,
                     weekEnd = weekEnd,
-                ),
-            )
+                )
+            }
+        } else {
+            val semaphore = Semaphore(MAX_CONCURRENT_REQUESTS)
+            coroutineScope {
+                datesToFetch.map { date ->
+                    async {
+                        semaphore.withPermit {
+                            val html = fetchSchedulePage(date)
+                            LiveChartScheduleParser.parse(
+                                html = html,
+                                weekStart = weekStart,
+                                weekEnd = weekEnd,
+                            )
+                        }
+                    }
+                }.awaitAll().flatten()
+            }
         }
 
         val deduped = allEntries
@@ -99,7 +119,8 @@ class LiveChartScheduleRepository {
     companion object {
         private const val SCHEDULE_URL = "https://www.livechart.me/schedule"
         internal const val LIVE_CHART_TITLE_LANGUAGE = "english"
-        private const val MIN_REQUEST_INTERVAL_MS = 1_200L
+        private const val MIN_REQUEST_INTERVAL_MS = 250L
+        private const val MAX_CONCURRENT_REQUESTS = 2
         private const val SEVEN_DAYS_SECONDS = 7L * 24L * 60L * 60L
         private const val DAYS_PER_WEEK = 7L
         private val requestMutex = Mutex()

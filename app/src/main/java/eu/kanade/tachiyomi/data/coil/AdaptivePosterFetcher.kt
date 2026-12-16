@@ -38,13 +38,8 @@ class AdaptivePosterFetcher(
     override suspend fun fetch(): FetchResult {
         cacheManager.recordProcessedKey(url = data.url, processedKey = processedKey)
 
-        if (options.diskCachePolicy.readEnabled) {
-            val hitFile = if (data.adaptiveEnabled) {
-                cacheManager.readProcessedFile(processedKey)
-            } else {
-                cacheManager.readRawFile(data.url)
-            }
-            if (hitFile != null) {
+        if (data.adaptiveEnabled && options.diskCachePolicy.readEnabled) {
+            cacheManager.readProcessedFile(processedKey)?.let { hitFile ->
                 return hitFile.toSourceFetchResult(processedKey)
             }
         }
@@ -52,13 +47,10 @@ class AdaptivePosterFetcher(
         return executor.runDeduplicated(
             cacheKey = processedKey,
             onCacheHit = {
-                if (!options.diskCachePolicy.readEnabled) return@runDeduplicated null
-                val hitFile = if (data.adaptiveEnabled) {
-                    cacheManager.readProcessedFile(processedKey)
-                } else {
-                    cacheManager.readRawFile(data.url)
+                if (!data.adaptiveEnabled || !options.diskCachePolicy.readEnabled) {
+                    return@runDeduplicated null
                 }
-                hitFile?.toSourceFetchResult(processedKey)
+                cacheManager.readProcessedFile(processedKey)?.toSourceFetchResult(processedKey)
             },
             block = { fetchAndProcess() },
         )
@@ -67,6 +59,18 @@ class AdaptivePosterFetcher(
     private suspend fun fetchAndProcess(): FetchResult {
         val rawResult = loadRawSourceBytes()
         if (!data.adaptiveEnabled) {
+            val fitted = executor.fitRawToCardBitmap(
+                rawBytes = rawResult.bytes,
+                targetWidthPx = data.targetWidthPx,
+                targetHeightPx = data.targetHeightPx,
+            )
+            if (fitted != null) {
+                return ImageFetchResult(
+                    image = fitted.asImage(),
+                    isSampled = true,
+                    dataSource = rawResult.dataSource,
+                )
+            }
             val savedFile = rawResult.cachedFile
             return if (savedFile != null) {
                 savedFile.toSourceFetchResult(processedKey, rawResult.dataSource)

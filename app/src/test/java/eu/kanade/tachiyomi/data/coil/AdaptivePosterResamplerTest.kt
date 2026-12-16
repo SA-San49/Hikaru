@@ -150,4 +150,20 @@ class AdaptivePosterResamplerTest {
         assertNotEquals(sig1, sig3)
         assertNotEquals(sig1, sig4)
     }
+
+    @Test
+    fun `auto summary label displays real display resolution instead of bucket`() {
+        assertEquals(
+            "Auto (720×1600)",
+            PosterResolutionPreset.AUTO.summaryLabel(displayWidthPx = 720, displayHeightPx = 1600),
+        )
+        assertEquals(
+            "Auto (1080×2400)",
+            PosterResolutionPreset.AUTO.summaryLabel(displayWidthPx = 1080, displayHeightPx = 2400),
+        )
+        assertEquals(
+            "1080p",
+            PosterResolutionPreset.P1080.summaryLabel(displayWidthPx = 720, displayHeightPx = 1600),
+        )
+    }
 }

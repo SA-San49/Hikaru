@@ -25,7 +25,7 @@ enum class PosterResolutionPreset(
     val label: String,
     val shortLabel: String,
 ) {
-    AUTO(targetLongEdgePx = null, label = "Auto (Matches card pixels)", shortLabel = "Auto"),
+    AUTO(targetLongEdgePx = null, label = "Auto (Matches display)", shortLabel = "Auto"),
     P360(targetLongEdgePx = PRESET_HEIGHT_360, label = "360p", shortLabel = "360p"),
     P480(targetLongEdgePx = PRESET_HEIGHT_480, label = "480p", shortLabel = "480p"),
     P720(targetLongEdgePx = PRESET_HEIGHT_720, label = "720p", shortLabel = "720p"),
@@ -40,7 +40,15 @@ enum class PosterResolutionPreset(
 
     fun summaryLabel(displayShortEdgePx: Int): String {
         return if (this == AUTO) {
-            "Auto (${resolveForDisplay(displayShortEdgePx).shortLabel})"
+            "Auto (${displayShortEdgePx.coerceAtLeast(1)}p)"
+        } else {
+            shortLabel
+        }
+    }
+
+    fun summaryLabel(displayWidthPx: Int, displayHeightPx: Int): String {
+        return if (this == AUTO) {
+            "Auto (${formatRealResolution(displayWidthPx, displayHeightPx)})"
         } else {
             shortLabel
         }
@@ -102,6 +110,12 @@ enum class PosterResolutionPreset(
         const val HEIGHT_1080 = PRESET_HEIGHT_1080
         const val HEIGHT_1440 = PRESET_HEIGHT_1440
         const val HEIGHT_2160 = PRESET_HEIGHT_2160
+
+        fun formatRealResolution(displayWidthPx: Int, displayHeightPx: Int): String {
+            val safeW = displayWidthPx.coerceAtLeast(1)
+            val safeH = displayHeightPx.coerceAtLeast(1)
+            return "${safeW}×${safeH}"
+        }
 
         /**
          * Verifies the physical pixel ceiling a card can actually render without cramming more

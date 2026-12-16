@@ -13,8 +13,8 @@ import kotlin.math.roundToInt
 
 /**
  * Pure-Kotlin row-streaming poster resampler:
- * - Downscaling uses exact continuous pixel-area integration (strictly non-negative weights),
- *   eliminating Lanczos negative-lobe ringing, oversharpening halos, and diagonal moire waves.
+ * - Downscaling uses a strictly non-negative smooth cubic B-spline (B=1, C=0) filter,
+ *   eliminating Lanczos negative-lobe ringing, oversharpening halos, and high-frequency crowding/moire.
  * - Upscaling uses gentle Mitchell-Netravali (B=0.5, C=0.25) cubic reconstruction.
  */
 object AdaptivePosterResampler {
@@ -39,6 +39,8 @@ object AdaptivePosterResampler {
     private const val CHANNEL_GREEN_OFFSET = 2
     private const val CHANNEL_BLUE_OFFSET = 3
     private const val OVERSAMPLE_FACTOR = 4
+    private const val MAX_FULL_DECODE_EDGE = 2048
+    private const val IMAGE_MIME_JPEG = "image/jpeg"
     private const val MIN_PIXELS = 1
     private const val HIGH_RES_EDGE_THRESHOLD = 720
     private const val WEBP_QUALITY_STANDARD = 90
@@ -176,11 +178,10 @@ object AdaptivePosterResampler {
      * Decodes [rawBytes], resamples to exact [targetWidth] x [targetHeight],
      * and encodes to high-quality WebP/PNG bytes. Returns null if bytes cannot be decoded.
      */
-    fun resampleBytesToBitmap(
+    private fun decodeForResampling(
         rawBytes: ByteArray,
         targetWidth: Int,
         targetHeight: Int,
-        yieldHook: () -> Unit = {},
     ): Bitmap? {
         val boundsOpts = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
@@ -189,20 +190,84 @@ object AdaptivePosterResampler {
         val srcW = boundsOpts.outWidth
         val srcH = boundsOpts.outHeight
         if (srcW <= 0 || srcH <= 0) return null
-
-        val sampleSize = computeSampleSize(
-            srcWidth = srcW,
-            srcHeight = srcH,
-            targetWidth = targetWidth,
-            targetHeight = targetHeight,
-        )
+        val isJpeg = boundsOpts.outMimeType.equals(IMAGE_MIME_JPEG, ignoreCase = true)
+        val sampleSize = if (!isJpeg && max(srcW, srcH) <= MAX_FULL_DECODE_EDGE) {
+            MIN_PIXELS
+        } else {
+            computeSampleSize(
+                srcWidth = srcW,
+                srcHeight = srcH,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight,
+            )
+        }
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
             inMutable = false
         }
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-            ?: return null
+        return BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+    }
+
+    /**
+     * Fast stepped 2x hardware-filtered downscaler for standard (non-adaptive) card display.
+     * Prevents high-res covers (e.g. AniList extraLarge) from cramming 2x-8x pixels onto
+     * small schedule cards while preserving natural aspect-matched sharpness.
+     */
+    fun fitRawBytesToCardBitmap(
+        rawBytes: ByteArray,
+        targetWidth: Int,
+        targetHeight: Int,
+    ): Bitmap? {
+        val decoded = decodeForResampling(
+            rawBytes = rawBytes,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight,
+        ) ?: return null
+        val dstW = targetWidth.coerceAtLeast(MIN_PIXELS)
+        val dstH = targetHeight.coerceAtLeast(MIN_PIXELS)
+        val crop = computeCenterCropRect(decoded.width, decoded.height, dstW, dstH)
+        val isFullFrame = crop.width == decoded.width && crop.height == decoded.height
+        var current: Bitmap = if (isFullFrame) {
+            decoded
+        } else {
+            Bitmap.createBitmap(decoded, crop.left, crop.top, crop.width, crop.height).also {
+                if (it !== decoded && !decoded.isRecycled) decoded.recycle()
+            }
+        }
+        if (current.width <= dstW && current.height <= dstH) {
+            return current
+        }
+        while (current.width / 2 > dstW && current.height / 2 > dstH) {
+            val nextW = (current.width / 2).coerceAtLeast(dstW)
+            val nextH = (current.height / 2).coerceAtLeast(dstH)
+            val stepped = Bitmap.createScaledBitmap(current, nextW, nextH, true)
+            if (stepped !== current && !current.isRecycled) {
+                current.recycle()
+            }
+            current = stepped
+        }
+        if (current.width != dstW || current.height != dstH) {
+            val finalBitmap = Bitmap.createScaledBitmap(current, dstW, dstH, true)
+            if (finalBitmap !== current && !current.isRecycled) {
+                current.recycle()
+            }
+            current = finalBitmap
+        }
+        return current
+    }
+
+    fun resampleBytesToBitmap(
+        rawBytes: ByteArray,
+        targetWidth: Int,
+        targetHeight: Int,
+        yieldHook: () -> Unit = {},
+    ): Bitmap? {
+        val decoded = decodeForResampling(
+            rawBytes = rawBytes,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight,
+        ) ?: return null
         return try {
             resampleBitmap(
                 source = decoded,
@@ -461,21 +526,17 @@ object AdaptivePosterResampler {
     ): KernelAxis {
         val startIndices = IntArray(dstSize)
         val weights = Array(dstSize) { FloatArray(0) }
-        val invScale = ONE / scale
-
+        val supportRadius = CUBIC_RADIUS / scale
         for (dstPos in 0 until dstSize) {
-            val boxStart = (dstPos * invScale).coerceIn(0.0, srcSize.toDouble())
-            val boxEnd = ((dstPos + ONE) * invScale).coerceIn(boxStart, srcSize.toDouble())
-            val start = floor(boxStart).toInt().coerceIn(0, srcSize - 1)
-            val end = (ceil(boxEnd).toInt() - 1).coerceIn(start, srcSize - 1)
+            val center = (dstPos + HALF_OFFSET) / scale - HALF_OFFSET
+            val start = max(0, floor(center - supportRadius).toInt())
+            val end = min(srcSize - 1, ceil(center + supportRadius).toInt())
             val count = (end - start + 1).coerceAtLeast(MIN_PIXELS)
             val rowWeights = FloatArray(count)
             var sum = 0.0
             for (k in 0 until count) {
-                val srcIdx = start + k
-                val overlapStart = max(boxStart, srcIdx.toDouble())
-                val overlapEnd = min(boxEnd, srcIdx + ONE)
-                val w = max(0.0, overlapEnd - overlapStart)
+                val srcPos = start + k
+                val w = cubicBSpline((srcPos - center) * scale)
                 rowWeights[k] = w.toFloat()
                 sum += w
             }
@@ -484,6 +545,19 @@ object AdaptivePosterResampler {
             weights[dstPos] = rowWeights
         }
         return KernelAxis(startIndices = startIndices, weights = weights)
+    }
+
+    private fun cubicBSpline(x: Double): Double {
+        val ax = abs(x)
+        if (ax >= CUBIC_RADIUS) return 0.0
+        return if (ax < ONE) {
+            val ax2 = ax * ax
+            val ax3 = ax2 * ax
+            (FOUR - SIX * ax2 + THREE * ax3) * ONE_SIXTH
+        } else {
+            val rem = TWO - ax
+            (rem * rem * rem) * ONE_SIXTH
+        }
     }
 
     private fun buildCubicUpscaleAxis(

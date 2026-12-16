@@ -161,6 +161,28 @@ class PosterResampleExecutor(
         }
     }
 
+    suspend fun fitRawToCardBitmap(
+        rawBytes: ByteArray,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+    ): Bitmap? {
+        val (clampedW, clampedH) = AdaptivePosterResampler.clampDimensions(
+            targetWidth = targetWidthPx,
+            targetHeight = targetHeightPx,
+            maxLongEdgePx = maxLongEdgePx,
+        )
+        return resampleSemaphore.withPermit {
+            withContext(helperDispatcher) {
+                currentCoroutineContext().ensureActive()
+                AdaptivePosterResampler.fitRawBytesToCardBitmap(
+                    rawBytes = rawBytes,
+                    targetWidth = clampedW,
+                    targetHeight = clampedH,
+                )
+            }
+        }
+    }
+
     companion object {
         @Volatile
         var shared: PosterResampleExecutor? = null

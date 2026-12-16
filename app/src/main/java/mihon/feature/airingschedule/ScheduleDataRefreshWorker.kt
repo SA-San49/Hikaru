@@ -604,7 +604,7 @@ data class ScheduleCacheData(
     val includesAdult: Boolean = true,
 ) {
     companion object {
-        const val CURRENT_VERSION = 6
+        const val CURRENT_VERSION = 7
     }
 }
 

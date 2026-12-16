@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -187,9 +188,12 @@ private fun ScheduleAnimeCover(
     posterOptions: SchedulePosterOptions,
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
     val density = LocalDensity.current
-    val displayShortEdgePx = remember(context) { context.displayShortEdgePx() }
-    val (displayWidthPx, displayHeightPx) = remember(context) { context.displayResolutionPx() }
+    val displayShortEdgePx = remember(context, configuration) { context.displayShortEdgePx() }
+    val (displayWidthPx, displayHeightPx) = remember(context, configuration) {
+        context.displayResolutionPx()
+    }
     val clampedScale = SchedulePreferences.clampPosterCardScalePercent(posterOptions.cardScalePercent)
     val scaleFactor = clampedScale / PERCENT_DIVISOR
     val (posterWidthDp, posterHeightDp) = schedulePosterDimensionsDp(clampedScale)
@@ -291,7 +295,7 @@ private fun ScheduleAnimeCover(
                             ),
                         )
                         .size(verifiedCardW, verifiedCardH)
-                        .precision(Precision.INEXACT)
+                        .precision(Precision.EXACT)
                         .build()
                 }
             }
@@ -307,17 +311,11 @@ private fun ScheduleAnimeCover(
                     modifier = Modifier.size(iconSize),
                 )
             } else {
-                val isExactOneToOne = targetWidthPx == verifiedCardW && targetHeightPx == verifiedCardH
-                val filterQuality = when {
-                    posterOptions.adaptiveResolution && isExactOneToOne -> FilterQuality.None
-                    posterOptions.adaptiveResolution -> FilterQuality.Medium
-                    else -> FilterQuality.Low
-                }
                 AsyncImage(
                     model = imageModel,
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
-                    filterQuality = filterQuality,
+                    filterQuality = FilterQuality.Medium,
                     modifier = Modifier.matchParentSize(),
                 )
             }
