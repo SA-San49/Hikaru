@@ -195,20 +195,33 @@ class AiringScheduleRepository {
             getAniListSchedule(rangeStart, rangeEnd, maxPages = maxPages)
         }
         SchedulePreferences.ScheduleSource.LIVECHART -> {
-            val liveChartEntries = liveChartRepository.getWeeklySchedule(
-                weekStart = rangeStart,
-                weekEnd = rangeEnd,
-            )
             if (!includeAdult) {
-                liveChartEntries
+                liveChartRepository.getWeeklySchedule(
+                    weekStart = rangeStart,
+                    weekEnd = rangeEnd,
+                )
             } else {
-                // LiveChart's timetable is SFW-only; supplement with AniList's 18+ airings
-                // on a best-effort basis so "Show 18+ anime" works with LiveChart selected.
-                val adultSupplement = runCatching {
-                    getAniListSchedule(rangeStart, rangeEnd, maxPages = maxPages)
-                        .filter { it.isAdult }
-                }.getOrDefault(emptyList())
-                (liveChartEntries + adultSupplement).sortedBy { it.airingAt }
+                // LiveChart's timetable is SFW-only; fetch LiveChart and AniList 18+ airings
+                // in parallel so "Show 18+ anime" adds zero extra serial latency.
+                coroutineScope {
+                    val liveChartDeferred = async {
+                        liveChartRepository.getWeeklySchedule(
+                            weekStart = rangeStart,
+                            weekEnd = rangeEnd,
+                        )
+                    }
+                    val adultDeferred = async {
+                        try {
+                            getAniListSchedule(rangeStart, rangeEnd, maxPages = maxPages)
+                                .filter { it.isAdult }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    }
+                    (liveChartDeferred.await() + adultDeferred.await()).sortedBy { it.airingAt }
+                }
             }
         }
     }
@@ -219,34 +232,51 @@ class AiringScheduleRepository {
         maxPages: Int? = null,
     ): List<AiringScheduleEntry> {
         if (maxPages != null && maxPages < 1) return emptyList()
-        val allEntries = mutableListOf<AiringScheduleEntry>()
-        val seenScheduleIds = HashSet<Int>()
-
-        val firstPage = fetchPageWithRetry(rangeStart, rangeEnd, page = 1)
-        appendInRangeEntries(
-            entries = firstPage.entries,
-            rangeStart = rangeStart,
-            rangeEnd = rangeEnd,
-            seenScheduleIds = seenScheduleIds,
-            target = allEntries,
-        )
-        if (!firstPage.hasNextPage || firstPage.entries.isEmpty() || maxPages == 1) {
-            return allEntries
+        if (maxPages == 1) {
+            val firstPage = fetchPageWithRetry(rangeStart, rangeEnd, page = 1)
+            val entries = mutableListOf<AiringScheduleEntry>()
+            appendInRangeEntries(
+                entries = firstPage.entries,
+                rangeStart = rangeStart,
+                rangeEnd = rangeEnd,
+                seenScheduleIds = HashSet(),
+                target = entries,
+            )
+            return entries
         }
 
-        var nextPage = 2
+        val allEntries = mutableListOf<AiringScheduleEntry>()
+        val seenScheduleIds = HashSet<Int>()
+        var nextPage = 1
+        var isFirstBatch = true
+
         while (maxPages == null || nextPage <= maxPages) {
-            val endPage = maxPages?.let { min(it, nextPage + PAGE_BATCH_SIZE - 1) }
-                ?: (nextPage + PAGE_BATCH_SIZE - 1)
+            val batchSize = if (isFirstBatch) INITIAL_PAGE_BATCH_SIZE else PAGE_BATCH_SIZE
+            val endPage = maxPages?.let { min(it, nextPage + batchSize - 1) }
+                ?: (nextPage + batchSize - 1)
             val batchPages = (nextPage..endPage).toList()
             val batchResults = coroutineScope {
                 batchPages.map { p ->
-                    async { p to fetchPageWithRetry(rangeStart, rangeEnd, p) }
+                    async {
+                        val outcome = if (p == nextPage) {
+                            Result.success(fetchPageWithRetry(rangeStart, rangeEnd, p))
+                        } else {
+                            try {
+                                Result.success(fetchPageWithRetry(rangeStart, rangeEnd, p))
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                        }
+                        p to outcome
+                    }
                 }.awaitAll()
             }.sortedBy { it.first }
 
             var shouldContinue = true
-            for ((_, pageResult) in batchResults) {
+            for ((_, outcome) in batchResults) {
+                val pageResult = outcome.getOrThrow()
                 val addedNew = appendInRangeEntries(
                     entries = pageResult.entries,
                     rangeStart = rangeStart,
@@ -260,6 +290,7 @@ class AiringScheduleRepository {
                 }
             }
             if (!shouldContinue) break
+            isFirstBatch = false
             nextPage = endPage + 1
         }
 
@@ -411,7 +442,8 @@ class AiringScheduleRepository {
         private const val MAX_RETRIES = 5
         private const val BASE_DELAY_MS = 1000L
         private const val MAX_DELAY_MS = 20_000L
-        private const val PAGE_BATCH_SIZE = 4
+        private const val INITIAL_PAGE_BATCH_SIZE = 4
+        private const val PAGE_BATCH_SIZE = 5
     }
 }
 

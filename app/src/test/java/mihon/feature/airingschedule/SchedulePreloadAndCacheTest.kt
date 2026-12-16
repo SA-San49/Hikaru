@@ -1,7 +1,7 @@
 package mihon.feature.airingschedule
 
-import eu.kanade.tachiyomi.data.coil.SchedulePosterKeyer
-import eu.kanade.tachiyomi.data.coil.SchedulePosterRequest
+import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
+import tachiyomi.domain.library.model.PosterResolutionPreset
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -119,10 +119,15 @@ class SchedulePreloadAndCacheTest {
     }
 
     @Test
-    fun schedulePosterRequestAndKeyPrefixRemainDeterministic() {
-        val request = SchedulePosterRequest(url = SAMPLE_COVER_URL)
-        assertEquals(SAMPLE_COVER_URL, request.url)
-        assertEquals("schedule_poster", SchedulePosterKeyer.KEY_PREFIX)
+    fun adaptivePosterRequestDefaultsToAutoEnabledAndDeterministicKey() {
+        val request = AdaptivePosterRequest(
+            url = SAMPLE_COVER_URL,
+            targetWidthPx = SAMPLE_WIDTH_PX,
+            targetHeightPx = SAMPLE_HEIGHT_PX,
+        )
+        assertTrue(request.adaptiveEnabled)
+        assertEquals(PosterResolutionPreset.AUTO.name, request.presetKey)
+        assertTrue(request.processedCacheKey().startsWith(AdaptivePosterRequest.PROCESSED_KEY_PREFIX))
     }
 
     private fun sampleNextWeekCache(
@@ -151,6 +156,8 @@ class SchedulePreloadAndCacheTest {
         private const val NEXT_WEEK_EPOCH = 1_700_000_000L
         private const val OTHER_WEEK_EPOCH = 1_700_604_800L
         private const val STALE_AGE_DAYS = 3L
+        private const val SAMPLE_WIDTH_PX = 168
+        private const val SAMPLE_HEIGHT_PX = 240
         private const val SAMPLE_COVER_URL = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx1.jpg"
     }
 }

@@ -2,6 +2,7 @@ package mihon.feature.airingschedule
 
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.preference.getEnum
+import tachiyomi.domain.library.model.PosterResolutionPreset
 
 class SchedulePreferences(
     private val preferenceStore: PreferenceStore,
@@ -62,6 +63,16 @@ class SchedulePreferences(
     fun showAdultContent() = preferenceStore.getBoolean(
         "schedule_show_adult_content",
         false,
+    )
+
+    fun adaptivePosterResolution() = preferenceStore.getBoolean(
+        "schedule_adaptive_poster_resolution",
+        true,
+    )
+
+    fun adaptivePosterResolutionPreset() = preferenceStore.getEnum(
+        "schedule_adaptive_poster_resolution_preset",
+        PosterResolutionPreset.AUTO,
     )
 
     fun posterCardScalePercent() = preferenceStore.getInt(

@@ -12,6 +12,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.presentation.more.settings.widget.SchedulePosterSizePreferenceWidget
+import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
+import eu.kanade.tachiyomi.util.system.DeviceUtil
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableMap
@@ -23,6 +25,7 @@ import coil3.imageLoader
 import mihon.feature.airingschedule.SchedulePosterCacheManager
 import mihon.feature.airingschedule.SchedulePreferences
 import mihon.feature.airingschedule.notification.ScheduleNotifications
+import tachiyomi.domain.library.model.PosterResolutionPreset
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
@@ -317,9 +320,20 @@ object SettingsScheduleScreen : SearchableSettings {
                             val cardScale by schedulePreferences.posterCardScalePercent().collectAsState()
                             SchedulePosterSizePreferenceWidget(
                                 scalePercent = cardScale,
+                                adaptiveResolutionEnabled = true,
+                                resolutionPreset = PosterResolutionPreset.AUTO,
                                 onScaleChange = { updated ->
                                     val clamped = SchedulePreferences.clampPosterCardScalePercent(updated)
                                     schedulePreferences.posterCardScalePercent().set(clamped)
+                                    scope.launch(Dispatchers.IO) {
+                                        reconcileAdaptivePosterCache(
+                                            context = context,
+                                            schedulePreferences = schedulePreferences,
+                                            adaptiveEnabled = true,
+                                            preset = PosterResolutionPreset.AUTO,
+                                            cardScalePercent = clamped,
+                                        )
+                                    }
                                 },
                             )
                         },
@@ -371,5 +385,36 @@ object SettingsScheduleScreen : SearchableSettings {
         return Instant.ofEpochMilli(epochMillis)
             .atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
+    }
+
+    private suspend fun reconcileAdaptivePosterCache(
+        context: android.content.Context,
+        schedulePreferences: SchedulePreferences,
+        adaptiveEnabled: Boolean,
+        preset: PosterResolutionPreset,
+        cardScalePercent: Int,
+    ) {
+        val manager = SchedulePosterCacheManager.shared(context)
+        val changed = manager.invalidateForAdaptiveChange(
+            adaptiveEnabled = adaptiveEnabled,
+            preset = preset,
+            cardScalePercent = cardScalePercent,
+            imageLoader = context.imageLoader,
+        )
+        if (!changed) return
+        val cachedWeek = ScheduleDataRefreshWorker.readCache(context) ?: return
+        if (cachedWeek.entries.isEmpty()) return
+        val executor = PosterResampleExecutor.shared
+            ?: PosterResampleExecutor(isLowResourceDevice = DeviceUtil.isLowRamDevice(context)).also {
+                PosterResampleExecutor.shared = it
+            }
+        val networkHelper = Injekt.get<eu.kanade.tachiyomi.network.NetworkHelper>()
+        manager.launchPreload(
+            entries = cachedWeek.entries,
+            weekStartEpoch = cachedWeek.weekStartEpoch,
+            schedulePrefs = schedulePreferences,
+            callFactory = networkHelper.client,
+            executor = executor,
+        )
     }
 }

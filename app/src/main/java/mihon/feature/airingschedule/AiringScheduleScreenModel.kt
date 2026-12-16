@@ -5,7 +5,9 @@ import cafe.adriel.voyager.core.model.StateScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
 import coil3.imageLoader
 import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.util.system.DeviceUtil
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,6 +28,7 @@ import mihon.feature.airingschedule.notification.ScheduleNotifications
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.domain.anime.interactor.GetAnime
 import tachiyomi.domain.anime.interactor.GetLibraryAnime
+import tachiyomi.domain.library.model.PosterResolutionPreset
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
@@ -51,6 +54,7 @@ class AiringScheduleScreenModel(
 
     private var allWeeklyEntries: List<AiringScheduleEntry> = emptyList()
     private var weeklyIncludesAdult: Boolean = false
+    private var activeWeekStartEpoch: Long = 0L
     private var hasLoadedWeeklyData: Boolean = false
     @Volatile
     private var hasInitializedResolver: Boolean = false
@@ -64,6 +68,13 @@ class AiringScheduleScreenModel(
     private var lastPrimarySource = schedulePrefs.primarySource().get()
     private var lastObservedAutoRefresh = schedulePrefs.scheduleLastAutoRefresh().get()
     private var lastPreloadNextWeek = schedulePrefs.preloadNextWeekSchedule().get()
+    private var lastAdaptiveSignature = SchedulePosterCacheManager.buildAdaptiveSignature(
+        adaptiveEnabled = true,
+        preset = PosterResolutionPreset.AUTO,
+        cardScalePercent = SchedulePreferences.clampPosterCardScalePercent(
+            schedulePrefs.posterCardScalePercent().get(),
+        ),
+    )
 
     @Volatile
     private var resolver: ScheduleLibraryResolver = ScheduleLibraryResolver.EMPTY
@@ -92,6 +103,7 @@ class AiringScheduleScreenModel(
             (!includeAdult || mem.includesAdult) &&
             mem.entries.isNotEmpty()
         if (matches) {
+            activeWeekStartEpoch = currentWeekStart
             allWeeklyEntries = mem.entries
             weeklyIncludesAdult = mem.includesAdult
             hasLoadedWeeklyData = true
@@ -110,6 +122,8 @@ class AiringScheduleScreenModel(
     }
 
     private fun currentPosterOptions(): SchedulePosterOptions = SchedulePosterOptions(
+        adaptiveResolution = true,
+        resolutionPreset = PosterResolutionPreset.AUTO,
         cardScalePercent = SchedulePreferences.clampPosterCardScalePercent(
             schedulePrefs.posterCardScalePercent().get(),
         ),
@@ -184,6 +198,26 @@ class AiringScheduleScreenModel(
                 val currentMode = schedulePrefs.viewMode().get()
                 val selectedMonth = mutableState.value.selectedYearMonth
                 val preloadNextWeek = schedulePrefs.preloadNextWeekSchedule().get()
+                val cardScale = SchedulePreferences.clampPosterCardScalePercent(
+                    schedulePrefs.posterCardScalePercent().get(),
+                )
+                val adaptiveSignature = SchedulePosterCacheManager.buildAdaptiveSignature(
+                    adaptiveEnabled = true,
+                    preset = PosterResolutionPreset.AUTO,
+                    cardScalePercent = cardScale,
+                )
+                val adaptiveChanged = adaptiveSignature != lastAdaptiveSignature
+                if (adaptiveChanged) {
+                    lastAdaptiveSignature = adaptiveSignature
+                    withIOContext {
+                        posterCacheManager.invalidateForAdaptiveChange(
+                            adaptiveEnabled = true,
+                            preset = PosterResolutionPreset.AUTO,
+                            cardScalePercent = cardScale,
+                            imageLoader = application.imageLoader,
+                        )
+                    }
+                }
                 val sourceChanged = primarySource != lastPrimarySource
                 val sourceOrLangChanged = titleLanguage != lastTitleLanguage || sourceChanged
                 if (preloadNextWeek != lastPreloadNextWeek) {
@@ -246,6 +280,18 @@ class AiringScheduleScreenModel(
                 } else {
                     applyWeeklyFilters()
                     applyMonthlyFilters(selectedMonth)
+                    if (adaptiveChanged && allWeeklyEntries.isNotEmpty() && activeWeekStartEpoch > 0L) {
+                        posterCacheManager.launchPreload(
+                            entries = allWeeklyEntries,
+                            weekStartEpoch = activeWeekStartEpoch,
+                            schedulePrefs = schedulePrefs,
+                            callFactory = networkHelper.client,
+                            executor = PosterResampleExecutor.shared
+                                ?: PosterResampleExecutor(DeviceUtil.isLowRamDevice(application)).also {
+                                    PosterResampleExecutor.shared = it
+                                },
+                        )
+                    }
                 }
             }
         }
@@ -351,6 +397,7 @@ class AiringScheduleScreenModel(
         val zone = ZoneId.systemDefault()
         val weekStart = Instant.ofEpochSecond(cache.weekStartEpoch).atZone(zone).toLocalDate()
         val visibleWeekEnd = weekStart.plusDays(DAYS_OFFSET_WEEK_END)
+        activeWeekStartEpoch = cache.weekStartEpoch
         allWeeklyEntries = cache.entries
         weeklyIncludesAdult = cache.includesAdult
         hasLoadedWeeklyData = true
@@ -373,6 +420,10 @@ class AiringScheduleScreenModel(
             weekStartEpoch = cache.weekStartEpoch,
             schedulePrefs = schedulePrefs,
             callFactory = networkHelper.client,
+            executor = PosterResampleExecutor.shared
+                ?: PosterResampleExecutor(DeviceUtil.isLowRamDevice(application)).also {
+                    PosterResampleExecutor.shared = it
+                },
         )
     }
 
@@ -393,7 +444,23 @@ class AiringScheduleScreenModel(
             val weekEndExclusive = weekStart.plusDays(DAYS_PER_WEEK)
             val visibleWeekEnd = weekEndExclusive.minusDays(1).toLocalDate()
             val currentWeekStart = weekStart.toEpochSecond()
+            activeWeekStartEpoch = currentWeekStart
             val nextWeekStart = weekEndExclusive.toEpochSecond()
+            val cardScale = SchedulePreferences.clampPosterCardScalePercent(
+                schedulePrefs.posterCardScalePercent().get(),
+            )
+            val executor = PosterResampleExecutor.shared
+                ?: PosterResampleExecutor(DeviceUtil.isLowRamDevice(application)).also {
+                    PosterResampleExecutor.shared = it
+                }
+            withIOContext {
+                posterCacheManager.invalidateForAdaptiveChange(
+                    adaptiveEnabled = true,
+                    preset = PosterResolutionPreset.AUTO,
+                    cardScalePercent = cardScale,
+                    imageLoader = application.imageLoader,
+                )
+            }
             val requestedTitleLanguage = schedulePrefs.titleLanguage().get()
             val requestedPrimarySource = schedulePrefs.primarySource().get()
             val includeAdult = schedulePrefs.showAdultContent().get()
@@ -421,6 +488,7 @@ class AiringScheduleScreenModel(
                         weekStartEpoch = currentWeekStart,
                         schedulePrefs = schedulePrefs,
                         callFactory = networkHelper.client,
+                        executor = executor,
                     )
                     if (preloadEnabled) {
                         val existingNext = ScheduleDataRefreshWorker.readNextWeekCache(application)
@@ -512,6 +580,7 @@ class AiringScheduleScreenModel(
                     weekStartEpoch = currentWeekStart,
                     schedulePrefs = schedulePrefs,
                     callFactory = networkHelper.client,
+                    executor = executor,
                 )
                 val isFresh = if (autoRefreshEnabled) {
                     ScheduleDataRefreshWorker.isCacheFresh(
@@ -597,6 +666,7 @@ class AiringScheduleScreenModel(
                     weekStartEpoch = currentWeekStart,
                     schedulePrefs = schedulePrefs,
                     callFactory = networkHelper.client,
+                    executor = executor,
                 )
                 if (preloadEnabled) {
                     val nextReady = ScheduleDataRefreshWorker.isNextWeekCacheReady(

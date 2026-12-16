@@ -14,7 +14,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkRequest
 import androidx.work.WorkerParameters
 import coil3.ImageLoader
+import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.util.system.DeviceUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -60,6 +62,10 @@ class ScheduleDataRefreshWorker(
 
             val cacheManager = SchedulePosterCacheManager.shared(context)
             val networkHelper = Injekt.get<NetworkHelper>()
+            val executor = PosterResampleExecutor.shared
+                ?: PosterResampleExecutor(DeviceUtil.isLowRamDevice(context)).also {
+                    PosterResampleExecutor.shared = it
+                }
 
             if (onlyPreloadNextWeek) {
                 if (!schedulePrefs.preloadNextWeekSchedule().get()) {
@@ -71,6 +77,7 @@ class ScheduleDataRefreshWorker(
                     schedulePrefs = schedulePrefs,
                     cacheManager = cacheManager,
                     networkHelper = networkHelper,
+                    executor = executor,
                     nextWeekStartEpoch = weekEnd.toEpochSecond(),
                     nextWeekEndEpoch = weekEnd.plusDays(DAYS_PER_WEEK).toEpochSecond(),
                     includeAdult = includeAdult,
@@ -112,6 +119,7 @@ class ScheduleDataRefreshWorker(
                 weekStartEpoch = currentWeekStartEpoch,
                 schedulePrefs = schedulePrefs,
                 callFactory = networkHelper.client,
+                executor = executor,
             )
 
             val currentMonth = YearMonth.from(now)
@@ -141,6 +149,7 @@ class ScheduleDataRefreshWorker(
                         schedulePrefs = schedulePrefs,
                         cacheManager = cacheManager,
                         networkHelper = networkHelper,
+                        executor = executor,
                         nextWeekStartEpoch = weekEnd.toEpochSecond(),
                         nextWeekEndEpoch = weekEnd.plusDays(DAYS_PER_WEEK).toEpochSecond(),
                         includeAdult = includeAdult,
@@ -181,6 +190,7 @@ class ScheduleDataRefreshWorker(
         schedulePrefs: SchedulePreferences,
         cacheManager: SchedulePosterCacheManager,
         networkHelper: NetworkHelper,
+        executor: PosterResampleExecutor,
         nextWeekStartEpoch: Long,
         nextWeekEndEpoch: Long,
         includeAdult: Boolean,
@@ -209,6 +219,7 @@ class ScheduleDataRefreshWorker(
             weekStartEpoch = nextWeekStartEpoch,
             schedulePrefs = schedulePrefs,
             callFactory = networkHelper.client,
+            executor = executor,
         )
         return nextResult.entries
     }

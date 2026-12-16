@@ -119,8 +119,8 @@ class LiveChartScheduleRepository {
     companion object {
         private const val SCHEDULE_URL = "https://www.livechart.me/schedule"
         internal const val LIVE_CHART_TITLE_LANGUAGE = "english"
-        private const val MIN_REQUEST_INTERVAL_MS = 250L
-        private const val MAX_CONCURRENT_REQUESTS = 2
+        private const val MIN_REQUEST_INTERVAL_MS = 100L
+        private const val MAX_CONCURRENT_REQUESTS = 3
         private const val SEVEN_DAYS_SECONDS = 7L * 24L * 60L * 60L
         private const val DAYS_PER_WEEK = 7L
         private val requestMutex = Mutex()
