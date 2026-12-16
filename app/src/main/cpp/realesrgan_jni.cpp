@@ -39,7 +39,6 @@ bool g_initialized = false;
 bool g_vulkan_ready = false;
 int g_gpu_rough_score = 0;
 std::string g_gpu_name;
-std::string g_pipeline_cache_path;
 
 ncnn::VulkanDevice* g_vkdev = nullptr;
 ncnn::PipelineCache* g_pipeline_cache = nullptr;
@@ -266,7 +265,7 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
     JNIEnv* env,
     jobject /* thiz */,
     jobject assetManagerObj,
-    jstring cacheDirPath
+    jstring /* cacheDirPath */
 ) {
     std::lock_guard<std::mutex> lock(g_init_mutex);
     if (g_initialized) {
@@ -280,14 +279,6 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
     AAssetManager* mgr = AAssetManager_fromJava(env, assetManagerObj);
     if (mgr == nullptr) {
         return JNI_FALSE;
-    }
-
-    if (cacheDirPath != nullptr) {
-        const char* chars = env->GetStringUTFChars(cacheDirPath, nullptr);
-        if (chars != nullptr) {
-            g_pipeline_cache_path = std::string(chars) + "/ncnn_realesrgan_vk.cache";
-            env->ReleaseStringUTFChars(cacheDirPath, chars);
-        }
     }
 
     if (ncnn::create_gpu_instance() != 0) {
@@ -334,9 +325,7 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
 
     if (!info.bug_corrupted_online_pipeline_cache()) {
         g_pipeline_cache = new ncnn::PipelineCache(g_vkdev);
-        if (!g_pipeline_cache_path.empty()) {
-            g_pipeline_cache->load_cache(g_pipeline_cache_path.c_str());
-        }
+
     }
 
     ncnn::Option opt;
@@ -411,9 +400,7 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeWarmup(
     }
     warmupSingleNet(g_net_x2);
     warmupSingleNet(g_net_x4);
-    if (g_pipeline_cache != nullptr && !g_pipeline_cache_path.empty()) {
-        g_pipeline_cache->save_cache(g_pipeline_cache_path.c_str());
-    }
+
     return JNI_TRUE;
 }
 
