@@ -26,8 +26,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,12 +38,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.SubcomposeAsyncImage
-import androidx.compose.ui.graphics.FilterQuality
 import coil3.request.ImageRequest
-import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
-import coil3.size.Size
-import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
-import eu.kanade.tachiyomi.data.coil.GlobalPosterSurfaceTier
 import coil3.request.crossfade
 import eu.kanade.tachiyomi.animesource.model.Credit
 
@@ -133,41 +126,17 @@ fun CastRow(
                         )
 
                     val ctx = LocalContext.current
-                    val globalPosterState by GlobalPosterQualityHolder.state.collectAsState()
-                    val imageUrl = credit.image_url
-                    if (!imageUrl.isNullOrBlank()) {
-                        val request = remember(imageUrl, globalPosterState, ctx) {
-                            if (globalPosterState.enabled) {
-                                val aiScale = GlobalPosterQualityHolder.resolveScale(
-                                    mode = globalPosterState.mode,
-                                    isLargeSurface = false,
-                                )
-                                ImageRequest.Builder(ctx)
-                                    .data(
-                                        AdaptivePosterRequest(
-                                            url = imageUrl,
-                                            targetWidthPx = 0,
-                                            targetHeightPx = 0,
-                                            presetKey = globalPosterState.mode.name,
-                                            aiScale = aiScale,
-                                            surfaceTier = GlobalPosterSurfaceTier.GRID,
-                                        ),
-                                    )
-                                    .size(Size.ORIGINAL)
-                                    .crossfade(false)
-                                    .build()
-                            } else {
-                                ImageRequest.Builder(ctx)
-                                    .data(imageUrl)
-                                    .crossfade(false)
-                                    .build()
-                            }
+                    if (!credit.image_url.isNullOrBlank()) {
+                        val request = remember(credit.image_url) {
+                            ImageRequest.Builder(ctx)
+                                .data(credit.image_url)
+                                .crossfade(false)
+                                .build()
                         }
 
                         SubcomposeAsyncImage(
                             model = request,
                             contentDescription = credit.name,
-                            filterQuality = if (globalPosterState.enabled) FilterQuality.Medium else FilterQuality.Low,
                             modifier = imageModifier,
                             loading = { PersonPlaceholder(modifier = imageModifier) },
                             error = {

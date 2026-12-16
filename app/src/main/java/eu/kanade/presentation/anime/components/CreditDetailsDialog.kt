@@ -42,7 +42,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,11 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
-import androidx.compose.ui.graphics.FilterQuality
 import coil3.request.ImageRequest
-import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
-import coil3.size.Size
-import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
 import coil3.request.crossfade
 import eu.kanade.tachiyomi.animesource.model.Credit
 import kotlinx.coroutines.delay
@@ -291,39 +286,13 @@ private fun CreditPageContent(
                 shape = CircleShape,
             )
 
-        val globalPosterState by GlobalPosterQualityHolder.state.collectAsState()
-        val profileUrl = credit.image_url
-        if (!profileUrl.isNullOrBlank()) {
-            val profileModel = remember(profileUrl, globalPosterState, ctx) {
-                if (globalPosterState.enabled) {
-                    val aiScale = GlobalPosterQualityHolder.resolveScale(
-                        mode = globalPosterState.mode,
-                        isLargeSurface = true,
-                    )
-                    ImageRequest.Builder(ctx)
-                        .data(
-                            AdaptivePosterRequest(
-                                url = profileUrl,
-                                targetWidthPx = 0,
-                                targetHeightPx = 0,
-                                presetKey = globalPosterState.mode.name,
-                                aiScale = aiScale,
-                            ),
-                        )
-                        .size(Size.ORIGINAL)
-                        .crossfade(true)
-                        .build()
-                } else {
-                    ImageRequest.Builder(ctx)
-                        .data(profileUrl)
-                        .crossfade(true)
-                        .build()
-                }
-            }
+        if (!credit.image_url.isNullOrBlank()) {
             AsyncImage(
-                model = profileModel,
+                model = ImageRequest.Builder(ctx)
+                    .data(credit.image_url)
+                    .crossfade(true)
+                    .build(),
                 contentDescription = credit.name,
-                filterQuality = if (globalPosterState.enabled) FilterQuality.Medium else FilterQuality.Low,
                 modifier = imageModifier,
             )
         } else {

@@ -23,7 +23,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,9 +41,6 @@ import coil3.asDrawable
 import coil3.imageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
-import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
-import eu.kanade.tachiyomi.data.coil.GlobalPosterSurfaceTier
-import eu.kanade.tachiyomi.data.coil.globalPosterQuality
 import coil3.size.Size
 import eu.kanade.presentation.anime.EditCoverAction
 import eu.kanade.presentation.components.AppBar
@@ -152,7 +148,6 @@ fun AnimeCoverDialog(
                 }
             },
         ) { contentPadding ->
-            val globalPosterState by GlobalPosterQualityHolder.state.collectAsState()
             val statusBarPaddingPx = with(LocalDensity.current) { contentPadding.calculateTopPadding().roundToPx() }
             val bottomPaddingPx = with(LocalDensity.current) { contentPadding.calculateBottomPadding().roundToPx() }
 
@@ -170,44 +165,27 @@ fun AnimeCoverDialog(
                         }
                     },
                     update = { view ->
-                        view.updatePadding(top = statusBarPaddingPx, bottom = bottomPaddingPx)
-                        val requestTag = Triple(anime.id, anime.coverLastModified, globalPosterState)
-                        if (view.tag == requestTag) return@AndroidView
-                        view.tag = requestTag
-
                         val request = ImageRequest.Builder(view.context)
                             .data(anime)
                             .size(Size.ORIGINAL)
-                            .apply {
-                                if (globalPosterState.enabled) {
-                                    val aiScale = GlobalPosterQualityHolder.resolveScale(
-                                        mode = globalPosterState.mode,
-                                        isLargeSurface = true,
-                                    )
-                                    globalPosterQuality(
-                                        mode = globalPosterState.mode,
-                                        aiScale = aiScale,
-                                        targetWidthPx = 0,
-                                        targetHeightPx = 0,
-                                        surfaceTier = GlobalPosterSurfaceTier.FULL,
-                                    )
-                                }
-                            }
-                            .memoryCachePolicy(CachePolicy.ENABLED)
+                            .memoryCachePolicy(CachePolicy.DISABLED)
                             .target { image ->
                                 val drawable = image.asDrawable(view.context.resources)
 
                                 // Copy bitmap in case it came from memory cache
                                 // Because SSIV needs to thoroughly read the image
-                                val copy = (drawable as? BitmapDrawable)?.let { bmpDrawable ->
-                                    val safeBitmap = bmpDrawable.bitmap.copy(Bitmap.Config.HARDWARE, false)
-                                        ?: bmpDrawable.bitmap
-                                    BitmapDrawable(view.context.resources, safeBitmap)
+                                val copy = (drawable as? BitmapDrawable)?.let {
+                                    BitmapDrawable(
+                                        view.context.resources,
+                                        it.bitmap.copy(Bitmap.Config.HARDWARE, false),
+                                    )
                                 } ?: drawable
                                 view.setImage(copy, ReaderPageImageView.Config(zoomDuration = 500))
                             }
                             .build()
                         view.context.imageLoader.enqueue(request)
+
+                        view.updatePadding(top = statusBarPaddingPx, bottom = bottomPaddingPx)
                     },
                     modifier = Modifier.fillMaxSize(),
                 )

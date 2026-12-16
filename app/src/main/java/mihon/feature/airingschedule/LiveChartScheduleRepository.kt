@@ -30,18 +30,20 @@ class LiveChartScheduleRepository {
             .atZone(zone)
             .toLocalDate()
 
+        val isSingleWeekWindow = (weekEnd - weekStart) <= SEVEN_DAYS_SECONDS
         val datesToFetch = buildList {
-            var cursor: LocalDate = startDate
-            while (!cursor.isAfter(endDate)) {
-                add(cursor)
-                cursor = cursor.plusDays(7)
-            }
-            // LiveChart renders 7 days in its own UTC+8/9 window; if the requested range extends
-            // past the last fetched date by >5 days (e.g. timezone shift at end of week/month),
-            // fetch one trailing window covering endDate so Sunday night / month end isn't clipped.
-            val last = lastOrNull()
-            if (last != null && last.plusDays(6).isBefore(endDate)) {
-                add(endDate)
+            if (isSingleWeekWindow) {
+                add(startDate)
+            } else {
+                var cursor: LocalDate = startDate
+                while (!cursor.isAfter(endDate)) {
+                    add(cursor)
+                    cursor = cursor.plusDays(DAYS_PER_WEEK)
+                }
+                val last = lastOrNull()
+                if (last != null && last.plusDays(DAYS_PER_WEEK - 1).isBefore(endDate)) {
+                    add(endDate)
+                }
             }
         }
 
@@ -58,6 +60,7 @@ class LiveChartScheduleRepository {
         }
 
         val deduped = allEntries
+            .filter { it.airingAt in weekStart until weekEnd }
             .distinctBy { "${it.mediaId}:${it.episode}:${it.airingAt}" }
             .sortedBy { it.airingAt }
 
@@ -97,6 +100,8 @@ class LiveChartScheduleRepository {
         private const val SCHEDULE_URL = "https://www.livechart.me/schedule"
         internal const val LIVE_CHART_TITLE_LANGUAGE = "english"
         private const val MIN_REQUEST_INTERVAL_MS = 1_200L
+        private const val SEVEN_DAYS_SECONDS = 7L * 24L * 60L * 60L
+        private const val DAYS_PER_WEEK = 7L
         private val requestMutex = Mutex()
         private var lastRequestAt = 0L
     }
@@ -105,6 +110,7 @@ class LiveChartScheduleRepository {
 internal object LiveChartScheduleParser {
     private val episodeRegex = Regex("""\bEP\s*(\d+)\b""", RegexOption.IGNORE_CASE)
     private val scheduleIdRegex = Regex("""/schedules/(\d+)""")
+    private const val WIDTH_SCORE_DIVISOR = 100f
 
     fun parse(
         html: String,
@@ -284,14 +290,22 @@ internal object LiveChartScheduleParser {
         if (img == null) return ""
         val srcset = img.attr("srcset").trim()
         if (srcset.isNotBlank()) {
-            val candidates = srcset.split(",")
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-            val twoX = candidates.firstOrNull { it.endsWith("2x") }
-                ?.substringBefore(" ")
-                ?.trim()
-            if (!twoX.isNullOrBlank()) {
-                return resolveUrl(twoX)
+            val bestCandidate = srcset.split(",")
+                .mapNotNull { rawEntry ->
+                    val parts = rawEntry.trim().split(Regex("\\s+"))
+                    val candidateUrl = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val descriptor = parts.getOrNull(1)?.lowercase().orEmpty()
+                    val score = when {
+                        descriptor.endsWith("x") -> descriptor.dropLast(1).toFloatOrNull() ?: 1f
+                        descriptor.endsWith("w") -> (descriptor.dropLast(1).toFloatOrNull() ?: 0f) / WIDTH_SCORE_DIVISOR
+                        else -> 1f
+                    }
+                    candidateUrl to score
+                }
+                .maxByOrNull { it.second }
+                ?.first
+            if (!bestCandidate.isNullOrBlank()) {
+                return resolveUrl(bestCandidate)
             }
         }
         return img.absUrl("src").ifBlank { resolveUrl(img.attr("src").trim()) }

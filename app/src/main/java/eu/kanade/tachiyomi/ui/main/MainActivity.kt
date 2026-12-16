@@ -72,10 +72,8 @@ import eu.kanade.presentation.more.settings.screen.NavigationSettingsScreen
 import eu.kanade.presentation.more.settings.screen.browse.ExtensionReposScreen
 import eu.kanade.presentation.more.settings.screen.data.RestoreBackupScreen
 import eu.kanade.domain.ui.UiPreferences
-import tachiyomi.domain.library.service.LibraryPreferences
 import eu.kanade.presentation.anime.components.LocalAnimatedTransitions
 import eu.kanade.presentation.anime.components.LocalPanoramaCover
-import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
 import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.DefaultNavigatorScreenTransition
 import eu.kanade.presentation.util.LocalBackPress
@@ -152,7 +150,6 @@ class MainActivity : BaseActivity() {
     private val connectionsPreferences: ConnectionsPreferences by injectLazy()
     // <-- AM (CONNECTIONS)
     private val uiPreferences: UiPreferences by injectLazy()
-    private val libraryPreferences: LibraryPreferences by injectLazy()
 
     init {
         registerSecureActivity(this)
@@ -259,11 +256,6 @@ class MainActivity : BaseActivity() {
                     val scaffoldInsets = WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal)
                     val animatedTransitions by uiPreferences.animatedTransitions().collectAsState()
                     val panoramaCover by uiPreferences.panoramaCover().collectAsState()
-                    val globalPosterEnabled by libraryPreferences.globalPosterQualityEnabled().collectAsState()
-                    val globalPosterMode by libraryPreferences.globalPosterQualityMode().collectAsState()
-                    LaunchedEffect(globalPosterEnabled, globalPosterMode) {
-                        GlobalPosterQualityHolder.update(globalPosterEnabled, globalPosterMode)
-                    }
                     CompositionLocalProvider(
                         LocalBackPress provides navigator::pop,
                         LocalAnimatedTransitions provides animatedTransitions,

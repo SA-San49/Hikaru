@@ -63,7 +63,7 @@ class AiringScheduleRepository {
         includeAdult = includeAdult,
         titleLanguage = titleLanguage,
         primarySource = primarySource,
-        maxPages = WEEKLY_MAX_PAGES,
+        maxPages = null,
     ).entries
 
     suspend fun getMonthlySchedule(
@@ -81,7 +81,7 @@ class AiringScheduleRepository {
             includeAdult = includeAdult,
             titleLanguage = titleLanguage,
             primarySource = primarySource,
-            maxPages = MONTHLY_MAX_PAGES,
+            maxPages = null,
         )
     }
 
@@ -91,7 +91,7 @@ class AiringScheduleRepository {
         includeAdult: Boolean = true,
         titleLanguage: SchedulePreferences.TitleLanguage = SchedulePreferences.TitleLanguage.USER_PREFERRED,
         primarySource: SchedulePreferences.ScheduleSource = SchedulePreferences.ScheduleSource.ANILIST,
-        maxPages: Int = WEEKLY_MAX_PAGES,
+        maxPages: Int? = null,
     ): ScheduleFetchResult = withIOContext {
         val fallbackSource = when (primarySource) {
             SchedulePreferences.ScheduleSource.ANILIST -> SchedulePreferences.ScheduleSource.LIVECHART
@@ -184,7 +184,7 @@ class AiringScheduleRepository {
         rangeStart: Long,
         rangeEnd: Long,
         includeAdult: Boolean,
-        maxPages: Int,
+        maxPages: Int?,
     ): List<AiringScheduleEntry> = when (source) {
         SchedulePreferences.ScheduleSource.ANILIST -> {
             // Always fetch all entries (including 18+) so toggling "Show 18+ anime" works
@@ -213,18 +213,28 @@ class AiringScheduleRepository {
     private suspend fun getAniListSchedule(
         rangeStart: Long,
         rangeEnd: Long,
-        maxPages: Int,
+        maxPages: Int? = null,
     ): List<AiringScheduleEntry> {
         var page = 1
         val allEntries = mutableListOf<AiringScheduleEntry>()
+        val seenScheduleIds = HashSet<Int>()
         var hasNextPage = true
 
-        while (hasNextPage && page <= maxPages) {
+        while (hasNextPage && (maxPages == null || page <= maxPages)) {
             val result = fetchPageWithRetry(rangeStart, rangeEnd, page)
-            allEntries.addAll(result.entries)
+            var addedNew = false
+            for (entry in result.entries) {
+                if (entry.airingAt in rangeStart until rangeEnd && seenScheduleIds.add(entry.scheduleId)) {
+                    allEntries.add(entry)
+                    addedNew = true
+                }
+            }
+            if (!addedNew && result.entries.isEmpty()) {
+                break
+            }
             hasNextPage = result.hasNextPage
             page++
-            if (hasNextPage && page <= maxPages) {
+            if (hasNextPage && (maxPages == null || page <= maxPages)) {
                 delay(PAGE_DELAY_MS)
             }
         }
@@ -333,7 +343,10 @@ class AiringScheduleRepository {
             titleEnglish = title?.english,
             titleRomaji = title?.romaji,
             titleNative = title?.native,
-            coverImageUrl = m.coverImage?.extraLarge?.takeIf { it.isNotBlank() } ?: m.coverImage?.large.orEmpty(),
+            coverImageUrl = m.coverImage?.extraLarge?.takeIf { it.isNotBlank() }
+                ?: m.coverImage?.large?.takeIf { it.isNotBlank() }
+                ?: m.coverImage?.medium?.takeIf { it.isNotBlank() }
+                .orEmpty(),
             totalEpisodes = m.episodes,
             averageScore = m.averageScore,
             format = m.format,
@@ -352,14 +365,12 @@ class AiringScheduleRepository {
                 "{Page(page:\$page,perPage:50){pageInfo{hasNextPage}" +
                 "airingSchedules(airingAt_greater:\$weekStart,airingAt_lesser:\$weekEnd,sort:TIME)" +
                 "{id airingAt episode media{id title{userPreferred english romaji native}" +
-                "coverImage{extraLarge large}episodes status averageScore format isAdult genres}}}}"
+                "coverImage{extraLarge large medium}episodes status averageScore format isAdult genres}}}}"
         private val RETRYABLE_HTTP_CODES = setOf(429, 500, 502, 503, 504, 520, 521, 522, 524)
         private const val MAX_RETRIES = 5
         private const val BASE_DELAY_MS = 1000L
         private const val MAX_DELAY_MS = 20_000L
-        private const val PAGE_DELAY_MS = 350L
-        private const val WEEKLY_MAX_PAGES = 10
-        private const val MONTHLY_MAX_PAGES = 25
+        private const val PAGE_DELAY_MS = 100L
     }
 }
 
@@ -428,4 +439,5 @@ private data class ALTitle(
 private data class ALCoverImage(
     val extraLarge: String? = null,
     val large: String? = null,
+    val medium: String? = null,
 )

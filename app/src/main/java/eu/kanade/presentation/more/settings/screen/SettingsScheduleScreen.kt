@@ -19,7 +19,13 @@ import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.launch
 import mihon.feature.airingschedule.AiringScheduleRepository
 import mihon.feature.airingschedule.ScheduleDataRefreshWorker
+import coil3.imageLoader
+import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
+import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.util.system.DeviceUtil
+import mihon.feature.airingschedule.SchedulePosterCacheManager
 import mihon.feature.airingschedule.SchedulePreferences
+import tachiyomi.domain.library.model.PosterResolutionPreset
 import mihon.feature.airingschedule.notification.ScheduleNotifications
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
@@ -162,6 +168,19 @@ object SettingsScheduleScreen : SearchableSettings {
                             true
                         },
                     ),
+                    Preference.PreferenceItem.SwitchPreference(
+                        pref = schedulePreferences.preloadNextWeekSchedule(),
+                        title = "Preload next week's schedule",
+                        subtitle = "Fetch next week's 7-day airing schedule and posters in advance",
+                        onValueChanged = { enabled ->
+                            if (enabled) {
+                                ScheduleDataRefreshWorker.preloadNextWeekNow(context)
+                            } else {
+                                ScheduleDataRefreshWorker.clearNextWeekCache(context, context.imageLoader)
+                            }
+                            true
+                        },
+                    ),
                     Preference.PreferenceItem.TextPreference(
                         title = "Refresh schedule now",
                         subtitle = "Fetch the latest weekly schedule in the background immediately",
@@ -190,6 +209,11 @@ object SettingsScheduleScreen : SearchableSettings {
                         onValueChanged = { newSource ->
                             schedulePreferences.lastActiveScheduleSource().set(newSource.name)
                             schedulePreferences.lastScheduleSourceStatus().set("Switched — refreshing…")
+                            ScheduleDataRefreshWorker.clearAllScheduleDataCaches(context)
+                            SchedulePosterCacheManager.shared(context).invalidateForSourceChange(
+                                newSource = newSource,
+                                imageLoader = context.imageLoader,
+                            )
                             ScheduleDataRefreshWorker.refreshNow(context)
                             true
                         },
@@ -292,13 +316,36 @@ object SettingsScheduleScreen : SearchableSettings {
                         content = {
                             val adaptiveEnabled by schedulePreferences.adaptivePosterResolution().collectAsState()
                             val adaptivePreset by schedulePreferences.adaptivePosterResolutionPreset().collectAsState()
+                            val cardScale by schedulePreferences.posterCardScalePercent().collectAsState()
                             PosterResolutionPreferenceWidget(
                                 title = "Adaptive Poster Resolution",
                                 shortDescription = "Matches card display pixels without oversharpening",
                                 enabled = adaptiveEnabled,
                                 selectedPreset = adaptivePreset,
-                                onEnabledChange = { schedulePreferences.adaptivePosterResolution().set(it) },
-                                onPresetChange = { schedulePreferences.adaptivePosterResolutionPreset().set(it) },
+                                onEnabledChange = { nextEnabled ->
+                                    schedulePreferences.adaptivePosterResolution().set(nextEnabled)
+                                    scope.launch {
+                                        reconcileAdaptivePosterCache(
+                                            context = context,
+                                            schedulePreferences = schedulePreferences,
+                                            adaptiveEnabled = nextEnabled,
+                                            preset = adaptivePreset,
+                                            cardScalePercent = cardScale,
+                                        )
+                                    }
+                                },
+                                onPresetChange = { nextPreset ->
+                                    schedulePreferences.adaptivePosterResolutionPreset().set(nextPreset)
+                                    scope.launch {
+                                        reconcileAdaptivePosterCache(
+                                            context = context,
+                                            schedulePreferences = schedulePreferences,
+                                            adaptiveEnabled = adaptiveEnabled,
+                                            preset = nextPreset,
+                                            cardScalePercent = cardScale,
+                                        )
+                                    }
+                                },
                             )
                         },
                     ),
@@ -313,9 +360,17 @@ object SettingsScheduleScreen : SearchableSettings {
                                 adaptiveResolutionEnabled = adaptiveEnabled,
                                 resolutionPreset = adaptivePreset,
                                 onScaleChange = { updated ->
-                                    schedulePreferences.posterCardScalePercent().set(
-                                        SchedulePreferences.clampPosterCardScalePercent(updated),
-                                    )
+                                    val clamped = SchedulePreferences.clampPosterCardScalePercent(updated)
+                                    schedulePreferences.posterCardScalePercent().set(clamped)
+                                    scope.launch {
+                                        reconcileAdaptivePosterCache(
+                                            context = context,
+                                            schedulePreferences = schedulePreferences,
+                                            adaptiveEnabled = adaptiveEnabled,
+                                            preset = adaptivePreset,
+                                            cardScalePercent = clamped,
+                                        )
+                                    }
                                 },
                             )
                         },
@@ -367,5 +422,34 @@ object SettingsScheduleScreen : SearchableSettings {
         return Instant.ofEpochMilli(epochMillis)
             .atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
+    }
+
+    private suspend fun reconcileAdaptivePosterCache(
+        context: android.content.Context,
+        schedulePreferences: SchedulePreferences,
+        adaptiveEnabled: Boolean,
+        preset: PosterResolutionPreset,
+        cardScalePercent: Int,
+    ) {
+        val manager = SchedulePosterCacheManager.shared(context)
+        val changed = manager.invalidateForAdaptiveChange(
+            adaptiveEnabled = adaptiveEnabled,
+            preset = preset,
+            cardScalePercent = cardScalePercent,
+            imageLoader = context.imageLoader,
+        )
+        if (!changed) return
+        val cachedWeek = ScheduleDataRefreshWorker.readCache(context) ?: return
+        if (cachedWeek.entries.isEmpty()) return
+        val executor = PosterResampleExecutor.shared
+            ?: PosterResampleExecutor(isLowResourceDevice = DeviceUtil.isLowRamDevice(context))
+        val networkHelper = Injekt.get<NetworkHelper>()
+        manager.launchPreload(
+            entries = cachedWeek.entries,
+            weekStartEpoch = cachedWeek.weekStartEpoch,
+            schedulePrefs = schedulePreferences,
+            callFactory = networkHelper.client,
+            executor = executor,
+        )
     }
 }

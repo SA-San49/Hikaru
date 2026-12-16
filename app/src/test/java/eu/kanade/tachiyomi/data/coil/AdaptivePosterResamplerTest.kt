@@ -1,10 +1,10 @@
 package eu.kanade.tachiyomi.data.coil
 
+import mihon.feature.airingschedule.SchedulePosterCacheManager
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import tachiyomi.domain.library.model.GlobalPosterQualityMode
 import tachiyomi.domain.library.model.PosterResolutionPreset
 import kotlin.math.abs
 
@@ -114,59 +114,40 @@ class AdaptivePosterResamplerTest {
     }
 
     @Test
-    fun `global poster quality mode maps scales for large vs grid surfaces`() {
-        assertEquals(4, GlobalPosterQualityMode.AUTO.resolveScale(isLargeSurface = true, isLowEndGpu = true))
-        assertEquals(2, GlobalPosterQualityMode.AUTO.resolveScale(isLargeSurface = false, isLowEndGpu = true))
-        assertEquals(4, GlobalPosterQualityMode.AUTO.resolveScale(isLargeSurface = false, isLowEndGpu = false))
-        assertEquals(2, GlobalPosterQualityMode.X2.resolveScale(isLargeSurface = true, isLowEndGpu = false))
-        assertEquals(4, GlobalPosterQualityMode.X4.resolveScale(isLargeSurface = false, isLowEndGpu = true))
-    }
-
-    @Test
-    fun `computeAiInputDimensions preserves full source detail on enlarged posters while keeping grids fast`() {
-        val (fullW, fullH) = PosterResampleExecutor.computeAiInputDimensions(
-            srcWidth = 460,
-            srcHeight = 650,
-            scale = 4,
-            isLowEndDevice = true,
-            surfaceTier = GlobalPosterSurfaceTier.FULL,
+    fun `schedule cache keys isolate adaptive presets and raw card mode`() {
+        val low = AdaptivePosterRequest(
+            url = "https://example.com/a.jpg",
+            targetWidthPx = 80,
+            targetHeightPx = 114,
+            presetKey = PosterResolutionPreset.P720.name,
+            adaptiveEnabled = true,
         )
-        assertEquals(460, fullW)
-        assertEquals(650, fullH)
-
-        val (gridW, gridH) = PosterResampleExecutor.computeAiInputDimensions(
-            srcWidth = 460,
-            srcHeight = 650,
-            scale = 2,
-            isLowEndDevice = true,
-            surfaceTier = GlobalPosterSurfaceTier.GRID,
+        val auto = AdaptivePosterRequest(
+            url = "https://example.com/a.jpg",
+            targetWidthPx = 112,
+            targetHeightPx = 160,
+            presetKey = PosterResolutionPreset.AUTO.name,
+            adaptiveEnabled = true,
         )
-        assertEquals(224, gridW)
-        assertEquals(317, gridH)
-    }
-
-    @Test
-    fun `cache keys isolate adaptive presets, ai scales, and surface tiers`() {
-        val low = AdaptivePosterRequest("https://example.com/a.jpg", 80, 114, PosterResolutionPreset.P720.name)
-        val auto = AdaptivePosterRequest("https://example.com/a.jpg", 112, 160, PosterResolutionPreset.AUTO.name)
-        val aiGrid = AdaptivePosterRequest(
-            "https://example.com/a.jpg",
-            0,
-            0,
-            "X2",
-            aiScale = 2,
-            surfaceTier = GlobalPosterSurfaceTier.GRID,
-        )
-        val aiFull = AdaptivePosterRequest(
-            "https://example.com/a.jpg",
-            0,
-            0,
-            "X4",
-            aiScale = 4,
-            surfaceTier = GlobalPosterSurfaceTier.FULL,
+        val raw = AdaptivePosterRequest(
+            url = "https://example.com/a.jpg",
+            targetWidthPx = 112,
+            targetHeightPx = 160,
+            presetKey = "RAW",
+            adaptiveEnabled = false,
         )
         assertNotEquals(low.processedCacheKey(), auto.processedCacheKey())
-        assertNotEquals(aiGrid.processedCacheKey(), aiFull.processedCacheKey())
-        assertNotEquals(auto.processedCacheKey(), aiGrid.processedCacheKey())
+        assertNotEquals(auto.processedCacheKey(), raw.processedCacheKey())
+    }
+
+    @Test
+    fun `adaptive signature reflects toggle preset and card scale changes`() {
+        val sig1 = SchedulePosterCacheManager.buildAdaptiveSignature(true, PosterResolutionPreset.AUTO, 100)
+        val sig2 = SchedulePosterCacheManager.buildAdaptiveSignature(false, PosterResolutionPreset.AUTO, 100)
+        val sig3 = SchedulePosterCacheManager.buildAdaptiveSignature(true, PosterResolutionPreset.P720, 100)
+        val sig4 = SchedulePosterCacheManager.buildAdaptiveSignature(true, PosterResolutionPreset.AUTO, 140)
+        assertNotEquals(sig1, sig2)
+        assertNotEquals(sig1, sig3)
+        assertNotEquals(sig1, sig4)
     }
 }

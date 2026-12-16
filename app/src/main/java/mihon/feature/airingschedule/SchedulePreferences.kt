@@ -107,6 +107,11 @@ class SchedulePreferences(
         0L,
     )
 
+    fun preloadNextWeekSchedule() = preferenceStore.getBoolean(
+        "schedule_preload_next_week",
+        false,
+    )
+
     /** Media ids for which the user wants a single alert for the next upcoming episode. */
     fun notifyOnceMediaIds() = preferenceStore.getStringSet(
         "schedule_notify_once_media_ids",

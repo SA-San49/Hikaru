@@ -17,8 +17,6 @@ import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.category.visualName
 import eu.kanade.presentation.more.settings.Preference
-import eu.kanade.presentation.more.settings.widget.GlobalPosterQualityPreferenceWidget
-import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
 import eu.kanade.presentation.more.settings.widget.TriStateListDialog
 import eu.kanade.tachiyomi.data.library.LibraryUpdateJob
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
@@ -299,27 +297,6 @@ object SettingsLibraryScreen : SearchableSettings {
                         LibraryPreferences.SeasonGrouping.Headers to "Headers",
                         LibraryPreferences.SeasonGrouping.Tabs to "Tabs",
                     ),
-                ),
-                Preference.PreferenceItem.CustomPreference(
-                    title = "Global Poster Quality",
-                    content = {
-                        val globalEnabled by libraryPreferences.globalPosterQualityEnabled().collectAsState()
-                        val globalMode by libraryPreferences.globalPosterQualityMode().collectAsState()
-                        GlobalPosterQualityPreferenceWidget(
-                            title = "Global Poster Quality",
-                            shortDescription = "Real-ESRGAN GPU AI (2x / 4x) app-wide",
-                            enabled = globalEnabled,
-                            selectedMode = globalMode,
-                            onEnabledChange = { enabled ->
-                                libraryPreferences.globalPosterQualityEnabled().set(enabled)
-                                GlobalPosterQualityHolder.update(enabled, globalMode)
-                            },
-                            onModeChange = { mode ->
-                                libraryPreferences.globalPosterQualityMode().set(mode)
-                                GlobalPosterQualityHolder.update(globalEnabled, mode)
-                            },
-                        )
-                    },
                 ),
             ),
         )

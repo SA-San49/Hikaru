@@ -259,9 +259,13 @@ private fun ScheduleAnimeCover(
                 posterOptions.resolutionPreset,
                 targetWidthPx,
                 targetHeightPx,
+                verifiedCardW,
+                verifiedCardH,
                 context,
             ) {
-                if (!coverUrl.isNullOrBlank() && posterOptions.adaptiveResolution) {
+                if (coverUrl.isNullOrBlank()) {
+                    null
+                } else if (posterOptions.adaptiveResolution) {
                     ImageRequest.Builder(context)
                         .data(
                             AdaptivePosterRequest(
@@ -269,13 +273,26 @@ private fun ScheduleAnimeCover(
                                 targetWidthPx = targetWidthPx,
                                 targetHeightPx = targetHeightPx,
                                 presetKey = posterOptions.resolutionPreset.name,
+                                adaptiveEnabled = true,
                             ),
                         )
                         .size(targetWidthPx, targetHeightPx)
                         .precision(Precision.EXACT)
                         .build()
                 } else {
-                    coverUrl
+                    ImageRequest.Builder(context)
+                        .data(
+                            AdaptivePosterRequest(
+                                url = coverUrl,
+                                targetWidthPx = verifiedCardW,
+                                targetHeightPx = verifiedCardH,
+                                presetKey = "RAW",
+                                adaptiveEnabled = false,
+                            ),
+                        )
+                        .size(verifiedCardW, verifiedCardH)
+                        .precision(Precision.INEXACT)
+                        .build()
                 }
             }
 

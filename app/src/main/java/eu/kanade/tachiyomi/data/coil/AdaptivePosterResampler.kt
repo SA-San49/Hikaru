@@ -176,12 +176,12 @@ object AdaptivePosterResampler {
      * Decodes [rawBytes], resamples to exact [targetWidth] x [targetHeight],
      * and encodes to high-quality WebP/PNG bytes. Returns null if bytes cannot be decoded.
      */
-    fun resampleBytesToCompressedBytes(
+    fun resampleBytesToBitmap(
         rawBytes: ByteArray,
         targetWidth: Int,
         targetHeight: Int,
         yieldHook: () -> Unit = {},
-    ): ByteArray? {
+    ): Bitmap? {
         val boundsOpts = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
@@ -203,7 +203,7 @@ object AdaptivePosterResampler {
         }
         val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
             ?: return null
-        val resampled = try {
+        return try {
             resampleBitmap(
                 source = decoded,
                 targetWidth = targetWidth,
@@ -213,6 +213,20 @@ object AdaptivePosterResampler {
         } finally {
             if (!decoded.isRecycled) decoded.recycle()
         }
+    }
+
+    fun resampleBytesToCompressedBytes(
+        rawBytes: ByteArray,
+        targetWidth: Int,
+        targetHeight: Int,
+        yieldHook: () -> Unit = {},
+    ): ByteArray? {
+        val resampled = resampleBytesToBitmap(
+            rawBytes = rawBytes,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight,
+            yieldHook = yieldHook,
+        ) ?: return null
         return try {
             encodeCompressedBitmap(resampled, max(targetWidth, targetHeight))
         } finally {
@@ -220,7 +234,7 @@ object AdaptivePosterResampler {
         }
     }
 
-    private fun encodeCompressedBitmap(bitmap: Bitmap, longestEdgePx: Int): ByteArray? {
+    internal fun encodeCompressedBitmap(bitmap: Bitmap, longestEdgePx: Int): ByteArray? {
         val quality = if (longestEdgePx >= HIGH_RES_EDGE_THRESHOLD) {
             WEBP_QUALITY_HIGH_RES
         } else {
@@ -320,8 +334,13 @@ object AdaptivePosterResampler {
         val xAxis = buildKernelAxis(srcSize = safeSrcW, dstSize = safeDstW)
         val yAxis = buildKernelAxis(srcSize = safeSrcH, dstSize = safeDstH)
         val outPixels = IntArray(safeDstW * safeDstH)
-        val rowCache = HashMap<Int, FloatArray>()
-        var oldestCachedRow = 0
+        var maxSpan = MIN_PIXELS
+        for (dy in 0 until safeDstH) {
+            val span = yAxis.weights[dy].size
+            if (span > maxSpan) maxSpan = span
+        }
+        val ringRows = arrayOfNulls<FloatArray>(maxSpan)
+        val ringSrcY = IntArray(maxSpan) { -1 }
         val halfwayRow = safeDstH / 2
 
         for (dy in 0 until safeDstH) {
@@ -329,18 +348,16 @@ object AdaptivePosterResampler {
             val yWeights = yAxis.weights[dy]
             val endY = startY + yWeights.size - 1
 
-            while (oldestCachedRow < startY) {
-                rowCache.remove(oldestCachedRow)
-                oldestCachedRow++
-            }
             for (sy in startY..endY) {
-                if (!rowCache.containsKey(sy)) {
-                    rowCache[sy] = resampleHorizontalRow(
+                val slot = sy % maxSpan
+                if (ringSrcY[slot] != sy || ringRows[slot] == null) {
+                    ringRows[slot] = resampleHorizontalRow(
                         srcPixels = srcPixels,
                         srcRowOffset = sy * safeSrcW,
                         dstWidth = safeDstW,
                         xAxis = xAxis,
                     )
+                    ringSrcY[slot] = sy
                 }
             }
 
@@ -353,7 +370,8 @@ object AdaptivePosterResampler {
                 var accB = 0f
                 for (k in yWeights.indices) {
                     val w = yWeights[k]
-                    val row = rowCache[startY + k] ?: continue
+                    val sy = startY + k
+                    val row = ringRows[sy % maxSpan] ?: continue
                     accA += row[baseIdx + CHANNEL_ALPHA_OFFSET] * w
                     accR += row[baseIdx + CHANNEL_RED_OFFSET] * w
                     accG += row[baseIdx + CHANNEL_GREEN_OFFSET] * w
@@ -366,7 +384,6 @@ object AdaptivePosterResampler {
                 onPassComplete()
             }
         }
-        rowCache.clear()
         return outPixels
     }
 

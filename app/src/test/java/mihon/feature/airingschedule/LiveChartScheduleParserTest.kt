@@ -174,4 +174,28 @@ class LiveChartScheduleParserTest {
 
         assertTrue(entries.isEmpty())
     }
+
+    @Test
+    fun `parses highest density srcset poster and handles large uncapped schedules`() {
+        val blocks = (1..600).joinToString("\n") { idx ->
+            """
+            <div class="lc-timetable-anime-block" data-anime-item-id="$idx" data-anime-item-english-title="Show $idx">
+                <img class="lc-timetable-anime-block__poster"
+                    src="https://u.livechart.me/anime/$idx/small.jpg"
+                    srcset="https://u.livechart.me/anime/$idx/1x.jpg 1x,
+                            https://u.livechart.me/anime/$idx/2x.jpg 2x,
+                            https://u.livechart.me/anime/$idx/3x.jpg 3x">
+                <a class="lc-timetable-anime-block__title" href="/anime/$idx">Show $idx</a>
+                <a class="lc-timetable-anime-block__label" href="/anime/$idx/schedules/${10000 + idx}">EP1 · TV</a>
+            </div>
+            """.trimIndent()
+        }
+        val entries = LiveChartScheduleParser.parse(
+            html = "<div class=\"lc-timetable-timeslot\" data-timestamp=\"1500\">$blocks</div>",
+            weekStart = 1000,
+            weekEnd = 2000,
+        )
+        assertEquals(600, entries.size)
+        assertEquals("https://u.livechart.me/anime/1/3x.jpg", entries.first().coverImageUrl)
+    }
 }
