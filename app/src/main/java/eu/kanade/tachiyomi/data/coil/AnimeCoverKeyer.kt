@@ -14,7 +14,8 @@ private fun globalPosterKeySuffix(options: Options): String {
     if (!options.extras.getOrDefault(GlobalPosterQualityExtras.ENABLED_KEY)) return ""
     val mode = options.extras.getOrDefault(GlobalPosterQualityExtras.MODE_KEY)
     val scale = options.extras.getOrDefault(GlobalPosterQualityExtras.SCALE_KEY)
-    return ";gpq=$mode:${scale}x"
+    val surfaceTier = options.extras.getOrDefault(GlobalPosterQualityExtras.SURFACE_TIER_KEY)
+    return ";gpq=$mode:${scale}x:$surfaceTier"
 }
 
 class AnimeKeyer : Keyer<DomainAnime> {

@@ -4,22 +4,25 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import java.io.ByteArrayOutputStream
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 /**
- * Pure-Kotlin Lanczos-3 image resampler with sliding-window row-streaming so even 1440p/4K
- * targets use minimal intermediate RAM instead of allocating full-frame DoubleArrays.
+ * Pure-Kotlin row-streaming poster resampler:
+ * - Downscaling uses exact continuous pixel-area integration (strictly non-negative weights),
+ *   eliminating Lanczos negative-lobe ringing, oversharpening halos, and diagonal moire waves.
+ * - Upscaling uses gentle Mitchell-Netravali (B=0.5, C=0.25) cubic reconstruction.
  */
 object AdaptivePosterResampler {
 
-    private const val LANCZOS_RADIUS = 3.0
+    private const val CUBIC_RADIUS = 2.0
+    private const val MITCHELL_B = 0.5
+    private const val MITCHELL_C = 0.25
+    private const val ONE_SIXTH = 1.0 / 6.0
     private const val HALF_OFFSET = 0.5
     private const val ZERO_EPSILON = 1e-9
     private const val FLOAT_ZERO_EPSILON = 1e-6f
@@ -35,14 +38,26 @@ object AdaptivePosterResampler {
     private const val CHANNEL_RED_OFFSET = 1
     private const val CHANNEL_GREEN_OFFSET = 2
     private const val CHANNEL_BLUE_OFFSET = 3
-    private const val OVERSAMPLE_FACTOR = 2
+    private const val OVERSAMPLE_FACTOR = 4
     private const val MIN_PIXELS = 1
     private const val HIGH_RES_EDGE_THRESHOLD = 720
-    private const val WEBP_QUALITY_STANDARD = 88
-    private const val WEBP_QUALITY_HIGH_RES = 93
+    private const val WEBP_QUALITY_STANDARD = 90
+    private const val WEBP_QUALITY_HIGH_RES = 94
     private const val INITIAL_OUTPUT_BUFFER_BYTES = 24 * 1024
     private const val IMAGE_MIME_WEBP = "image/webp"
     private const val IMAGE_MIME_PNG = "image/png"
+
+    private const val ONE = 1.0
+    private const val TWO = 2.0
+    private const val THREE = 3.0
+    private const val FOUR = 4.0
+    private const val FIVE = 5.0
+    private const val SIX = 6.0
+    private const val EIGHT = 8.0
+    private const val NINE = 9.0
+    private const val TEN = 10.0
+    private const val TWELVE = 12.0
+    private const val EIGHTEEN = 18.0
 
     data class CropRect(
         val left: Int,
@@ -51,7 +66,7 @@ object AdaptivePosterResampler {
         val height: Int,
     )
 
-    private class KernelAxis(
+    internal class KernelAxis(
         val startIndices: IntArray,
         val weights: Array<FloatArray>,
     )
@@ -83,8 +98,9 @@ object AdaptivePosterResampler {
     }
 
     /**
-     * Computes a power-of-two BitmapFactory.Options.inSampleSize that keeps at least 2x
-     * oversampling above [targetWidth] x [targetHeight] so Lanczos-3 preserves maximum detail.
+     * Computes a power-of-two BitmapFactory.Options.inSampleSize that keeps at least 4x
+     * oversampling above [targetWidth] x [targetHeight] so normal posters decode cleanly without
+     * nearest-neighbor pre-subsampling aliasing.
      */
     fun computeSampleSize(
         srcWidth: Int,
@@ -137,17 +153,27 @@ object AdaptivePosterResampler {
         }
     }
 
-    fun lanczos3(x: Double): Double {
+    fun gentleMitchellCubic(x: Double): Double {
         val ax = abs(x)
-        if (ax < ZERO_EPSILON) return 1.0
-        if (ax >= LANCZOS_RADIUS) return 0.0
-        val piX = PI * ax
-        val piXOverA = piX / LANCZOS_RADIUS
-        return (LANCZOS_RADIUS * sin(piX) * sin(piXOverA)) / (piX * piX)
+        if (ax >= CUBIC_RADIUS) return 0.0
+        val b = MITCHELL_B
+        val c = MITCHELL_C
+        val ax2 = ax * ax
+        val ax3 = ax2 * ax
+        return if (ax < ONE) {
+            ((TWELVE - NINE * b - SIX * c) * ax3 +
+                (-EIGHTEEN + TWELVE * b + SIX * c) * ax2 +
+                (SIX - TWO * b)) * ONE_SIXTH
+        } else {
+            ((-b - SIX * c) * ax3 +
+                (SIX * b + TEN * THREE * c) * ax2 +
+                (-TWELVE * b - EIGHT * SIX * c) * ax +
+                (EIGHT * b + FOUR * SIX * c)) * ONE_SIXTH
+        }
     }
 
     /**
-     * Decodes [rawBytes], resamples with Lanczos-3 to exact [targetWidth] x [targetHeight],
+     * Decodes [rawBytes], resamples to exact [targetWidth] x [targetHeight],
      * and encodes to high-quality WebP/PNG bytes. Returns null if bytes cannot be decoded.
      */
     fun resampleBytesToCompressedBytes(
@@ -212,7 +238,7 @@ object AdaptivePosterResampler {
 
     /**
      * Resamples [source] (center-cropped to target aspect ratio) into an exact
-     * [targetWidth] x [targetHeight] [Bitmap] using row-streaming two-pass Lanczos-3.
+     * [targetWidth] x [targetHeight] [Bitmap].
      */
     fun resampleBitmap(
         source: Bitmap,
@@ -274,10 +300,6 @@ object AdaptivePosterResampler {
         }
     }
 
-    /**
-     * Pure-Kotlin 2-pass separable Lanczos-3 ARGB pixel resampler using a sliding-window
-     * row cache so peak intermediate RAM stays under ~250 KB even at 4K resolution.
-     */
     internal fun resampleArgbPixels(
         srcPixels: IntArray,
         srcWidth: Int,
@@ -402,37 +424,87 @@ object AdaptivePosterResampler {
             outB
     }
 
-    private fun buildKernelAxis(srcSize: Int, dstSize: Int): KernelAxis {
+    internal fun buildKernelAxis(srcSize: Int, dstSize: Int): KernelAxis {
         val scale = dstSize.toDouble() / srcSize.toDouble()
-        val filterScale = if (scale < 1.0) scale else 1.0
-        val support = LANCZOS_RADIUS / filterScale
+        return if (scale < ONE) {
+            buildAreaDownscaleAxis(srcSize = srcSize, dstSize = dstSize, scale = scale)
+        } else {
+            buildCubicUpscaleAxis(srcSize = srcSize, dstSize = dstSize, scale = scale)
+        }
+    }
+
+    /**
+     * Exact continuous box-coverage area integration for downscaling.
+     * Every weight is >= 0, preventing ringing halos, over-sharpening, and diagonal wave moire.
+     */
+    private fun buildAreaDownscaleAxis(
+        srcSize: Int,
+        dstSize: Int,
+        scale: Double,
+    ): KernelAxis {
+        val startIndices = IntArray(dstSize)
+        val weights = Array(dstSize) { FloatArray(0) }
+        val invScale = ONE / scale
+
+        for (dstPos in 0 until dstSize) {
+            val boxStart = (dstPos * invScale).coerceIn(0.0, srcSize.toDouble())
+            val boxEnd = ((dstPos + ONE) * invScale).coerceIn(boxStart, srcSize.toDouble())
+            val start = floor(boxStart).toInt().coerceIn(0, srcSize - 1)
+            val end = (ceil(boxEnd).toInt() - 1).coerceIn(start, srcSize - 1)
+            val count = (end - start + 1).coerceAtLeast(MIN_PIXELS)
+            val rowWeights = FloatArray(count)
+            var sum = 0.0
+            for (k in 0 until count) {
+                val srcIdx = start + k
+                val overlapStart = max(boxStart, srcIdx.toDouble())
+                val overlapEnd = min(boxEnd, srcIdx + ONE)
+                val w = max(0.0, overlapEnd - overlapStart)
+                rowWeights[k] = w.toFloat()
+                sum += w
+            }
+            normalizeWeights(rowWeights, sum)
+            startIndices[dstPos] = start
+            weights[dstPos] = rowWeights
+        }
+        return KernelAxis(startIndices = startIndices, weights = weights)
+    }
+
+    private fun buildCubicUpscaleAxis(
+        srcSize: Int,
+        dstSize: Int,
+        scale: Double,
+    ): KernelAxis {
         val startIndices = IntArray(dstSize)
         val weights = Array(dstSize) { FloatArray(0) }
 
         for (dstPos in 0 until dstSize) {
             val center = (dstPos + HALF_OFFSET) / scale - HALF_OFFSET
-            val start = max(0, floor(center - support).toInt())
-            val end = min(srcSize - 1, ceil(center + support).toInt())
+            val start = max(0, floor(center - CUBIC_RADIUS).toInt())
+            val end = min(srcSize - 1, ceil(center + CUBIC_RADIUS).toInt())
             val count = (end - start + 1).coerceAtLeast(MIN_PIXELS)
             val rowWeights = FloatArray(count)
             var sum = 0.0
             for (k in 0 until count) {
                 val srcPos = start + k
-                val w = lanczos3((srcPos - center) * filterScale)
+                val w = gentleMitchellCubic(srcPos - center)
                 rowWeights[k] = w.toFloat()
                 sum += w
             }
-            if (abs(sum) > ZERO_EPSILON) {
-                val invSum = (1.0 / sum).toFloat()
-                for (k in 0 until count) {
-                    rowWeights[k] *= invSum
-                }
-            } else {
-                rowWeights[0] = 1f
-            }
+            normalizeWeights(rowWeights, sum)
             startIndices[dstPos] = start
             weights[dstPos] = rowWeights
         }
         return KernelAxis(startIndices = startIndices, weights = weights)
+    }
+
+    private fun normalizeWeights(rowWeights: FloatArray, sum: Double) {
+        if (abs(sum) > ZERO_EPSILON) {
+            val invSum = (ONE / sum).toFloat()
+            for (k in rowWeights.indices) {
+                rowWeights[k] *= invSum
+            }
+        } else if (rowWeights.isNotEmpty()) {
+            rowWeights[0] = 1f
+        }
     }
 }

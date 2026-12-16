@@ -11,21 +11,21 @@ enum class GlobalPosterQualityMode(
 ) {
     AUTO(
         scaleFactor = null,
-        label = "Auto (Smart GPU AI)",
-        shortLabel = "Auto",
-        description = "Fast 2x on grids and low-end GPUs, 4x on large covers and flagship GPUs",
+        label = "Auto AI (Smart 2x / 4x)",
+        shortLabel = "Auto AI",
+        description = "Instant 2x AI on grids and low-end GPUs, full 4x Ultra AI on detail & enlarged covers",
     ),
     X2(
         scaleFactor = AI_SCALE_2X,
-        label = "2x (Fast GPU AI)",
-        shortLabel = "2x",
-        description = "Real-ESRGAN AnimeVideo v3 2x • Fast GPU upscaling",
+        label = "Fast AI (2x)",
+        shortLabel = "2x AI",
+        description = "Real-ESRGAN AnimeVideo v3 2x • Instant GPU upscaling with crisp lines",
     ),
     X4(
         scaleFactor = AI_SCALE_4X,
-        label = "4x (Ultra GPU AI)",
-        shortLabel = "4x",
-        description = "Real-ESRGAN AnimeVideo v3 4x • Maximum anime detail",
+        label = "Ultra AI (4x)",
+        shortLabel = "4x AI",
+        description = "Real-ESRGAN AnimeVideo v3 4x • Maximum anime line & texture reconstruction",
     ),
     ;
 
@@ -34,7 +34,7 @@ enum class GlobalPosterQualityMode(
         isLowEndGpu: Boolean,
     ): Int {
         return when (this) {
-            AUTO -> if (isLowEndGpu && !isLargeSurface) SCALE_2X else SCALE_4X
+            AUTO -> if (isLargeSurface) SCALE_4X else if (isLowEndGpu) SCALE_2X else SCALE_4X
             X2 -> SCALE_2X
             X4 -> SCALE_4X
         }

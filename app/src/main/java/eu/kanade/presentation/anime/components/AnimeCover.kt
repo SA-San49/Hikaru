@@ -40,6 +40,7 @@ import coil3.request.ImageRequest
 import coil3.request.crossfade
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
+import eu.kanade.tachiyomi.data.coil.GlobalPosterSurfaceTier
 import eu.kanade.tachiyomi.data.coil.globalPosterQuality
 import eu.kanade.tachiyomi.util.system.CoverColorObserver
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -174,9 +175,14 @@ enum class AnimeCover(val ratio: Float) {
                         .data(data)
                         .apply {
                             if (globalPosterState.enabled) {
+                                val surfaceTier = when (size) {
+                                    Size.Big -> GlobalPosterSurfaceTier.FULL
+                                    Size.Medium -> GlobalPosterSurfaceTier.MEDIUM
+                                    Size.Normal -> GlobalPosterSurfaceTier.GRID
+                                }
                                 val aiScale = GlobalPosterQualityHolder.resolveScale(
                                     mode = globalPosterState.mode,
-                                    isLargeSurface = size == Size.Big || size == Size.Medium,
+                                    isLargeSurface = surfaceTier != GlobalPosterSurfaceTier.GRID,
                                 )
                                 size(coil3.size.Size.ORIGINAL)
                                 globalPosterQuality(
@@ -184,6 +190,7 @@ enum class AnimeCover(val ratio: Float) {
                                     aiScale = aiScale,
                                     targetWidthPx = 0,
                                     targetHeightPx = 0,
+                                    surfaceTier = surfaceTier,
                                 )
                             } else if (targetWidthPx != null && targetHeightPx != null) {
                                 size(targetWidthPx, targetHeightPx)

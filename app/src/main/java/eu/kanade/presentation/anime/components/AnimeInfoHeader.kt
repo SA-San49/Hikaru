@@ -99,8 +99,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
-import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
-import eu.kanade.tachiyomi.data.coil.globalPosterQuality
 import coil3.request.crossfade
 import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.model.markdownAnnotatorConfig
@@ -174,26 +172,14 @@ fun AnimeInfoBox(
         val context = LocalContext.current
         val uiPreferences = remember { Injekt.get<eu.kanade.domain.ui.UiPreferences>() }
         val animatedTransitions by uiPreferences.animatedTransitions().collectAsState()
-        val globalPosterState by GlobalPosterQualityHolder.state.collectAsState()
         val backdropImageRequest = remember(
             anime.id,
             anime.thumbnailUrl,
             anime.coverLastModified,
             animatedTransitions,
-            globalPosterState,
         ) {
             ImageRequest.Builder(context)
                 .data(anime.asAnimeCover())
-                .apply {
-                    if (globalPosterState.enabled) {
-                        val aiScale = GlobalPosterQualityHolder.resolveScale(
-                            mode = globalPosterState.mode,
-                            isLargeSurface = true,
-                        )
-                        size(coil3.size.Size.ORIGINAL)
-                        globalPosterQuality(globalPosterState.mode, aiScale, 0, 0)
-                    }
-                }
                 .crossfade(animatedTransitions)
                 .build()
         }
@@ -201,7 +187,6 @@ fun AnimeInfoBox(
             model = backdropImageRequest,
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            filterQuality = if (globalPosterState.enabled) FilterQuality.Medium else FilterQuality.Low,
             modifier = Modifier
                 .matchParentSize()
                 .clipToBounds()

@@ -22,6 +22,7 @@ import coil3.request.ImageRequest
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
 import coil3.size.Size
 import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
+import eu.kanade.tachiyomi.data.coil.GlobalPosterSurfaceTier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -156,6 +157,7 @@ private fun RelationBanner(
                             targetHeightPx = 0,
                             presetKey = globalPosterState.mode.name,
                             aiScale = aiScale,
+                            surfaceTier = GlobalPosterSurfaceTier.GRID,
                         ),
                     )
                     .size(Size.ORIGINAL)

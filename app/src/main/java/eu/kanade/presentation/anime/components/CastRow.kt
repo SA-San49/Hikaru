@@ -45,6 +45,7 @@ import coil3.request.ImageRequest
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
 import coil3.size.Size
 import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
+import eu.kanade.tachiyomi.data.coil.GlobalPosterSurfaceTier
 import coil3.request.crossfade
 import eu.kanade.tachiyomi.animesource.model.Credit
 
@@ -149,6 +150,7 @@ fun CastRow(
                                             targetHeightPx = 0,
                                             presetKey = globalPosterState.mode.name,
                                             aiScale = aiScale,
+                                            surfaceTier = GlobalPosterSurfaceTier.GRID,
                                         ),
                                     )
                                     .size(Size.ORIGINAL)

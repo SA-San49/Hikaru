@@ -14,16 +14,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +43,7 @@ import eu.kanade.presentation.more.settings.LocalPreferenceHighlighted
 import eu.kanade.presentation.more.settings.LocalPreferenceMinHeight
 import eu.kanade.tachiyomi.data.coil.RealEsrganNative
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tachiyomi.domain.library.model.GlobalPosterQualityMode
 
@@ -50,10 +55,11 @@ private val SubtitleTopSpacing = 2.dp
 private val DialogOptionVerticalPadding = 10.dp
 private val DialogOptionHorizontalSpacing = 12.dp
 private val StatusBadgeSpacing = 8.dp
+private val VerificationTopSpacing = 10.dp
 
 /**
  * Split 3/4 + 1/4 preference row for Global Poster Quality (Real-ESRGAN NCNN Vulkan GPU):
- * - Left 3/4 opens the AI upscaling mode selector (Auto, 2x, 4x).
+ * - Left 3/4 opens the AI quality selector (Auto AI, Fast AI 2x, Ultra AI 4x) & engine verifier.
  * - Right 1/4 toggles Global Poster Quality ON/OFF independently.
  */
 @Composable
@@ -118,11 +124,13 @@ fun GlobalPosterQualityPreferenceWidget(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+
         VerticalDivider(
             modifier = Modifier.height(DividerHeight),
             thickness = DividerThickness,
             color = MaterialTheme.colorScheme.outlineVariant,
         )
+
         Box(
             modifier = Modifier
                 .weight(RIGHT_SECTION_WEIGHT)
@@ -164,18 +172,27 @@ private fun GlobalPosterQualityPickerDialog(
     onSelect: (GlobalPosterQualityMode) -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lastTelemetry by RealEsrganNative.telemetry.collectAsState()
     var gpuStatusLabel by remember { mutableStateOf("Checking Vulkan GPU...") }
+    var gpuAvailable by remember { mutableStateOf<Boolean?>(null) }
+    var selfTestRunning by remember { mutableStateOf(false) }
+    var selfTestMessage by remember { mutableStateOf<String?>(null) }
+    var selfTestPassed by remember { mutableStateOf<Boolean?>(null) }
 
     LaunchedEffect(context) {
-        gpuStatusLabel = withContext(Dispatchers.IO) {
-            val ready = RealEsrganNative.initialize(context)
-            if (ready) {
+        val (ready, label) = withContext(Dispatchers.IO) {
+            val ok = RealEsrganNative.initialize(context)
+            if (ok) {
                 val name = RealEsrganNative.getGpuName().ifBlank { "Vulkan GPU" }
-                "Real-ESRGAN GPU: $name"
+                true to "Real-ESRGAN Vulkan GPU: $name"
             } else {
-                "Vulkan GPU unavailable — using fast CPU fallback"
+                val err = RealEsrganNative.getLastError().ifBlank { "Vulkan unavailable" }
+                false to "GPU unavailable ($err) — CPU fallback active"
             }
         }
+        gpuAvailable = ready
+        gpuStatusLabel = label
     }
 
     AlertDialog(
@@ -192,8 +209,24 @@ private fun GlobalPosterQualityPickerDialog(
                 Text(
                     text = gpuStatusLabel,
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = if (gpuAvailable == false) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
                 )
+                if (lastTelemetry.scale > 0) {
+                    Spacer(modifier = Modifier.height(SubtitleTopSpacing))
+                    Text(
+                        text = lastTelemetry.formatSummary(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (lastTelemetry.usedGpuAi) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                    )
+                }
                 Spacer(modifier = Modifier.height(StatusBadgeSpacing))
                 GlobalPosterQualityMode.entries.forEach { mode ->
                     val isSelected = mode == selectedMode
@@ -226,6 +259,43 @@ private fun GlobalPosterQualityPickerDialog(
                             )
                         }
                     }
+                }
+                Spacer(modifier = Modifier.height(StatusBadgeSpacing))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(VerificationTopSpacing))
+                OutlinedButton(
+                    onClick = {
+                        if (selfTestRunning) return@OutlinedButton
+                        selfTestRunning = true
+                        selfTestMessage = "Running Real-ESRGAN 4x GPU test..."
+                        selfTestPassed = null
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                RealEsrganNative.runSelfTest(context)
+                            }
+                            selfTestPassed = result.passed
+                            selfTestMessage = result.message
+                            selfTestRunning = false
+                        }
+                    },
+                    enabled = !selfTestRunning,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = if (selfTestRunning) "Verifying AI Engine..." else "Verify GPU AI Engine",
+                    )
+                }
+                selfTestMessage?.let { msg ->
+                    Spacer(modifier = Modifier.height(StatusBadgeSpacing))
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when (selfTestPassed) {
+                            true -> MaterialTheme.colorScheme.primary
+                            false -> MaterialTheme.colorScheme.error
+                            null -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
                 }
             }
         },

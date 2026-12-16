@@ -72,9 +72,12 @@ class AnimeCoverFetcher(
     override suspend fun fetch(): FetchResult {
         val globalEnabled = options.extras.getOrDefault(GlobalPosterQualityExtras.ENABLED_KEY)
         val aiScale = options.extras.getOrDefault(GlobalPosterQualityExtras.SCALE_KEY)
+        val surfaceTier = GlobalPosterSurfaceTier.fromKey(
+            options.extras.getOrDefault(GlobalPosterQualityExtras.SURFACE_TIER_KEY),
+        )
         val executor = PosterResampleExecutor.shared
         if (globalEnabled && executor != null) {
-            return fetchWithGlobalQuality(executor, aiScale)
+            return fetchWithGlobalQuality(executor, aiScale, surfaceTier)
         }
         return fetchOriginal()
     }
@@ -82,6 +85,7 @@ class AnimeCoverFetcher(
     private suspend fun fetchWithGlobalQuality(
         executor: PosterResampleExecutor,
         aiScale: Int,
+        surfaceTier: GlobalPosterSurfaceTier,
     ): FetchResult {
         val processedKey = "$PROCESSED_KEY_PREFIX:$diskCacheKey"
         return executor.runDeduplicated(
@@ -103,6 +107,7 @@ class AnimeCoverFetcher(
                 val processed = executor.upscalePosterWithAi(
                     rawBytes = rawBytes,
                     scale = aiScale,
+                    surfaceTier = surfaceTier,
                 )
                 if (processed == null) {
                     return@runDeduplicated SourceFetchResult(
@@ -446,7 +451,7 @@ class AnimeCoverFetcher(
 
         private const val HTTP_NOT_MODIFIED = 304
         private const val GLOBAL_KEY_DELIMITER = ";gpq="
-        private const val PROCESSED_KEY_PREFIX = "global_quality_v1"
+        private const val PROCESSED_KEY_PREFIX = "global_quality_v2"
         private const val IMAGE_MIME_WILDCARD = "image/*"
     }
 }

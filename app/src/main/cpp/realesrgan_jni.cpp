@@ -29,21 +29,36 @@ constexpr const char* kParamX4 = "models/realesrgan/realesr-animevideov3-x4.para
 constexpr const char* kModelBin = "models/realesrgan/realesr-animevideov3.bin";
 
 constexpr int kLowEndGpuScoreThreshold = 30;
-constexpr int kTileSizeLowEnd = 192;
-constexpr int kTileSizeStandard = 256;
-constexpr int kTileOverlap = 8;
+constexpr int kTileSizeLowEnd = 384;
+constexpr int kTileSizeStandard = 512;
+constexpr int kTileSizeFallback = 192;
+constexpr int kTileOverlap = 12;
 constexpr int kWarmupInputSize = 16;
 
 std::mutex g_init_mutex;
+std::mutex g_infer_mutex;
+std::mutex g_error_mutex;
+
 bool g_initialized = false;
 bool g_vulkan_ready = false;
 int g_gpu_rough_score = 0;
 std::string g_gpu_name;
+std::string g_last_error;
 
 ncnn::VulkanDevice* g_vkdev = nullptr;
 ncnn::PipelineCache* g_pipeline_cache = nullptr;
 ncnn::Net* g_net_x2 = nullptr;
 ncnn::Net* g_net_x4 = nullptr;
+
+void setLastError(const std::string& msg) {
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    g_last_error = msg;
+}
+
+std::string getLastError() {
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    return g_last_error;
+}
 
 struct BitmapLockGuard {
     JNIEnv* env = nullptr;
@@ -55,13 +70,16 @@ struct BitmapLockGuard {
         env = jniEnv;
         bitmap = bmp;
         if (AndroidBitmap_getInfo(env, bitmap, outInfo) != ANDROID_BITMAP_RESULT_SUCCESS) {
+            setLastError("AndroidBitmap_getInfo failed");
             return false;
         }
         if (outInfo->format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
+            setLastError("Bitmap format is not RGBA_8888");
             return false;
         }
         if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || pixels == nullptr) {
             pixels = nullptr;
+            setLastError("AndroidBitmap_lockPixels failed");
             return false;
         }
         locked = true;
@@ -110,13 +128,17 @@ ncnn::Net* loadNetwork(
     net->opt = opt;
     net->set_vulkan_device(vkdev);
 
-    if (net->load_param(mgr, paramPath) != 0) {
-        LOGE("Failed to load param: %s", paramPath);
+    const int paramRc = net->load_param(mgr, paramPath);
+    if (paramRc != 0) {
+        LOGE("Failed to load param %s (rc=%d)", paramPath, paramRc);
+        setLastError(std::string("load_param failed: ") + paramPath);
         delete net;
         return nullptr;
     }
-    if (net->load_model(mgr, binPath) != 0) {
-        LOGE("Failed to load model bin: %s", binPath);
+    const int binRc = net->load_model(mgr, binPath);
+    if (binRc != 0) {
+        LOGE("Failed to load model bin %s (rc=%d)", binPath, binRc);
+        setLastError(std::string("load_model failed: ") + binPath);
         delete net;
         return nullptr;
     }
@@ -141,10 +163,18 @@ bool runInferenceOnTile(
     ex.set_workspace_vkallocator(blobAlloc);
     ex.set_staging_vkallocator(stagingAlloc);
 
-    if (ex.input("data", normalized) != 0) {
+    const int inRc = ex.input("data", normalized);
+    if (inRc != 0) {
+        setLastError("ncnn ex.input(data) failed (" + std::to_string(inRc) + ")");
         return false;
     }
-    if (ex.extract("output", outTile) != 0) {
+    const int outRc = ex.extract("output", outTile);
+    if (outRc != 0) {
+        setLastError("ncnn ex.extract(output) failed (" + std::to_string(outRc) + ")");
+        return false;
+    }
+    if (outTile.empty() || outTile.c != 3) {
+        setLastError("ncnn output blob invalid shape");
         return false;
     }
     outTile.substract_mean_normalize(nullptr, denormVals);
@@ -256,6 +286,110 @@ int estimateGpuScore(const ncnn::GpuInfo& info) {
     return score;
 }
 
+bool executeUpscaleWithTileSize(
+    const ncnn::Net* net,
+    const unsigned char* srcRgba,
+    int srcW,
+    int srcH,
+    uint32_t srcStride,
+    unsigned char* dstRgba,
+    int dstW,
+    int dstH,
+    uint32_t dstStride,
+    int scale,
+    int tileSize
+) {
+    VkAllocatorGuard allocGuard(g_vkdev);
+    if (allocGuard.blob == nullptr || allocGuard.staging == nullptr) {
+        setLastError("VkAllocator acquire failed");
+        return false;
+    }
+
+    if (srcW <= tileSize && srcH <= tileSize) {
+        ncnn::Mat inMat = ncnn::Mat::from_pixels(
+            srcRgba,
+            ncnn::Mat::PIXEL_RGBA2RGB,
+            srcW,
+            srcH,
+            static_cast<int>(srcStride)
+        );
+        ncnn::Mat outMat;
+        if (!runInferenceOnTile(net, allocGuard.blob, allocGuard.staging, inMat, outMat)) {
+            return false;
+        }
+        if (outMat.w != dstW || outMat.h != dstH) {
+            setLastError("Unexpected Real-ESRGAN output dimensions");
+            return false;
+        }
+        outMat.to_pixels(dstRgba, ncnn::Mat::PIXEL_RGB2RGBA, static_cast<int>(dstStride));
+        return true;
+    }
+
+    const int xTiles = (srcW + tileSize - 1) / tileSize;
+    const int yTiles = (srcH + tileSize - 1) / tileSize;
+    std::vector<unsigned char> tileRgba;
+
+    for (int yi = 0; yi < yTiles; ++yi) {
+        const int inY0 = yi * tileSize;
+        const int inY1 = std::min(inY0 + tileSize, srcH);
+        const int padY0 = std::max(inY0 - kTileOverlap, 0);
+        const int padY1 = std::min(inY1 + kTileOverlap, srcH);
+        const int padH = padY1 - padY0;
+
+        for (int xi = 0; xi < xTiles; ++xi) {
+            const int inX0 = xi * tileSize;
+            const int inX1 = std::min(inX0 + tileSize, srcW);
+            const int padX0 = std::max(inX0 - kTileOverlap, 0);
+            const int padX1 = std::min(inX1 + kTileOverlap, srcW);
+            const int padW = padX1 - padX0;
+
+            ncnn::Mat inTile = ncnn::Mat::from_pixels_roi(
+                srcRgba,
+                ncnn::Mat::PIXEL_RGBA2RGB,
+                srcW,
+                srcH,
+                static_cast<int>(srcStride),
+                padX0,
+                padY0,
+                padW,
+                padH
+            );
+
+            ncnn::Mat outTile;
+            if (!runInferenceOnTile(net, allocGuard.blob, allocGuard.staging, inTile, outTile)) {
+                return false;
+            }
+
+            const int outTileW = outTile.w;
+            const int outTileH = outTile.h;
+            tileRgba.resize(static_cast<size_t>(outTileW) * static_cast<size_t>(outTileH) * 4);
+            outTile.to_pixels(tileRgba.data(), ncnn::Mat::PIXEL_RGB2RGBA);
+
+            const int cropX0 = (inX0 - padX0) * scale;
+            const int cropY0 = (inY0 - padY0) * scale;
+            const int cropW = (inX1 - inX0) * scale;
+            const int cropH = (inY1 - inY0) * scale;
+            const int dstX0 = inX0 * scale;
+            const int dstY0 = inY0 * scale;
+
+            if (cropX0 + cropW > outTileW || cropY0 + cropH > outTileH) {
+                setLastError("Tile crop out of bounds");
+                return false;
+            }
+
+            const size_t copyBytes = static_cast<size_t>(cropW) * 4;
+            for (int row = 0; row < cropH; ++row) {
+                const unsigned char* srcRow =
+                    tileRgba.data() + (static_cast<size_t>(cropY0 + row) * outTileW + cropX0) * 4;
+                unsigned char* dstRow =
+                    dstRgba + static_cast<size_t>(dstY0 + row) * dstStride + static_cast<size_t>(dstX0) * 4;
+                std::memcpy(dstRow, srcRow, copyBytes);
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -274,21 +408,25 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
     g_initialized = true;
 
     if (assetManagerObj == nullptr) {
+        setLastError("AssetManager is null");
         return JNI_FALSE;
     }
     AAssetManager* mgr = AAssetManager_fromJava(env, assetManagerObj);
     if (mgr == nullptr) {
+        setLastError("AAssetManager_fromJava returned null");
         return JNI_FALSE;
     }
 
     if (ncnn::create_gpu_instance() != 0) {
-        LOGW("Failed to initialize Vulkan GPU instance; falling back to CPU Lanczos");
+        LOGW("Failed to initialize Vulkan GPU instance");
+        setLastError("Vulkan create_gpu_instance failed");
         return JNI_FALSE;
     }
 
     const int gpuCount = ncnn::get_gpu_count();
     if (gpuCount <= 0) {
-        LOGW("No Vulkan GPUs found; falling back to CPU Lanczos");
+        LOGW("No Vulkan GPUs found");
+        setLastError("No Vulkan GPUs detected on device");
         ncnn::destroy_gpu_instance();
         return JNI_FALSE;
     }
@@ -306,7 +444,8 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
             }
         }
         if (hardwareGpu < 0) {
-            LOGW("Only software/CPU Vulkan driver present; falling back to CPU Lanczos");
+            LOGW("Only software/CPU Vulkan driver present");
+            setLastError("Only software Vulkan driver present (no hardware GPU)");
             ncnn::destroy_gpu_instance();
             return JNI_FALSE;
         }
@@ -316,6 +455,7 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
     const ncnn::GpuInfo& info = ncnn::get_gpu_info(selectedGpu);
     g_vkdev = ncnn::get_gpu_device(selectedGpu);
     if (g_vkdev == nullptr) {
+        setLastError("ncnn::get_gpu_device returned null");
         ncnn::destroy_gpu_instance();
         return JNI_FALSE;
     }
@@ -325,16 +465,17 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
 
     if (!info.bug_corrupted_online_pipeline_cache()) {
         g_pipeline_cache = new ncnn::PipelineCache(g_vkdev);
-
     }
 
+    // Match official xinntao/Real-ESRGAN-ncnn-vulkan precision flags:
+    // fp16 packed/storage for 2x mobile bandwidth, fp32 arithmetic to preserve crisp residual detail.
     ncnn::Option opt;
     opt.lightmode = true;
     opt.use_vulkan_compute = true;
     opt.use_fp16_packed = info.support_fp16_packed();
     opt.use_fp16_storage = info.support_fp16_storage();
-    opt.use_fp16_arithmetic = info.support_fp16_arithmetic() && !info.bug_implicit_fp16_arithmetic();
-    opt.use_shader_local_memory = true;
+    opt.use_fp16_arithmetic = false;
+    opt.use_shader_local_memory = false;
     opt.use_winograd_convolution = true;
     opt.use_sgemm_convolution = true;
     opt.pipeline_cache = g_pipeline_cache;
@@ -355,13 +496,13 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
     }
 
     g_vulkan_ready = true;
+    setLastError("");
     LOGI(
-        "Initialized Real-ESRGAN Vulkan GPU: %s (score=%d, fp16=%d/%d/%d)",
+        "Initialized Real-ESRGAN Vulkan GPU: %s (score=%d, fp16=%d/%d/0)",
         g_gpu_name.c_str(),
         g_gpu_rough_score,
         opt.use_fp16_packed ? 1 : 0,
-        opt.use_fp16_storage ? 1 : 0,
-        opt.use_fp16_arithmetic ? 1 : 0
+        opt.use_fp16_storage ? 1 : 0
     );
     return JNI_TRUE;
 }
@@ -390,17 +531,25 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeGetGpuName(
     return env->NewStringUTF(g_gpu_name.c_str());
 }
 
+JNIEXPORT jstring JNICALL
+Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeGetLastError(
+    JNIEnv* env,
+    jobject /* thiz */
+) {
+    return env->NewStringUTF(getLastError().c_str());
+}
+
 JNIEXPORT jboolean JNICALL
 Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeWarmup(
     JNIEnv* /* env */,
     jobject /* thiz */
 ) {
+    std::lock_guard<std::mutex> lock(g_infer_mutex);
     if (!g_vulkan_ready) {
         return JNI_FALSE;
     }
-    warmupSingleNet(g_net_x2);
     warmupSingleNet(g_net_x4);
-
+    warmupSingleNet(g_net_x2);
     return JNI_TRUE;
 }
 
@@ -413,13 +562,16 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeUpscaleBitmap(
     jint scale
 ) {
     if (!g_vulkan_ready || g_vkdev == nullptr || srcBitmap == nullptr || dstBitmap == nullptr) {
+        setLastError("Vulkan GPU not initialized");
         return JNI_FALSE;
     }
     if (scale != 2 && scale != 4) {
+        setLastError("Unsupported AI scale");
         return JNI_FALSE;
     }
     const ncnn::Net* net = (scale == 2) ? g_net_x2 : g_net_x4;
     if (net == nullptr) {
+        setLastError("Real-ESRGAN network not loaded");
         return JNI_FALSE;
     }
 
@@ -438,102 +590,56 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeUpscaleBitmap(
     const int dstH = static_cast<int>(dstInfo.height);
 
     if (srcW <= 0 || srcH <= 0 || dstW != srcW * scale || dstH != srcH * scale) {
-        return JNI_FALSE;
-    }
-
-    VkAllocatorGuard allocGuard(g_vkdev);
-    if (allocGuard.blob == nullptr || allocGuard.staging == nullptr) {
+        setLastError("Bitmap dimensions mismatch");
         return JNI_FALSE;
     }
 
     const unsigned char* srcRgba = static_cast<const unsigned char*>(srcGuard.pixels);
     unsigned char* dstRgba = static_cast<unsigned char*>(dstGuard.pixels);
 
-    const int tileSize = (g_gpu_rough_score < kLowEndGpuScoreThreshold) ? kTileSizeLowEnd : kTileSizeStandard;
-    if (srcW <= tileSize && srcH <= tileSize) {
-        ncnn::Mat inMat = ncnn::Mat::from_pixels(
+    const int primaryTileSize = (g_gpu_rough_score < kLowEndGpuScoreThreshold) ? kTileSizeLowEnd : kTileSizeStandard;
+
+    std::lock_guard<std::mutex> inferLock(g_infer_mutex);
+    bool ok = executeUpscaleWithTileSize(
+        net,
+        srcRgba,
+        srcW,
+        srcH,
+        srcInfo.stride,
+        dstRgba,
+        dstW,
+        dstH,
+        dstInfo.stride,
+        scale,
+        primaryTileSize
+    );
+
+    if (!ok && (srcW > kTileSizeFallback || srcH > kTileSizeFallback)) {
+        LOGW("Primary tile size %d failed (%s); retrying with %d", primaryTileSize, getLastError().c_str(), kTileSizeFallback);
+        ok = executeUpscaleWithTileSize(
+            net,
             srcRgba,
-            ncnn::Mat::PIXEL_RGBA2RGB,
             srcW,
             srcH,
-            static_cast<int>(srcInfo.stride)
+            srcInfo.stride,
+            dstRgba,
+            dstW,
+            dstH,
+            dstInfo.stride,
+            scale,
+            kTileSizeFallback
         );
-        ncnn::Mat outMat;
-        if (!runInferenceOnTile(net, allocGuard.blob, allocGuard.staging, inMat, outMat)) {
-            return JNI_FALSE;
-        }
-        if (outMat.w != dstW || outMat.h != dstH) {
-            return JNI_FALSE;
-        }
-        outMat.to_pixels(dstRgba, ncnn::Mat::PIXEL_RGB2RGBA, static_cast<int>(dstInfo.stride));
-    } else {
-        const int xTiles = (srcW + tileSize - 1) / tileSize;
-        const int yTiles = (srcH + tileSize - 1) / tileSize;
-        std::vector<unsigned char> tileRgba;
+    }
 
-        for (int yi = 0; yi < yTiles; ++yi) {
-            const int inY0 = yi * tileSize;
-            const int inY1 = std::min(inY0 + tileSize, srcH);
-            const int padY0 = std::max(inY0 - kTileOverlap, 0);
-            const int padY1 = std::min(inY1 + kTileOverlap, srcH);
-            const int padH = padY1 - padY0;
-
-            for (int xi = 0; xi < xTiles; ++xi) {
-                const int inX0 = xi * tileSize;
-                const int inX1 = std::min(inX0 + tileSize, srcW);
-                const int padX0 = std::max(inX0 - kTileOverlap, 0);
-                const int padX1 = std::min(inX1 + kTileOverlap, srcW);
-                const int padW = padX1 - padX0;
-
-                ncnn::Mat inTile = ncnn::Mat::from_pixels_roi(
-                    srcRgba,
-                    ncnn::Mat::PIXEL_RGBA2RGB,
-                    srcW,
-                    srcH,
-                    static_cast<int>(srcInfo.stride),
-                    padX0,
-                    padY0,
-                    padW,
-                    padH
-                );
-
-                ncnn::Mat outTile;
-                if (!runInferenceOnTile(net, allocGuard.blob, allocGuard.staging, inTile, outTile)) {
-                    return JNI_FALSE;
-                }
-
-                const int outTileW = outTile.w;
-                const int outTileH = outTile.h;
-                tileRgba.resize(static_cast<size_t>(outTileW) * static_cast<size_t>(outTileH) * 4);
-                outTile.to_pixels(tileRgba.data(), ncnn::Mat::PIXEL_RGB2RGBA);
-
-                const int cropX0 = (inX0 - padX0) * scale;
-                const int cropY0 = (inY0 - padY0) * scale;
-                const int cropW = (inX1 - inX0) * scale;
-                const int cropH = (inY1 - inY0) * scale;
-                const int dstX0 = inX0 * scale;
-                const int dstY0 = inY0 * scale;
-
-                if (cropX0 + cropW > outTileW || cropY0 + cropH > outTileH) {
-                    return JNI_FALSE;
-                }
-
-                const size_t copyBytes = static_cast<size_t>(cropW) * 4;
-                for (int row = 0; row < cropH; ++row) {
-                    const unsigned char* srcRow =
-                        tileRgba.data() + (static_cast<size_t>(cropY0 + row) * outTileW + cropX0) * 4;
-                    unsigned char* dstRow =
-                        dstRgba + static_cast<size_t>(dstY0 + row) * dstInfo.stride + static_cast<size_t>(dstX0) * 4;
-                    std::memcpy(dstRow, srcRow, copyBytes);
-                }
-            }
-        }
+    if (!ok) {
+        return JNI_FALSE;
     }
 
     if (hasTransparentPixels(srcRgba, srcW, srcH, srcInfo.stride)) {
         resizeAlphaBilinear(srcRgba, srcW, srcH, srcInfo.stride, dstRgba, dstW, dstH, dstInfo.stride);
     }
 
+    setLastError("");
     return JNI_TRUE;
 }
 

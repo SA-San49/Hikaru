@@ -48,7 +48,7 @@ private val DialogOptionHorizontalSpacing = 12.dp
 
 /**
  * Split 3/4 + 1/4 preference row:
- * - Left 3/4 opens the poster resolution selector (Auto matching display, 360p..4K).
+ * - Left 3/4 opens the poster resolution selector (capped strictly at each card's physical pixels).
  * - Right 1/4 toggles poster resolution resampling ON/OFF independently.
  */
 @Composable

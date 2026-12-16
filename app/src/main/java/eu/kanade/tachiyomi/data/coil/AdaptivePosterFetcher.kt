@@ -53,6 +53,7 @@ class AdaptivePosterFetcher(
             executor.upscalePosterWithAi(
                 rawBytes = rawResult.bytes,
                 scale = data.aiScale,
+                surfaceTier = data.surfaceTier,
             )
         } else {
             executor.resampleBytes(

@@ -307,7 +307,7 @@ object SettingsLibraryScreen : SearchableSettings {
                         val globalMode by libraryPreferences.globalPosterQualityMode().collectAsState()
                         GlobalPosterQualityPreferenceWidget(
                             title = "Global Poster Quality",
-                            shortDescription = "AI GPU upscaling (2x / 4x) app-wide",
+                            shortDescription = "Real-ESRGAN GPU AI (2x / 4x) app-wide",
                             enabled = globalEnabled,
                             selectedMode = globalMode,
                             onEnabledChange = { enabled ->

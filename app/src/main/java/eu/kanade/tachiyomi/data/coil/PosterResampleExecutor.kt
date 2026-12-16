@@ -3,9 +3,11 @@ package eu.kanade.tachiyomi.data.coil
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.Looper
 import android.os.MessageQueue
 import android.os.Process
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -32,9 +34,9 @@ import kotlin.math.roundToInt
 
 /**
  * Shared background executor and deduplication coordinator for:
- * 1. Schedule per-card Lanczos-3 poster resampling ([resampleBytes]).
- * 2. App-wide Real-ESRGAN NCNN Vulkan GPU AI upscaling ([upscalePosterWithAi]) running parallel
- *    compute workers for instant 2x / 4x cover enhancement.
+ * 1. Schedule per-card ringing-free poster resampling ([resampleBytes]).
+ * 2. App-wide Real-ESRGAN NCNN Vulkan GPU AI upscaling ([upscalePosterWithAi]) using a dedicated
+ *    serialized GPU compute lane + parallel decode/encode workers.
  */
 class PosterResampleExecutor(
     val isLowResourceDevice: Boolean,
@@ -48,7 +50,6 @@ class PosterResampleExecutor(
 
     private val threadId = AtomicInteger(1)
     private val workerCount = if (isLowResourceDevice) LOW_RESOURCE_WORKERS else STANDARD_WORKERS
-    private val gpuWorkerCount = if (isLowResourceDevice) LOW_RESOURCE_GPU_WORKERS else STANDARD_GPU_WORKERS
 
     private val helperDispatcher: CoroutineDispatcher = Executors.newFixedThreadPool(workerCount) { runnable ->
         Thread(
@@ -62,13 +63,13 @@ class PosterResampleExecutor(
         }
     }.asCoroutineDispatcher()
 
-    private val gpuDispatcher: CoroutineDispatcher = Executors.newFixedThreadPool(gpuWorkerCount) { runnable ->
+    private val gpuDispatcher: CoroutineDispatcher = Executors.newSingleThreadExecutor { runnable ->
         Thread(
             {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                 runnable.run()
             },
-            "PosterGpuAi-${threadId.getAndIncrement()}",
+            "PosterGpuAi-1",
         ).apply {
             isDaemon = true
         }
@@ -76,7 +77,7 @@ class PosterResampleExecutor(
 
     private val warmupScope = CoroutineScope(SupervisorJob() + gpuDispatcher)
     private val resampleSemaphore = Semaphore(workerCount)
-    private val gpuSemaphore = Semaphore(gpuWorkerCount)
+    private val gpuSemaphore = Semaphore(GPU_QUEUE_PERMITS)
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     val maxLongEdgePx: Int
@@ -134,7 +135,7 @@ class PosterResampleExecutor(
 
     /**
      * Waits briefly for a main-thread idle window so UI scrolling stays smooth, then executes
-     * Lanczos-3 resampling on the background helper pool bounded by [resampleSemaphore].
+     * ringing-free resampling on the background helper pool bounded by [resampleSemaphore].
      */
     suspend fun resampleBytes(
         rawBytes: ByteArray,
@@ -161,13 +162,15 @@ class PosterResampleExecutor(
     }
 
     /**
-     * Upscales [rawBytes] on Vulkan GPU using Real-ESRGAN AnimeVideo v3 (`2x` or `4x`), running
-     * up to [gpuWorkerCount] jobs in parallel. Falls back to Lanczos-3 automatically on CPU-only
-     * devices where hardware Vulkan is unavailable.
+     * Upscales [rawBytes] on Vulkan GPU using Real-ESRGAN AnimeVideo v3 (`2x` or `4x`).
+     * Uses surface-aware input sizing so small grid thumbnails complete in a single GPU pass in
+     * milliseconds while enlarged/fullscreen covers receive un-crushed source pixels for maximum
+     * visible AI detail.
      */
     suspend fun upscalePosterWithAi(
         rawBytes: ByteArray,
         scale: Int,
+        surfaceTier: GlobalPosterSurfaceTier = GlobalPosterSurfaceTier.FULL,
     ): ProcessedPosterPayload? {
         if (rawBytes.isEmpty()) return null
         val safeScale = if (scale >= SCALE_4X) SCALE_4X else SCALE_2X
@@ -192,23 +195,60 @@ class PosterResampleExecutor(
                 srcHeight = srcH,
                 scale = safeScale,
                 isLowEndDevice = isWeakGpu,
+                surfaceTier = surfaceTier,
             )
-            val gpuPayload = gpuSemaphore.withPermit {
-                withContext(gpuDispatcher) {
-                    currentCoroutineContext().ensureActive()
-                    runGpuUpscale(rawBytes, srcW, srcH, inW, inH, safeScale)
-                }
+            val decoded = withContext(helperDispatcher) {
+                currentCoroutineContext().ensureActive()
+                decodePreparedInputBitmap(rawBytes, srcW, srcH, inW, inH)
             }
-            if (gpuPayload != null) {
-                return gpuPayload
+            if (decoded != null) {
+                val startMs = SystemClock.elapsedRealtime()
+                val upscaled = try {
+                    gpuSemaphore.withPermit {
+                        withContext(gpuDispatcher) {
+                            currentCoroutineContext().ensureActive()
+                            RealEsrganNative.upscaleBitmap(decoded, safeScale)
+                        }
+                    }
+                } finally {
+                    if (!decoded.isRecycled) decoded.recycle()
+                }
+                if (upscaled != null) {
+                    val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(1L)
+                    RealEsrganNative.recordRunTelemetry(
+                        RealEsrganNative.AiRunTelemetry(
+                            usedGpuAi = true,
+                            engineName = RealEsrganNative.getGpuName().ifBlank { "Vulkan GPU" },
+                            scale = safeScale,
+                            srcWidth = inW,
+                            srcHeight = inH,
+                            outWidth = upscaled.width,
+                            outHeight = upscaled.height,
+                            durationMs = elapsedMs,
+                            fallbackReason = null,
+                        ),
+                    )
+                    return try {
+                        withContext(helperDispatcher) {
+                            currentCoroutineContext().ensureActive()
+                            encodeAiBitmap(upscaled)
+                        }
+                    } finally {
+                        if (!upscaled.isRecycled) upscaled.recycle()
+                    }
+                }
             }
         }
 
+        val fallbackReason = RealEsrganNative.getLastError().ifBlank {
+            if (!hasGpu) "Vulkan GPU unavailable" else "GPU upscale returned null"
+        }
         val (fallbackW, fallbackH) = AdaptivePosterResampler.clampDimensions(
             targetWidth = srcW * safeScale,
             targetHeight = srcH * safeScale,
             maxLongEdgePx = maxLongEdgePx,
         )
+        val fallbackStartMs = SystemClock.elapsedRealtime()
         val fallbackBytes = resampleSemaphore.withPermit {
             withContext(helperDispatcher) {
                 currentCoroutineContext().ensureActive()
@@ -221,20 +261,32 @@ class PosterResampleExecutor(
             }
         } ?: return null
 
+        RealEsrganNative.recordRunTelemetry(
+            RealEsrganNative.AiRunTelemetry(
+                usedGpuAi = false,
+                engineName = "CPU Fallback",
+                scale = safeScale,
+                srcWidth = srcW,
+                srcHeight = srcH,
+                outWidth = fallbackW,
+                outHeight = fallbackH,
+                durationMs = (SystemClock.elapsedRealtime() - fallbackStartMs).coerceAtLeast(1L),
+                fallbackReason = fallbackReason,
+            ),
+        )
         return ProcessedPosterPayload(
             bytes = fallbackBytes,
             mimeType = AdaptivePosterResampler.processedMimeType(),
         )
     }
 
-    private fun runGpuUpscale(
+    private fun decodePreparedInputBitmap(
         rawBytes: ByteArray,
         srcW: Int,
         srcH: Int,
         inW: Int,
         inH: Int,
-        scale: Int,
-    ): ProcessedPosterPayload? {
+    ): Bitmap? {
         val sampleSize = AdaptivePosterResampler.computeSampleSize(srcW, srcH, inW, inH)
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
@@ -242,33 +294,28 @@ class PosterResampleExecutor(
             inMutable = false
         }
         val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
-        var preparedInput: Bitmap? = null
-        var upscaled: Bitmap? = null
-        try {
-            preparedInput = if (decoded.width > inW || decoded.height > inH) {
-                Bitmap.createScaledBitmap(decoded, inW, inH, true)
-            } else {
-                decoded
-            }
-            upscaled = RealEsrganNative.upscaleBitmap(preparedInput, scale) ?: return null
-            val hasAlpha = upscaled.hasAlpha()
-            val stream = ByteArrayOutputStream(DEFAULT_COMPRESS_BUFFER_BYTES)
-            val format = if (hasAlpha) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-            val quality = if (hasAlpha) PNG_QUALITY else JPEG_FAST_QUALITY
-            upscaled.compress(format, quality, stream)
-            val mime = if (hasAlpha) MIME_PNG else MIME_JPEG
-            return ProcessedPosterPayload(bytes = stream.toByteArray(), mimeType = mime)
-        } finally {
-            upscaled?.let { bmp ->
-                if (!bmp.isRecycled) bmp.recycle()
-            }
-            if (preparedInput != null && preparedInput !== decoded && !preparedInput.isRecycled) {
-                preparedInput.recycle()
-            }
-            if (!decoded.isRecycled) {
-                decoded.recycle()
-            }
+        if (decoded.width <= inW && decoded.height <= inH) {
+            return decoded
         }
+        return try {
+            val scaled = AdaptivePosterResampler.resampleBitmap(decoded, inW, inH)
+            scaled
+        } finally {
+            if (!decoded.isRecycled) decoded.recycle()
+        }
+    }
+
+    private fun encodeAiBitmap(upscaled: Bitmap): ProcessedPosterPayload {
+        val hasAlpha = upscaled.hasAlpha()
+        val stream = ByteArrayOutputStream(DEFAULT_COMPRESS_BUFFER_BYTES)
+        val (format, quality, mime) = when {
+            hasAlpha -> Triple(Bitmap.CompressFormat.PNG, PNG_QUALITY, MIME_PNG)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                Triple(Bitmap.CompressFormat.WEBP_LOSSY, WEBP_CRISP_QUALITY, MIME_WEBP)
+            else -> Triple(Bitmap.CompressFormat.JPEG, JPEG_HIGH_QUALITY, MIME_JPEG)
+        }
+        upscaled.compress(format, quality, stream)
+        return ProcessedPosterPayload(bytes = stream.toByteArray(), mimeType = mime)
     }
 
     private suspend fun awaitMainThreadIdleBriefly() {
@@ -298,57 +345,80 @@ class PosterResampleExecutor(
         private const val SCALE_2X = 2
         private const val SCALE_4X = 4
 
-        private const val LOW_RESOURCE_WORKERS = 1
-        private const val STANDARD_WORKERS = 2
-        private const val LOW_RESOURCE_GPU_WORKERS = 2
-        private const val STANDARD_GPU_WORKERS = 3
+        private const val LOW_RESOURCE_WORKERS = 2
+        private const val STANDARD_WORKERS = 3
+        private const val GPU_QUEUE_PERMITS = 1
         private const val MAIN_IDLE_WAIT_TIMEOUT_MS = 16L
         private const val LOW_RESOURCE_MAX_LONG_EDGE = 1440
         private const val STANDARD_MAX_LONG_EDGE = 2160
 
-        private const val MAX_OUT_SHORT_2X_LOW = 720
-        private const val MAX_OUT_SHORT_2X_HIGH = 960
-        private const val MAX_OUT_LONG_2X_LOW = 1440
-        private const val MAX_OUT_LONG_2X_HIGH = 1920
+        private const val GRID_MAX_IN_SHORT_2X = 224
+        private const val GRID_MAX_IN_LONG_2X = 336
+        private const val GRID_MAX_IN_SHORT_4X = 240
+        private const val GRID_MAX_IN_LONG_4X = 360
 
-        private const val MAX_OUT_SHORT_4X_LOW = 1080
-        private const val MAX_OUT_SHORT_4X_HIGH = 1440
-        private const val MAX_OUT_LONG_4X_LOW = 1620
-        private const val MAX_OUT_LONG_4X_HIGH = 2160
+        private const val MEDIUM_MAX_IN_SHORT_2X = 480
+        private const val MEDIUM_MAX_IN_LONG_2X = 720
+        private const val MEDIUM_MAX_IN_SHORT_4X = 360
+        private const val MEDIUM_MAX_IN_LONG_4X = 540
 
-        private const val DEFAULT_COMPRESS_BUFFER_BYTES = 65_536
-        private const val JPEG_FAST_QUALITY = 92
+        private const val FULL_MAX_IN_SHORT_2X_LOW = 640
+        private const val FULL_MAX_IN_LONG_2X_LOW = 960
+        private const val FULL_MAX_IN_SHORT_2X_HIGH = 720
+        private const val FULL_MAX_IN_LONG_2X_HIGH = 1080
+
+        private const val FULL_MAX_IN_SHORT_4X_LOW = 480
+        private const val FULL_MAX_IN_LONG_4X_LOW = 720
+        private const val FULL_MAX_IN_SHORT_4X_HIGH = 540
+        private const val FULL_MAX_IN_LONG_4X_HIGH = 810
+
+        private const val DEFAULT_COMPRESS_BUFFER_BYTES = 96 * 1024
+        private const val JPEG_HIGH_QUALITY = 97
+        private const val WEBP_CRISP_QUALITY = 96
         private const val PNG_QUALITY = 100
         private const val MIME_JPEG = "image/jpeg"
+        private const val MIME_WEBP = "image/webp"
         private const val MIME_PNG = "image/png"
 
         /**
-         * Bounds the neural network input dimensions before GPU inference so output resolution
-         * stays ultra-crisp (720p-1440p) while completing in milliseconds even on Vivo Y20.
+         * Resolves Real-ESRGAN input dimensions tailored by [surfaceTier]:
+         * - [GlobalPosterSurfaceTier.GRID]: bounds input so small grid cards finish in 1 GPU tile (~65 ms).
+         * - [GlobalPosterSurfaceTier.MEDIUM]: crisp 360p-480p input for detail headers.
+         * - [GlobalPosterSurfaceTier.FULL]: preserves full ~460x650 source detail without pre-shrinking so
+         *   2x/4x AI reconstruction produces unmistakably crisp lines when expanded fullscreen.
          */
         internal fun computeAiInputDimensions(
             srcWidth: Int,
             srcHeight: Int,
             scale: Int,
             isLowEndDevice: Boolean,
+            surfaceTier: GlobalPosterSurfaceTier = GlobalPosterSurfaceTier.FULL,
         ): Pair<Int, Int> {
             val safeW = srcWidth.coerceAtLeast(1)
             val safeH = srcHeight.coerceAtLeast(1)
             val safeScale = if (scale >= SCALE_4X) SCALE_4X else SCALE_2X
-            val maxOutShort = when {
-                safeScale == SCALE_2X && isLowEndDevice -> MAX_OUT_SHORT_2X_LOW
-                safeScale == SCALE_2X -> MAX_OUT_SHORT_2X_HIGH
-                isLowEndDevice -> MAX_OUT_SHORT_4X_LOW
-                else -> MAX_OUT_SHORT_4X_HIGH
+            val (maxInShort, maxInLong) = when (surfaceTier) {
+                GlobalPosterSurfaceTier.GRID -> if (safeScale == SCALE_2X) {
+                    GRID_MAX_IN_SHORT_2X to GRID_MAX_IN_LONG_2X
+                } else {
+                    GRID_MAX_IN_SHORT_4X to GRID_MAX_IN_LONG_4X
+                }
+                GlobalPosterSurfaceTier.MEDIUM -> if (safeScale == SCALE_2X) {
+                    MEDIUM_MAX_IN_SHORT_2X to MEDIUM_MAX_IN_LONG_2X
+                } else {
+                    MEDIUM_MAX_IN_SHORT_4X to MEDIUM_MAX_IN_LONG_4X
+                }
+                GlobalPosterSurfaceTier.FULL -> when {
+                    safeScale == SCALE_2X && isLowEndDevice ->
+                        FULL_MAX_IN_SHORT_2X_LOW to FULL_MAX_IN_LONG_2X_LOW
+                    safeScale == SCALE_2X ->
+                        FULL_MAX_IN_SHORT_2X_HIGH to FULL_MAX_IN_LONG_2X_HIGH
+                    isLowEndDevice ->
+                        FULL_MAX_IN_SHORT_4X_LOW to FULL_MAX_IN_LONG_4X_LOW
+                    else ->
+                        FULL_MAX_IN_SHORT_4X_HIGH to FULL_MAX_IN_LONG_4X_HIGH
+                }
             }
-            val maxOutLong = when {
-                safeScale == SCALE_2X && isLowEndDevice -> MAX_OUT_LONG_2X_LOW
-                safeScale == SCALE_2X -> MAX_OUT_LONG_2X_HIGH
-                isLowEndDevice -> MAX_OUT_LONG_4X_LOW
-                else -> MAX_OUT_LONG_4X_HIGH
-            }
-            val maxInShort = (maxOutShort / safeScale).coerceAtLeast(1)
-            val maxInLong = (maxOutLong / safeScale).coerceAtLeast(1)
             val srcShort = min(safeW, safeH).toFloat()
             val srcLong = max(safeW, safeH).toFloat()
             val shrink = min(1f, min(maxInShort / srcShort, maxInLong / srcLong))
