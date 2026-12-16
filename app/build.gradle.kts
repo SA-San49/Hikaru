@@ -2,7 +2,7 @@ import mihon.buildlogic.Config
 import mihon.buildlogic.getBuildTime
 import mihon.buildlogic.getCommitCount
 import mihon.buildlogic.getGitSha
-import File
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.security.MessageDigest
