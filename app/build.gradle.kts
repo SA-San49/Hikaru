@@ -28,11 +28,11 @@ if (Config.includeTelemetry && file("google-services.json").exists()) {
 
 shortcutHelper.setFilePath("./shortcuts.xml")
 
-val ncnnVersion = "20261020"
+val ncnnVersion = "20250916"
 val ncnnZipName = "ncnn-$ncnnVersion-android-vulkan"
 val ncnnCacheDir = gradle.gradleUserHomeDir.resolve("caches/ncnn-android-vulkan/$ncnnVersion")
 val ncnnRootDir = ncnnCacheDir.resolve(ncnnZipName)
-val ncnnExpectedSha256 = "6e0c5f9b397faf32b923de2ef6210af9bf375851869dceff06a8005331981086"
+val ncnnExpectedSha256 = "27e94224e63a74359e4cbf37b9ad86bdeff9d751f737ab7a32971c01ff048ee8"
 
 val ensureNcnnAndroidVulkan by tasks.registering {
     val readyMarker = ncnnRootDir.resolve(".ready")

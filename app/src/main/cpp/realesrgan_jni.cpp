@@ -227,6 +227,36 @@ void warmupSingleNet(const ncnn::Net* net) {
     }
 }
 
+int estimateGpuScore(const ncnn::GpuInfo& info) {
+    int score = 0;
+    if (info.type() == 0) {
+        score += 30;
+    }
+    if (info.support_fp16_packed() && info.support_fp16_storage()) {
+        score += 10;
+    }
+    if (info.support_fp16_arithmetic() && !info.bug_implicit_fp16_arithmetic()) {
+        score += 20;
+    }
+    if (info.max_workgroup_invocations() >= 1024) {
+        score += 10;
+    }
+    const char* name = info.device_name();
+    if (name != nullptr) {
+        const std::string devName(name);
+        if (devName.find("610") != std::string::npos ||
+            devName.find("612") != std::string::npos ||
+            devName.find("616") != std::string::npos ||
+            devName.find("618") != std::string::npos ||
+            devName.find("Adreno (TM) 5") != std::string::npos ||
+            devName.find("Mali-G5") != std::string::npos ||
+            devName.find("PowerVR") != std::string::npos) {
+            score = std::min(score, 20);
+        }
+    }
+    return score;
+}
+
 } // namespace
 
 extern "C" {
@@ -299,7 +329,7 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
         return JNI_FALSE;
     }
 
-    g_gpu_rough_score = info.rough_score();
+    g_gpu_rough_score = estimateGpuScore(info);
     g_gpu_name = info.device_name() != nullptr ? info.device_name() : "Vulkan GPU";
 
     if (!info.bug_corrupted_online_pipeline_cache()) {
@@ -315,7 +345,7 @@ Java_eu_kanade_tachiyomi_data_coil_RealEsrganNative_nativeInit(
     opt.use_fp16_packed = info.support_fp16_packed();
     opt.use_fp16_storage = info.support_fp16_storage();
     opt.use_fp16_arithmetic = info.support_fp16_arithmetic() && !info.bug_implicit_fp16_arithmetic();
-    opt.use_shader_local_memory = info.prefer_shader_local_memory();
+    opt.use_shader_local_memory = true;
     opt.use_winograd_convolution = true;
     opt.use_sgemm_convolution = true;
     opt.pipeline_cache = g_pipeline_cache;
