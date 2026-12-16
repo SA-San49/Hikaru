@@ -60,7 +60,18 @@ class SchedulePosterCacheManager private constructor(
     private var preloadJob: Job? = null
 
     @Volatile
-    private var metadata: CacheMetadata = loadMetadataFromDisk()
+    private var metadataLoaded = false
+
+    @Volatile
+    private var metadata: CacheMetadata = CacheMetadata()
+
+    private fun getMetadataLocked(): CacheMetadata {
+        if (!metadataLoaded) {
+            metadata = loadMetadataFromDisk()
+            metadataLoaded = true
+        }
+        return metadata
+    }
 
     fun readRawFile(url: String): File? {
         if (url.isBlank()) return null
