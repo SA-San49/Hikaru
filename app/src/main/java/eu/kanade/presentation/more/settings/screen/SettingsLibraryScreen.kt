@@ -17,8 +17,8 @@ import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.category.visualName
 import eu.kanade.presentation.more.settings.Preference
-import eu.kanade.presentation.more.settings.widget.PosterResolutionPreferenceWidget
-import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
+import eu.kanade.presentation.more.settings.widget.GlobalPosterQualityPreferenceWidget
+import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
 import eu.kanade.presentation.more.settings.widget.TriStateListDialog
 import eu.kanade.tachiyomi.data.library.LibraryUpdateJob
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
@@ -301,22 +301,22 @@ object SettingsLibraryScreen : SearchableSettings {
                     ),
                 ),
                 Preference.PreferenceItem.CustomPreference(
-                    title = "Global Poster Resolution",
+                    title = "Global Poster Quality",
                     content = {
-                        val globalEnabled by libraryPreferences.globalPosterResolutionEnabled().collectAsState()
-                        val globalPreset by libraryPreferences.globalPosterResolutionPreset().collectAsState()
-                        PosterResolutionPreferenceWidget(
-                            title = "Global Poster Resolution",
-                            shortDescription = "Resamples & caches posters app-wide",
+                        val globalEnabled by libraryPreferences.globalPosterQualityEnabled().collectAsState()
+                        val globalMode by libraryPreferences.globalPosterQualityMode().collectAsState()
+                        GlobalPosterQualityPreferenceWidget(
+                            title = "Global Poster Quality",
+                            shortDescription = "AI GPU upscaling (2x / 4x) app-wide",
                             enabled = globalEnabled,
-                            selectedPreset = globalPreset,
+                            selectedMode = globalMode,
                             onEnabledChange = { enabled ->
-                                libraryPreferences.globalPosterResolutionEnabled().set(enabled)
-                                GlobalPosterResolutionHolder.update(enabled, globalPreset)
+                                libraryPreferences.globalPosterQualityEnabled().set(enabled)
+                                GlobalPosterQualityHolder.update(enabled, globalMode)
                             },
-                            onPresetChange = { preset ->
-                                libraryPreferences.globalPosterResolutionPreset().set(preset)
-                                GlobalPosterResolutionHolder.update(globalEnabled, preset)
+                            onModeChange = { mode ->
+                                libraryPreferences.globalPosterQualityMode().set(mode)
+                                GlobalPosterQualityHolder.update(globalEnabled, mode)
                             },
                         )
                     },

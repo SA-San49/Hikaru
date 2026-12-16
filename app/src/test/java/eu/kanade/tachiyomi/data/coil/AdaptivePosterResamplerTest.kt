@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import tachiyomi.domain.library.model.GlobalPosterQualityMode
 import tachiyomi.domain.library.model.PosterResolutionPreset
 
 class AdaptivePosterResamplerTest {
@@ -96,17 +97,37 @@ class AdaptivePosterResamplerTest {
     }
 
     @Test
-    fun `PosterResolutionPreset resolves display buckets and portrait or panorama target dimensions`() {
-        assertEquals(PosterResolutionPreset.P720, PosterResolutionPreset.resolveForDisplay(720))
-        assertEquals(PosterResolutionPreset.P1080, PosterResolutionPreset.resolveForDisplay(1080))
-        assertEquals(PosterResolutionPreset.P1440, PosterResolutionPreset.resolveForDisplay(1440))
-        assertEquals(PosterResolutionPreset.P2160, PosterResolutionPreset.resolveForDisplay(2160))
+    fun `resolveCardTargetDimensions matches per-card size without cramping display resolution`() {
+        assertEquals(154 to 220, PosterResolutionPreset.AUTO.resolveCardTargetDimensions(154, 220, 1080))
+        assertEquals(39 to 55, PosterResolutionPreset.AUTO.resolveCardTargetDimensions(39, 55, 1080))
+        assertEquals(277 to 396, PosterResolutionPreset.AUTO.resolveCardTargetDimensions(277, 396, 1080))
 
-        assertEquals(240 to 360, PosterResolutionPreset.P360.resolveTargetDimensions(1080, 2f / 3f))
-        assertEquals(720 to 1080, PosterResolutionPreset.AUTO.resolveTargetDimensions(1080, 2f / 3f))
-        assertEquals(1440 to 2160, PosterResolutionPreset.P2160.resolveTargetDimensions(1080, 2f / 3f))
-        assertEquals(1080 to 720, PosterResolutionPreset.P1080.resolveTargetDimensions(1080, 3f / 2f))
-        assertEquals("Auto (1080p)", PosterResolutionPreset.AUTO.summaryLabel(1080))
+        // Even 4K preset on a 1080p display clamps around card dimensions instead of cramping 2160px
+        val (k4W, k4H) = PosterResolutionPreset.P2160.resolveCardTargetDimensions(154, 220, 1080)
+        assertTrue(k4W in 180..220, "Expected lightly supersampled width near card, got $k4W")
+        assertTrue(k4H in 260..310, "Expected lightly supersampled height near card, got $k4H")
+
+        // 720p on a 1080p screen scales proportionally below 1.0x
+        val (p720W, p720H) = PosterResolutionPreset.P720.resolveCardTargetDimensions(154, 220, 1080)
+        assertTrue(p720W in 95..110)
+        assertTrue(p720H in 140..155)
+    }
+
+    @Test
+    fun `GlobalPosterQualityMode resolves optimal 2x and 4x scales for low-end vs flagship GPUs`() {
+        assertEquals(2, GlobalPosterQualityMode.AUTO.resolveScale(isLargeSurface = false, isLowEndGpu = true))
+        assertEquals(4, GlobalPosterQualityMode.AUTO.resolveScale(isLargeSurface = true, isLowEndGpu = true))
+        assertEquals(4, GlobalPosterQualityMode.AUTO.resolveScale(isLargeSurface = false, isLowEndGpu = false))
+        assertEquals(2, GlobalPosterQualityMode.X2.resolveScale(isLargeSurface = true, isLowEndGpu = false))
+        assertEquals(4, GlobalPosterQualityMode.X4.resolveScale(isLargeSurface = false, isLowEndGpu = true))
+    }
+
+    @Test
+    fun `computeAiInputDimensions preserves low-res covers and caps large covers cleanly`() {
+        assertEquals(220 to 330, PosterResampleExecutor.computeAiInputDimensions(220, 330, 2, isLowEndDevice = true))
+        assertEquals(360 to 540, PosterResampleExecutor.computeAiInputDimensions(720, 1080, 2, isLowEndDevice = true))
+        assertEquals(270 to 405, PosterResampleExecutor.computeAiInputDimensions(720, 1080, 4, isLowEndDevice = true))
+        assertEquals(360 to 540, PosterResampleExecutor.computeAiInputDimensions(720, 1080, 4, isLowEndDevice = false))
     }
 
     @Test
@@ -124,9 +145,13 @@ class AdaptivePosterResamplerTest {
     }
 
     @Test
-    fun `AdaptivePosterRequest generates distinct cache keys per resolution preset`() {
-        val low = AdaptivePosterRequest("https://example.com/a.jpg", 240, 360, PosterResolutionPreset.P360.name)
-        val high = AdaptivePosterRequest("https://example.com/a.jpg", 720, 1080, PosterResolutionPreset.P1080.name)
-        assertNotEquals(low.processedCacheKey(), high.processedCacheKey())
+    fun `AdaptivePosterRequest generates distinct cache keys per preset and AI scale`() {
+        val low = AdaptivePosterRequest("https://example.com/a.jpg", 103, 147, PosterResolutionPreset.P720.name)
+        val auto = AdaptivePosterRequest("https://example.com/a.jpg", 154, 220, PosterResolutionPreset.AUTO.name)
+        val ai2x = AdaptivePosterRequest("https://example.com/a.jpg", 0, 0, "X2", aiScale = 2)
+        val ai4x = AdaptivePosterRequest("https://example.com/a.jpg", 0, 0, "X4", aiScale = 4)
+        assertNotEquals(low.processedCacheKey(), auto.processedCacheKey())
+        assertNotEquals(ai2x.processedCacheKey(), ai4x.processedCacheKey())
+        assertNotEquals(auto.processedCacheKey(), ai2x.processedCacheKey())
     }
 }

@@ -65,10 +65,9 @@ import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import androidx.compose.ui.graphics.FilterQuality
 import coil3.request.ImageRequest
-import coil3.size.Precision
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
-import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
-import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
+import coil3.size.Size
+import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
 import coil3.request.crossfade
 import eu.kanade.tachiyomi.animesource.model.Credit
 import kotlinx.coroutines.delay
@@ -292,27 +291,26 @@ private fun CreditPageContent(
                 shape = CircleShape,
             )
 
-        val globalPosterState by GlobalPosterResolutionHolder.state.collectAsState()
-        val displayShortEdgePx = remember(ctx) { ctx.displayShortEdgePx() }
+        val globalPosterState by GlobalPosterQualityHolder.state.collectAsState()
         val profileUrl = credit.image_url
         if (!profileUrl.isNullOrBlank()) {
-            val profileModel = remember(profileUrl, globalPosterState, displayShortEdgePx, ctx) {
+            val profileModel = remember(profileUrl, globalPosterState, ctx) {
                 if (globalPosterState.enabled) {
-                    val (targetW, targetH) = globalPosterState.preset.resolveTargetDimensions(
-                        displayShortEdgePx = displayShortEdgePx,
-                        aspectRatio = 1f,
+                    val aiScale = GlobalPosterQualityHolder.resolveScale(
+                        mode = globalPosterState.mode,
+                        isLargeSurface = true,
                     )
                     ImageRequest.Builder(ctx)
                         .data(
                             AdaptivePosterRequest(
                                 url = profileUrl,
-                                targetWidthPx = targetW,
-                                targetHeightPx = targetH,
-                                presetKey = globalPosterState.preset.name,
+                                targetWidthPx = 0,
+                                targetHeightPx = 0,
+                                presetKey = globalPosterState.mode.name,
+                                aiScale = aiScale,
                             ),
                         )
-                        .size(targetW, targetH)
-                        .precision(Precision.EXACT)
+                        .size(Size.ORIGINAL)
                         .crossfade(true)
                         .build()
                 } else {
@@ -325,7 +323,7 @@ private fun CreditPageContent(
             AsyncImage(
                 model = profileModel,
                 contentDescription = credit.name,
-                filterQuality = if (globalPosterState.enabled) FilterQuality.High else FilterQuality.Low,
+                filterQuality = if (globalPosterState.enabled) FilterQuality.Medium else FilterQuality.Low,
                 modifier = imageModifier,
             )
         } else {

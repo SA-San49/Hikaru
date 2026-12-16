@@ -99,10 +99,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
-import coil3.size.Precision
-import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
-import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
-import eu.kanade.tachiyomi.data.coil.globalPosterResolution
+import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
+import eu.kanade.tachiyomi.data.coil.globalPosterQuality
 import coil3.request.crossfade
 import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.model.markdownAnnotatorConfig
@@ -176,27 +174,24 @@ fun AnimeInfoBox(
         val context = LocalContext.current
         val uiPreferences = remember { Injekt.get<eu.kanade.domain.ui.UiPreferences>() }
         val animatedTransitions by uiPreferences.animatedTransitions().collectAsState()
-        val globalPosterState by GlobalPosterResolutionHolder.state.collectAsState()
-        val displayShortEdgePx = remember(context) { context.displayShortEdgePx() }
+        val globalPosterState by GlobalPosterQualityHolder.state.collectAsState()
         val backdropImageRequest = remember(
             anime.id,
             anime.thumbnailUrl,
             anime.coverLastModified,
             animatedTransitions,
             globalPosterState,
-            displayShortEdgePx,
         ) {
             ImageRequest.Builder(context)
                 .data(anime.asAnimeCover())
                 .apply {
                     if (globalPosterState.enabled) {
-                        val (targetW, targetH) = globalPosterState.preset.resolveTargetDimensions(
-                            displayShortEdgePx = displayShortEdgePx,
-                            aspectRatio = BACKDROP_ASPECT_RATIO,
+                        val aiScale = GlobalPosterQualityHolder.resolveScale(
+                            mode = globalPosterState.mode,
+                            isLargeSurface = true,
                         )
-                        size(targetW, targetH)
-                        precision(Precision.EXACT)
-                        globalPosterResolution(globalPosterState.preset, targetW, targetH)
+                        size(coil3.size.Size.ORIGINAL)
+                        globalPosterQuality(globalPosterState.mode, aiScale, 0, 0)
                     }
                 }
                 .crossfade(animatedTransitions)
@@ -206,7 +201,7 @@ fun AnimeInfoBox(
             model = backdropImageRequest,
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            filterQuality = if (globalPosterState.enabled) FilterQuality.High else FilterQuality.Low,
+            filterQuality = if (globalPosterState.enabled) FilterQuality.Medium else FilterQuality.Low,
             modifier = Modifier
                 .matchParentSize()
                 .clipToBounds()

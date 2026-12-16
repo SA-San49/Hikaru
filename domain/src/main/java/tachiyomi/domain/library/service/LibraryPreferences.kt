@@ -4,7 +4,7 @@ import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.core.common.preference.getEnum
-import tachiyomi.domain.library.model.PosterResolutionPreset
+import tachiyomi.domain.library.model.GlobalPosterQualityMode
 import tachiyomi.domain.anime.model.Anime
 import tachiyomi.domain.library.model.GroupLibraryMode
 import tachiyomi.domain.library.model.LibraryDisplayMode
@@ -160,11 +160,11 @@ class LibraryPreferences(
 
     fun showEpisodeThumbnail() = preferenceStore.getBoolean("display_episode_thumbnail", true)
 
-    fun globalPosterResolutionEnabled() = preferenceStore.getBoolean("global_poster_resolution_enabled", false)
+    fun globalPosterQualityEnabled() = preferenceStore.getBoolean("global_poster_resolution_enabled", false)
 
-    fun globalPosterResolutionPreset() = preferenceStore.getEnum(
-        "global_poster_resolution_preset",
-        PosterResolutionPreset.AUTO,
+    fun globalPosterQualityMode() = preferenceStore.getEnum(
+        "global_poster_quality_mode",
+        GlobalPosterQualityMode.AUTO,
     )
 
     fun newShowUpdatesCount() = preferenceStore.getBoolean("library_show_updates_count", true)

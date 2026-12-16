@@ -41,9 +41,9 @@ import java.io.IOException
  *
  * Uses [Anime.thumbnailUrl] if no custom cover is set by the user. Disk caching for library
  * items is handled by [CoverCache], otherwise by Coil's [DiskCache]. When Global Poster
- * Resolution is enabled via [GlobalPosterResolutionExtras], resamples the original cover on
- * [resampleExecutor] and caches the processed variant under a preset-scoped Coil DiskCache key
- * without modifying the original [CoverCache] file.
+ * Quality is enabled via [GlobalPosterQualityExtras], upscales the original cover via
+ * Real-ESRGAN NCNN Vulkan GPU on [PosterResampleExecutor] and caches the processed variant under
+ * a quality-scoped Coil DiskCache key without modifying the original [CoverCache] file.
  *
  * Available request parameter:
  * - [USE_CUSTOM_COVER_KEY]: Use custom cover if set by user, default is true
@@ -70,20 +70,18 @@ class AnimeCoverFetcher(
      * Called each time a cover is displayed.
      */
     override suspend fun fetch(): FetchResult {
-        val globalEnabled = options.extras.getOrDefault(GlobalPosterResolutionExtras.ENABLED_KEY)
-        val targetWidth = options.extras.getOrDefault(GlobalPosterResolutionExtras.TARGET_WIDTH_KEY)
-        val targetHeight = options.extras.getOrDefault(GlobalPosterResolutionExtras.TARGET_HEIGHT_KEY)
+        val globalEnabled = options.extras.getOrDefault(GlobalPosterQualityExtras.ENABLED_KEY)
+        val aiScale = options.extras.getOrDefault(GlobalPosterQualityExtras.SCALE_KEY)
         val executor = PosterResampleExecutor.shared
-        if (globalEnabled && executor != null && targetWidth > 0 && targetHeight > 0) {
-            return fetchWithGlobalResolution(executor, targetWidth, targetHeight)
+        if (globalEnabled && executor != null) {
+            return fetchWithGlobalQuality(executor, aiScale)
         }
         return fetchOriginal()
     }
 
-    private suspend fun fetchWithGlobalResolution(
+    private suspend fun fetchWithGlobalQuality(
         executor: PosterResampleExecutor,
-        targetWidth: Int,
-        targetHeight: Int,
+        aiScale: Int,
     ): FetchResult {
         val processedKey = "$PROCESSED_KEY_PREFIX:$diskCacheKey"
         return executor.runDeduplicated(
@@ -92,7 +90,7 @@ class AnimeCoverFetcher(
                 readProcessedSnapshot(processedKey)?.let { snapshot ->
                     SourceFetchResult(
                         source = snapshot.toImageSource(processedKey),
-                        mimeType = AdaptivePosterResampler.processedMimeType(),
+                        mimeType = IMAGE_MIME_WILDCARD,
                         dataSource = DataSource.DISK,
                     )
                 }
@@ -102,12 +100,11 @@ class AnimeCoverFetcher(
                 val rawBytes = original.source.use { imageSource ->
                     imageSource.source().readByteArray()
                 }
-                val processedBytes = executor.resampleBytes(
+                val processed = executor.upscalePosterWithAi(
                     rawBytes = rawBytes,
-                    targetWidthPx = targetWidth,
-                    targetHeightPx = targetHeight,
+                    scale = aiScale,
                 )
-                if (processedBytes == null) {
+                if (processed == null) {
                     return@runDeduplicated SourceFetchResult(
                         source = ImageSource(
                             source = Buffer().write(rawBytes),
@@ -118,23 +115,23 @@ class AnimeCoverFetcher(
                     )
                 }
                 val cachedSnapshot = if (options.diskCachePolicy.writeEnabled) {
-                    writeProcessedSnapshot(processedKey, processedBytes)
+                    writeProcessedSnapshot(processedKey, processed.bytes)
                 } else {
                     null
                 }
                 if (cachedSnapshot != null) {
                     SourceFetchResult(
                         source = cachedSnapshot.toImageSource(processedKey),
-                        mimeType = AdaptivePosterResampler.processedMimeType(),
+                        mimeType = processed.mimeType,
                         dataSource = original.dataSource,
                     )
                 } else {
                     SourceFetchResult(
                         source = ImageSource(
-                            source = Buffer().write(processedBytes),
+                            source = Buffer().write(processed.bytes),
                             fileSystem = FileSystem.SYSTEM,
                         ),
-                        mimeType = AdaptivePosterResampler.processedMimeType(),
+                        mimeType = processed.mimeType,
                         dataSource = original.dataSource,
                     )
                 }
@@ -448,7 +445,8 @@ class AnimeCoverFetcher(
         private val CACHE_CONTROL_NO_NETWORK_NO_CACHE = CacheControl.Builder().noCache().onlyIfCached().build()
 
         private const val HTTP_NOT_MODIFIED = 304
-        private const val GLOBAL_KEY_DELIMITER = ";gpr="
-        private const val PROCESSED_KEY_PREFIX = "global_poster_v2"
+        private const val GLOBAL_KEY_DELIMITER = ";gpq="
+        private const val PROCESSED_KEY_PREFIX = "global_quality_v1"
+        private const val IMAGE_MIME_WILDCARD = "image/*"
     }
 }

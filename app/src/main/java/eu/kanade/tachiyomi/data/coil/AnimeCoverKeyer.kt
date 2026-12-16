@@ -11,12 +11,10 @@ import uy.kohesive.injekt.api.get
 import tachiyomi.domain.anime.model.Anime as DomainAnime
 
 private fun globalPosterKeySuffix(options: Options): String {
-    if (!options.extras.getOrDefault(GlobalPosterResolutionExtras.ENABLED_KEY)) return ""
-    val preset = options.extras.getOrDefault(GlobalPosterResolutionExtras.PRESET_KEY)
-    val w = options.extras.getOrDefault(GlobalPosterResolutionExtras.TARGET_WIDTH_KEY)
-    val h = options.extras.getOrDefault(GlobalPosterResolutionExtras.TARGET_HEIGHT_KEY)
-    if (w <= 0 || h <= 0) return ""
-    return ";gpr=$preset:${w}x$h"
+    if (!options.extras.getOrDefault(GlobalPosterQualityExtras.ENABLED_KEY)) return ""
+    val mode = options.extras.getOrDefault(GlobalPosterQualityExtras.MODE_KEY)
+    val scale = options.extras.getOrDefault(GlobalPosterQualityExtras.SCALE_KEY)
+    return ";gpq=$mode:${scale}x"
 }
 
 class AnimeKeyer : Keyer<DomainAnime> {

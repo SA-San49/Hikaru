@@ -41,10 +41,8 @@ import coil3.asDrawable
 import coil3.imageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
-import coil3.size.Precision
-import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
-import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
-import eu.kanade.tachiyomi.data.coil.globalPosterResolution
+import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
+import eu.kanade.tachiyomi.data.coil.globalPosterQuality
 import coil3.size.Size
 import eu.kanade.presentation.anime.EditCoverAction
 import eu.kanade.presentation.components.AppBar
@@ -169,20 +167,17 @@ fun AnimeCoverDialog(
                         }
                     },
                     update = { view ->
-                        val globalPosterState = GlobalPosterResolutionHolder.state.value
+                        val globalPosterState = GlobalPosterQualityHolder.state.value
                         val request = ImageRequest.Builder(view.context)
                             .data(anime)
+                            .size(Size.ORIGINAL)
                             .apply {
                                 if (globalPosterState.enabled) {
-                                    val (targetW, targetH) = globalPosterState.preset.resolveTargetDimensions(
-                                        displayShortEdgePx = view.context.displayShortEdgePx(),
-                                        aspectRatio = AnimeCover.Book.ratio,
+                                    val aiScale = GlobalPosterQualityHolder.resolveScale(
+                                        mode = globalPosterState.mode,
+                                        isLargeSurface = true,
                                     )
-                                    size(targetW, targetH)
-                                    precision(Precision.EXACT)
-                                    globalPosterResolution(globalPosterState.preset, targetW, targetH)
-                                } else {
-                                    size(Size.ORIGINAL)
+                                    globalPosterQuality(globalPosterState.mode, aiScale, 0, 0)
                                 }
                             }
                             .memoryCachePolicy(CachePolicy.DISABLED)

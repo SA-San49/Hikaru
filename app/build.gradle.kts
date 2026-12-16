@@ -2,7 +2,11 @@ import mihon.buildlogic.Config
 import mihon.buildlogic.getBuildTime
 import mihon.buildlogic.getCommitCount
 import mihon.buildlogic.getGitSha
+import java.net.HttpURLConnection
+import java.net.URI
+import java.security.MessageDigest
 import java.util.Properties
+import java.util.zip.ZipInputStream
 
 plugins {
     id("mihon.android.application")
@@ -22,6 +26,101 @@ if (Config.includeTelemetry && file("google-services.json").exists()) {
 }
 
 shortcutHelper.setFilePath("./shortcuts.xml")
+
+val ncnnVersion = "20261020"
+val ncnnZipName = "ncnn-$ncnnVersion-android-vulkan"
+val ncnnCacheDir = gradle.gradleUserHomeDir.resolve("caches/ncnn-android-vulkan/$ncnnVersion")
+val ncnnRootDir = ncnnCacheDir.resolve(ncnnZipName)
+val ncnnExpectedSha256 = "6e0c5f9b397faf32b923de2ef6210af9bf375851869dceff06a8005331981086"
+
+val ensureNcnnAndroidVulkan by tasks.registering {
+    val readyMarker = ncnnRootDir.resolve(".ready")
+    outputs.file(readyMarker)
+    doLast {
+        if (readyMarker.exists() && ncnnRootDir.resolve("arm64-v8a/lib/libncnn.a").exists()) {
+            return@doLast
+        }
+        ncnnCacheDir.mkdirs()
+        val zipFile = ncnnCacheDir.resolve("$ncnnZipName.zip")
+        val downloadUrl = "https://github.com/Tencent/ncnn/releases/download/$ncnnVersion/$ncnnZipName.zip"
+
+        fun sha256(file: java.io.File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(8192)
+                var read = input.read(buf)
+                while (read != -1) {
+                    digest.update(buf, 0, read)
+                    read = input.read(buf)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        if (!zipFile.exists() || !sha256(zipFile).equals(ncnnExpectedSha256, ignoreCase = true)) {
+            logger.lifecycle("Downloading $downloadUrl...")
+            var currentUrl = downloadUrl
+            var connection: HttpURLConnection
+            var redirects = 0
+            while (true) {
+                connection = (URI(currentUrl).toURL().openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 30_000
+                    readTimeout = 120_000
+                    setRequestProperty("User-Agent", "Hikaru-Gradle-Build")
+                }
+                val code = connection.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val location = connection.getHeaderField("Location")
+                        ?: error("Redirect without Location header for $currentUrl")
+                    connection.disconnect()
+                    currentUrl = URI(currentUrl).resolve(location).toString()
+                    redirects++
+                    require(redirects <= 10) { "Too many redirects downloading ncnn" }
+                } else {
+                    break
+                }
+            }
+            if (connection.responseCode !in 200..299) {
+                val errCode = connection.responseCode
+                connection.disconnect()
+                error("Failed to download ncnn archive: HTTP $errCode")
+            }
+            val tmpZip = ncnnCacheDir.resolve("$ncnnZipName.zip.part")
+            connection.inputStream.use { input ->
+                tmpZip.outputStream().use { output -> input.copyTo(output) }
+            }
+            connection.disconnect()
+            val actualHash = sha256(tmpZip)
+            check(actualHash.equals(ncnnExpectedSha256, ignoreCase = true)) {
+                tmpZip.delete()
+                "ncnn checksum mismatch: expected $ncnnExpectedSha256, got $actualHash"
+            }
+            tmpZip.renameTo(zipFile)
+        }
+
+        ncnnRootDir.deleteRecursively()
+        val canonicalBase = ncnnCacheDir.canonicalPath + java.io.File.separator
+        ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val outFile = ncnnCacheDir.resolve(entry.name)
+                check(outFile.canonicalPath.startsWith(canonicalBase)) {
+                    "Blocked unsafe zip entry: ${entry.name}"
+                }
+                if (entry.isDirectory) {
+                    outFile.mkdirs()
+                } else {
+                    outFile.parentFile?.mkdirs()
+                    outFile.outputStream().use { out -> zis.copyTo(out) }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        readyMarker.writeText("ok\n")
+    }
+}
 
 android {
     namespace = "eu.kanade.tachiyomi"
@@ -107,6 +206,15 @@ android {
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        externalNativeBuild {
+            cmake {
+                arguments(
+                    "-DNCNN_ROOT_DIR=${ncnnRootDir.absolutePath}",
+                    "-DANDROID_STL=c++_shared",
+                )
+            }
+        }
     }
 
     buildTypes {
@@ -253,6 +361,16 @@ android {
         shaders = false
     }
 
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
+
+    androidResources {
+        noCompress += listOf("bin", "param")
+    }
+
     lint {
         abortOnError = false
         checkReleaseBuilds = false
@@ -265,6 +383,12 @@ android {
                 output?.versionNameOverride = "r-${getCommitCount()}"
             }
         }
+    }
+}
+
+tasks.configureEach {
+    if (name.contains("CMake", ignoreCase = true) || name.startsWith("externalNativeBuild")) {
+        dependsOn(ensureNcnnAndroidVulkan)
     }
 }
 

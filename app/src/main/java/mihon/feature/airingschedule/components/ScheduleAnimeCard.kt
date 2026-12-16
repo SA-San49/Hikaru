@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -65,7 +66,6 @@ private const val BASE_POSTER_CORNER_DP = 10f
 private const val MIN_POSTER_CORNER_DP = 4f
 private const val MAX_POSTER_CORNER_DP = 14f
 private const val PERCENT_DIVISOR = 100f
-private const val SCHEDULE_POSTER_ASPECT_RATIO = BASE_POSTER_WIDTH_DP / BASE_POSTER_HEIGHT_DP
 private const val PLACEHOLDER_ICON_RATIO = 0.42f
 private const val MIN_PLACEHOLDER_ICON_DP = 10f
 private const val MAX_PLACEHOLDER_ICON_DP = 36f
@@ -185,10 +185,13 @@ private fun ScheduleAnimeCover(
     posterOptions: SchedulePosterOptions,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val displayShortEdgePx = remember(context) { context.displayShortEdgePx() }
     val clampedScale = SchedulePreferences.clampPosterCardScalePercent(posterOptions.cardScalePercent)
     val scaleFactor = clampedScale / PERCENT_DIVISOR
     val (posterWidthDp, posterHeightDp) = schedulePosterDimensionsDp(clampedScale)
+    val cardWidthPx = with(density) { posterWidthDp.roundToPx() }.coerceAtLeast(1)
+    val cardHeightPx = with(density) { posterHeightDp.roundToPx() }.coerceAtLeast(1)
     val cornerRadius = (BASE_POSTER_CORNER_DP * scaleFactor)
         .coerceIn(MIN_POSTER_CORNER_DP, MAX_POSTER_CORNER_DP)
         .dp
@@ -198,13 +201,16 @@ private fun ScheduleAnimeCover(
         coverUrl,
         posterOptions.adaptiveResolution,
         posterOptions.resolutionPreset,
+        cardWidthPx,
+        cardHeightPx,
         displayShortEdgePx,
         context,
     ) {
         if (!coverUrl.isNullOrBlank() && posterOptions.adaptiveResolution) {
-            val (targetWidthPx, targetHeightPx) = posterOptions.resolutionPreset.resolveTargetDimensions(
+            val (targetWidthPx, targetHeightPx) = posterOptions.resolutionPreset.resolveCardTargetDimensions(
+                cardWidthPx = cardWidthPx,
+                cardHeightPx = cardHeightPx,
                 displayShortEdgePx = displayShortEdgePx,
-                aspectRatio = SCHEDULE_POSTER_ASPECT_RATIO,
             )
             ImageRequest.Builder(context)
                 .data(
@@ -252,7 +258,7 @@ private fun ScheduleAnimeCover(
                     model = imageModel,
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
-                    filterQuality = if (posterOptions.adaptiveResolution) FilterQuality.High else FilterQuality.Low,
+                    filterQuality = if (posterOptions.adaptiveResolution) FilterQuality.Medium else FilterQuality.Low,
                     modifier = Modifier.matchParentSize(),
                 )
             }

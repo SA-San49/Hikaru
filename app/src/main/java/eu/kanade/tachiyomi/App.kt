@@ -48,7 +48,7 @@ import eu.kanade.tachiyomi.crash.CrashActivity
 import eu.kanade.tachiyomi.crash.GlobalExceptionHandler
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterFetcher
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterKeyer
-import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
+import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
 import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
 import eu.kanade.tachiyomi.data.coil.AnimeCoverFetcher
 import eu.kanade.tachiyomi.data.coil.AnimeCoverKeyer
@@ -133,7 +133,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         Injekt.importModule(SYPreferenceModule(this))
         Injekt.importModule(SYDomainModule())
         Injekt.importModule(KMKDomainModule())
-        GlobalPosterResolutionHolder.init(Injekt.get<LibraryPreferences>())
+        GlobalPosterQualityHolder.init(Injekt.get<LibraryPreferences>())
 
         setupExhLogging()
         LogcatLogger.install(XLogLogcatLogger())
@@ -289,8 +289,14 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             val processorCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
             val isLowCoreDevice = processorCount <= 2
             val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().client }
-            val posterResampleExecutor = PosterResampleExecutor(isLowRamDevice || isLowCoreDevice).also {
+            val posterResampleExecutor = PosterResampleExecutor(
+                isLowResourceDevice = isLowRamDevice || isLowCoreDevice,
+                appContext = this@App,
+            ).also {
                 PosterResampleExecutor.shared = it
+                if (GlobalPosterQualityHolder.state.value.enabled) {
+                    it.warmupGpuAsync()
+                }
             }
             components {
                 add(AdaptivePosterFetcher.Factory(callFactoryLazy, posterResampleExecutor))

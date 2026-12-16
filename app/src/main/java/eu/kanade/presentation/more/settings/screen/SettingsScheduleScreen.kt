@@ -294,7 +294,7 @@ object SettingsScheduleScreen : SearchableSettings {
                             val adaptivePreset by schedulePreferences.adaptivePosterResolutionPreset().collectAsState()
                             PosterResolutionPreferenceWidget(
                                 title = "Adaptive Poster Resolution",
-                                shortDescription = "Resamples & caches schedule posters",
+                                shortDescription = "Matches resolution per schedule card",
                                 enabled = adaptiveEnabled,
                                 selectedPreset = adaptivePreset,
                                 onEnabledChange = { schedulePreferences.adaptivePosterResolution().set(it) },

@@ -19,10 +19,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import coil3.request.ImageRequest
-import coil3.size.Precision
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterRequest
-import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
-import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
+import coil3.size.Size
+import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -141,26 +140,25 @@ private fun RelationBanner(
     ) {
         // Background Image
         val context = LocalContext.current
-        val globalPosterState by GlobalPosterResolutionHolder.state.collectAsState()
-        val displayShortEdgePx = remember(context) { context.displayShortEdgePx() }
+        val globalPosterState by GlobalPosterQualityHolder.state.collectAsState()
         val coverUrl = edge.node.coverImage?.large
-        val coverModel = remember(coverUrl, globalPosterState, displayShortEdgePx, context) {
+        val coverModel = remember(coverUrl, globalPosterState, context) {
             if (!coverUrl.isNullOrBlank() && globalPosterState.enabled) {
-                val (targetW, targetH) = globalPosterState.preset.resolveTargetDimensions(
-                    displayShortEdgePx = displayShortEdgePx,
-                    aspectRatio = AnimeCover.Book.ratio,
+                val aiScale = GlobalPosterQualityHolder.resolveScale(
+                    mode = globalPosterState.mode,
+                    isLargeSurface = false,
                 )
                 ImageRequest.Builder(context)
                     .data(
                         AdaptivePosterRequest(
                             url = coverUrl,
-                            targetWidthPx = targetW,
-                            targetHeightPx = targetH,
-                            presetKey = globalPosterState.preset.name,
+                            targetWidthPx = 0,
+                            targetHeightPx = 0,
+                            presetKey = globalPosterState.mode.name,
+                            aiScale = aiScale,
                         ),
                     )
-                    .size(targetW, targetH)
-                    .precision(Precision.EXACT)
+                    .size(Size.ORIGINAL)
                     .build()
             } else {
                 coverUrl
@@ -170,7 +168,7 @@ private fun RelationBanner(
             model = coverModel,
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            filterQuality = if (globalPosterState.enabled) FilterQuality.High else FilterQuality.Low,
+            filterQuality = if (globalPosterState.enabled) FilterQuality.Medium else FilterQuality.Low,
             modifier = Modifier.fillMaxSize(),
         )
 

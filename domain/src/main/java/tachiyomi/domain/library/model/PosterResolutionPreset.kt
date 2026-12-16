@@ -8,12 +8,16 @@ private const val PRESET_HEIGHT_720 = 720
 private const val PRESET_HEIGHT_1080 = 1080
 private const val PRESET_HEIGHT_1440 = 1440
 private const val PRESET_HEIGHT_2160 = 2160
+
 private const val DISPLAY_BUCKET_360 = 400
 private const val DISPLAY_BUCKET_480 = 540
 private const val DISPLAY_BUCKET_720 = 800
 private const val DISPLAY_BUCKET_1080 = 1200
 private const val DISPLAY_BUCKET_1440 = 1600
+
 private const val DEFAULT_POSTER_RATIO = 2f / 3f
+private const val MIN_CARD_SCALE_MULTIPLIER = 0.45f
+private const val MAX_CARD_SCALE_MULTIPLIER = 1.35f
 
 enum class PosterResolutionPreset(
     val targetLongEdgePx: Int?,
@@ -39,6 +43,30 @@ enum class PosterResolutionPreset(
         } else {
             shortLabel
         }
+    }
+
+    /**
+     * Resolves target pixel dimensions tailored strictly to an individual card's on-screen pixel
+     * footprint ([cardWidthPx] x [cardHeightPx]) so small cards are never overloaded with full
+     * display-sized posters while adapting cleanly to card scaling.
+     */
+    fun resolveCardTargetDimensions(
+        cardWidthPx: Int,
+        cardHeightPx: Int,
+        displayShortEdgePx: Int,
+    ): Pair<Int, Int> {
+        val safeCardW = cardWidthPx.coerceAtLeast(1)
+        val safeCardH = cardHeightPx.coerceAtLeast(1)
+        if (this == AUTO) {
+            return safeCardW to safeCardH
+        }
+        val safeDisplay = displayShortEdgePx.coerceAtLeast(HEIGHT_360)
+        val presetLongEdge = targetLongEdgePx ?: safeDisplay
+        val relativeScale = (presetLongEdge.toFloat() / safeDisplay.toFloat())
+            .coerceIn(MIN_CARD_SCALE_MULTIPLIER, MAX_CARD_SCALE_MULTIPLIER)
+        val targetW = (safeCardW * relativeScale).roundToInt().coerceAtLeast(1)
+        val targetH = (safeCardH * relativeScale).roundToInt().coerceAtLeast(1)
+        return targetW to targetH
     }
 
     fun resolveTargetDimensions(

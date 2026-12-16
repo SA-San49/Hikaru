@@ -17,10 +17,9 @@ import okio.FileSystem
 import java.io.IOException
 
 /**
- * Fetches direct-URL posters (Schedule, Prequel/Sequel, Cast, etc.), resamples them with
- * [AdaptivePosterResampler] via [PosterResampleExecutor] to the requested target resolution,
- * and caches the processed poster in Coil's disk cache under a preset-scoped key without
- * destroying the original source cache entry.
+ * Fetches direct-URL posters (Schedule, Prequel/Sequel, Cast, Credit dialogs), processes them
+ * either via Schedule per-card Lanczos-3 resampling or Real-ESRGAN Vulkan GPU upscaling when
+ * [AdaptivePosterRequest.aiScale] is set, and caches the result in Coil's disk cache.
  */
 class AdaptivePosterFetcher(
     private val data: AdaptivePosterRequest,
@@ -39,7 +38,7 @@ class AdaptivePosterFetcher(
                 readProcessedDiskSnapshot()?.let { snapshot ->
                     SourceFetchResult(
                         source = snapshot.toImageSource(processedKey),
-                        mimeType = AdaptivePosterResampler.processedMimeType(),
+                        mimeType = IMAGE_MIME_WILDCARD,
                         dataSource = DataSource.DISK,
                     )
                 }
@@ -50,12 +49,25 @@ class AdaptivePosterFetcher(
 
     private suspend fun fetchAndProcess(): FetchResult {
         val rawResult = loadRawSourceBytes()
-        val processedBytes = executor.resampleBytes(
-            rawBytes = rawResult.bytes,
-            targetWidthPx = data.targetWidthPx,
-            targetHeightPx = data.targetHeightPx,
-        )
-        if (processedBytes == null) {
+        val processed = if (data.aiScale != null) {
+            executor.upscalePosterWithAi(
+                rawBytes = rawResult.bytes,
+                scale = data.aiScale,
+            )
+        } else {
+            executor.resampleBytes(
+                rawBytes = rawResult.bytes,
+                targetWidthPx = data.targetWidthPx,
+                targetHeightPx = data.targetHeightPx,
+            )?.let { bytes ->
+                PosterResampleExecutor.ProcessedPosterPayload(
+                    bytes = bytes,
+                    mimeType = AdaptivePosterResampler.processedMimeType(),
+                )
+            }
+        }
+
+        if (processed == null) {
             return SourceFetchResult(
                 source = ImageSource(
                     source = Buffer().write(rawResult.bytes),
@@ -67,23 +79,24 @@ class AdaptivePosterFetcher(
         }
 
         val cachedSnapshot = if (options.diskCachePolicy.writeEnabled) {
-            writeProcessedSnapshot(processedBytes)
+            writeProcessedSnapshot(processed.bytes)
         } else {
             null
         }
+
         return if (cachedSnapshot != null) {
             SourceFetchResult(
                 source = cachedSnapshot.toImageSource(processedKey),
-                mimeType = AdaptivePosterResampler.processedMimeType(),
+                mimeType = processed.mimeType,
                 dataSource = rawResult.dataSource,
             )
         } else {
             SourceFetchResult(
                 source = ImageSource(
-                    source = Buffer().write(processedBytes),
+                    source = Buffer().write(processed.bytes),
                     fileSystem = FileSystem.SYSTEM,
                 ),
-                mimeType = AdaptivePosterResampler.processedMimeType(),
+                mimeType = processed.mimeType,
                 dataSource = rawResult.dataSource,
             )
         }
@@ -159,7 +172,6 @@ class AdaptivePosterFetcher(
         private val callFactoryLazy: Lazy<Call.Factory>,
         private val executor: PosterResampleExecutor,
     ) : Fetcher.Factory<AdaptivePosterRequest> {
-
         override fun create(
             data: AdaptivePosterRequest,
             options: Options,

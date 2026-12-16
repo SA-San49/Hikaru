@@ -309,3 +309,6 @@
 # ZXing QR Code generation (Telegram QR login)
 -keep class com.google.zxing.** { *; }
 -dontwarn com.google.zxing.**
+
+# Real-ESRGAN NCNN Vulkan JNI
+-keep class eu.kanade.tachiyomi.data.coil.RealEsrganNative { *; }

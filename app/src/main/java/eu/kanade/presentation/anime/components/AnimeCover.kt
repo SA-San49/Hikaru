@@ -39,9 +39,8 @@ import coil3.compose.AsyncImagePainter
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import eu.kanade.tachiyomi.R
-import eu.kanade.tachiyomi.data.coil.GlobalPosterResolutionHolder
-import eu.kanade.tachiyomi.data.coil.displayShortEdgePx
-import eu.kanade.tachiyomi.data.coil.globalPosterResolution
+import eu.kanade.tachiyomi.data.coil.GlobalPosterQualityHolder
+import eu.kanade.tachiyomi.data.coil.globalPosterQuality
 import eu.kanade.tachiyomi.util.system.CoverColorObserver
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -151,26 +150,17 @@ enum class AnimeCover(val ratio: Float) {
                 CoverLoading(shape, bgColor)
             }
 
-            val globalPosterState by GlobalPosterResolutionHolder.state.collectAsState()
-            val displayShortEdgePx = remember(context) { context.displayShortEdgePx() }
-            val globalTargets = remember(globalPosterState, displayShortEdgePx, ratio) {
-                if (globalPosterState.enabled) {
-                    globalPosterState.preset.resolveTargetDimensions(
-                        displayShortEdgePx = displayShortEdgePx,
-                        aspectRatio = ratio,
-                    )
-                } else {
-                    null
-                }
-            }
-            val targetWidthPx = globalTargets?.first ?: when {
+            val globalPosterState by GlobalPosterQualityHolder.state.collectAsState()
+            val targetWidthPx = when {
+                globalPosterState.enabled -> null
                 size == Size.Big -> null
                 size == Size.Medium && ratio > RatioSwitchToPanorama -> 768
                 size == Size.Medium -> 512
                 ratio > RatioSwitchToPanorama -> 540
                 else -> 360
             }
-            val targetHeightPx = globalTargets?.second ?: when {
+            val targetHeightPx = when {
+                globalPosterState.enabled -> null
                 size == Size.Big -> null
                 size == Size.Medium && ratio > RatioSwitchToPanorama -> 512
                 size == Size.Medium -> 768
@@ -179,28 +169,27 @@ enum class AnimeCover(val ratio: Float) {
             }
 
             AsyncImage(
-                model = remember(data, animatedTransitions, globalPosterState, targetWidthPx, targetHeightPx) {
+                model = remember(data, animatedTransitions, globalPosterState, targetWidthPx, targetHeightPx, size) {
                     ImageRequest.Builder(context)
                         .data(data)
                         .apply {
-                            if (targetWidthPx != null && targetHeightPx != null) {
+                            if (globalPosterState.enabled) {
+                                val aiScale = GlobalPosterQualityHolder.resolveScale(
+                                    mode = globalPosterState.mode,
+                                    isLargeSurface = size == Size.Big || size == Size.Medium,
+                                )
+                                size(coil3.size.Size.ORIGINAL)
+                                globalPosterQuality(
+                                    mode = globalPosterState.mode,
+                                    aiScale = aiScale,
+                                    targetWidthPx = 0,
+                                    targetHeightPx = 0,
+                                )
+                            } else if (targetWidthPx != null && targetHeightPx != null) {
                                 size(targetWidthPx, targetHeightPx)
-                                if (globalPosterState.enabled) {
-                                    globalPosterResolution(
-                                        preset = globalPosterState.preset,
-                                        targetWidthPx = targetWidthPx,
-                                        targetHeightPx = targetHeightPx,
-                                    )
-                                }
                             }
                         }
-                        .precision(
-                            if (globalPosterState.enabled) {
-                                coil3.size.Precision.EXACT
-                            } else {
-                                coil3.size.Precision.INEXACT
-                            },
-                        )
+                        .precision(coil3.size.Precision.INEXACT)
                         .crossfade(animatedTransitions)
                         .build()
                 },
@@ -215,7 +204,7 @@ enum class AnimeCover(val ratio: Float) {
                         },
                     ),
                 contentScale = scale,
-                filterQuality = if (globalPosterState.enabled) FilterQuality.High else FilterQuality.Low,
+                filterQuality = if (globalPosterState.enabled) FilterQuality.Medium else FilterQuality.Low,
                 onSuccess = { result ->
                     if (!isSuccess) isSuccess = true
                     if (isError) isError = false
