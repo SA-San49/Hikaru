@@ -2,6 +2,7 @@ import mihon.buildlogic.Config
 import mihon.buildlogic.getBuildTime
 import mihon.buildlogic.getCommitCount
 import mihon.buildlogic.getGitSha
+import File
 import java.net.HttpURLConnection
 import java.net.URI
 import java.security.MessageDigest
@@ -44,7 +45,7 @@ val ensureNcnnAndroidVulkan by tasks.registering {
         val zipFile = ncnnCacheDir.resolve("$ncnnZipName.zip")
         val downloadUrl = "https://github.com/Tencent/ncnn/releases/download/$ncnnVersion/$ncnnZipName.zip"
 
-        fun sha256(file: java.io.File): String {
+        fun sha256(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { input ->
                 val buf = ByteArray(8192)
@@ -100,7 +101,7 @@ val ensureNcnnAndroidVulkan by tasks.registering {
         }
 
         ncnnRootDir.deleteRecursively()
-        val canonicalBase = ncnnCacheDir.canonicalPath + java.io.File.separator
+        val canonicalBase = ncnnCacheDir.canonicalPath + File.separator
         ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
