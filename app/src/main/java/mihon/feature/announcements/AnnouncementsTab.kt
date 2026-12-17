@@ -3,6 +3,7 @@ package mihon.feature.announcements
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,22 +21,24 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.CloudOff
-import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -45,19 +48,33 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.components.AdaptiveSheet
+import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.collections.immutable.toImmutableMap
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.PullRefresh
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.plus
+
+private const val SECTION_VIEW_MARK_DELAY_MS = 500L
+private val SECTION_SWITCHER_CORNER = 16.dp
+private val SECTION_ITEM_CORNER = 12.dp
+private val STATE_ICON_SIZE = 72.dp
+private val STATE_INNER_ICON_SIZE = 36.dp
+private val UNREAD_DOT_SIZE = 8.dp
 
 object AnnouncementsTab {
 
@@ -69,27 +86,72 @@ object AnnouncementsTab {
         LaunchedEffect(screenModel) {
             screenModel.ensureLoaded()
         }
-        val state by screenModel.state.collectAsState()
-        val navigator = LocalNavigator.currentOrThrow
 
-        when (val current = state) {
-            is AnnouncementsScreenModel.State.Loading -> LoadingState(contentPadding)
-            is AnnouncementsScreenModel.State.Error -> ErrorState(
-                contentPadding = contentPadding,
-                hasCache = current.cachedEntries.isNotEmpty(),
-                onRetry = { screenModel.load(forceRefresh = true) },
-                onShowCached = { screenModel.showCachedData() },
+        val state by screenModel.state.collectAsState()
+        val appState by screenModel.appState.collectAsState()
+        val navigator = LocalNavigator.currentOrThrow
+        val scope = rememberCoroutineScope()
+        val pagerState = rememberPagerState(
+            initialPage = screenModel.selectedSectionIndex,
+            pageCount = { 2 },
+        )
+
+        LaunchedEffect(pagerState.currentPage) {
+            screenModel.selectSection(pagerState.currentPage)
+        }
+
+        LaunchedEffect(pagerState.currentPage, appState.items) {
+            if (pagerState.currentPage == AnnouncementsScreenModel.SECTION_APP && appState.items.isNotEmpty()) {
+                delay(SECTION_VIEW_MARK_DELAY_MS)
+                screenModel.markAppSectionViewed()
+            }
+        }
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            SectionSwitcherBar(
+                selectedIndex = pagerState.currentPage,
+                hasUnreadApp = appState.hasUnreadBadge,
+                onSelect = { target ->
+                    scope.launch { pagerState.animateScrollToPage(target) }
+                },
             )
-            is AnnouncementsScreenModel.State.Success -> SuccessState(
-                contentPadding = contentPadding,
-                state = current,
-                isRefreshing = screenModel.isRefreshing,
-                onRefresh = { screenModel.load(forceRefresh = true) },
-                onCardClick = { entry -> navigator.push(AnnouncementDetailScreen(entry)) },
-                onSelectCategory = screenModel::selectCategory,
-                onOpenFilters = screenModel::openFilters,
-                onClearFilters = screenModel::clearFilters,
-            )
+
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) { page ->
+                if (page == AnnouncementsScreenModel.SECTION_ANIME) {
+                    when (val current = state) {
+                        is AnnouncementsScreenModel.State.Loading -> LoadingState(contentPadding)
+                        is AnnouncementsScreenModel.State.Error -> ErrorState(
+                            contentPadding = contentPadding,
+                            hasCache = current.cachedEntries.isNotEmpty(),
+                            onRetry = { screenModel.load(forceRefresh = true) },
+                            onShowCached = { screenModel.showCachedData() },
+                        )
+                        is AnnouncementsScreenModel.State.Success -> SuccessState(
+                            contentPadding = contentPadding,
+                            state = current,
+                            isRefreshing = screenModel.isRefreshing,
+                            onRefresh = { screenModel.load(forceRefresh = true) },
+                            onCardClick = { entry -> navigator.push(AnnouncementDetailScreen(entry)) },
+                            onSelectCategory = screenModel::selectCategory,
+                            onOpenFilters = screenModel::openFilters,
+                            onClearFilters = screenModel::clearFilters,
+                        )
+                    }
+                } else {
+                    AppAnnouncementsSection(
+                        contentPadding = contentPadding,
+                        state = appState,
+                        onRefresh = { screenModel.loadAppAnnouncements(forceRefresh = true) },
+                        onToggleAnnouncement = screenModel::toggleAppAnnouncement,
+                        onMarkAllRead = screenModel::markAllAppAnnouncementsRead,
+                    )
+                }
+            }
         }
 
         if (screenModel.showFiltersDialog && state is AnnouncementsScreenModel.State.Success) {
@@ -108,7 +170,100 @@ object AnnouncementsTab {
         }
     }
 
-    // region Success
+    @Composable
+    private fun SectionSwitcherBar(
+        selectedIndex: Int,
+        hasUnreadApp: Boolean,
+        onSelect: (Int) -> Unit,
+    ) {
+        val colors = MaterialTheme.colorScheme
+        Surface(
+            shape = RoundedCornerShape(SECTION_SWITCHER_CORNER),
+            color = colors.surfaceContainerHigh,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                SwitcherPill(
+                    label = "Anime",
+                    icon = Icons.Outlined.Movie,
+                    selected = selectedIndex == AnnouncementsScreenModel.SECTION_ANIME,
+                    showUnreadDot = false,
+                    onClick = { onSelect(AnnouncementsScreenModel.SECTION_ANIME) },
+                    modifier = Modifier.weight(1f),
+                )
+                SwitcherPill(
+                    label = "App",
+                    icon = Icons.Outlined.Campaign,
+                    selected = selectedIndex == AnnouncementsScreenModel.SECTION_APP,
+                    showUnreadDot = hasUnreadApp,
+                    onClick = { onSelect(AnnouncementsScreenModel.SECTION_APP) },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun SwitcherPill(
+        label: String,
+        icon: ImageVector,
+        selected: Boolean,
+        showUnreadDot: Boolean,
+        onClick: () -> Unit,
+        modifier: Modifier = Modifier,
+    ) {
+        val colors = MaterialTheme.colorScheme
+        val container by animateColorAsState(
+            targetValue = if (selected) colors.primaryContainer else Color.Transparent,
+            label = "sectionContainer",
+        )
+        val content by animateColorAsState(
+            targetValue = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+            label = "sectionContent",
+        )
+        Row(
+            modifier = modifier
+                .clip(RoundedCornerShape(SECTION_ITEM_CORNER))
+                .background(container)
+                .clickable(onClick = onClick)
+                .padding(vertical = 10.dp, horizontal = 12.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = content,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = content,
+                maxLines = 1,
+            )
+            if (showUnreadDot) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .size(UNREAD_DOT_SIZE)
+                        .clip(CircleShape)
+                        .background(colors.error),
+                )
+            }
+        }
+    }
+
+    // region Anime Success
 
     @OptIn(ExperimentalFoundationApi::class)
     @Composable
@@ -123,12 +278,10 @@ object AnnouncementsTab {
         onClearFilters: () -> Unit,
     ) {
         val entries = state.filteredEntries
-        // Keep the hero independent from category, year, and catalog sort filters.
         val carouselSource = remember(state.allEntries, state.includeAdult) {
             carouselSourceEntries(state.allEntries, includeAdult = state.includeAdult)
         }
         val carousel = rememberCarouselEntries(carouselSource, enabled = true)
-        // Carousel entries live in the carousel, so keep them out of the list below (no duplicates)
         val rest = remember(entries, carousel) {
             if (carousel.isEmpty()) {
                 entries
@@ -141,6 +294,7 @@ object AnnouncementsTab {
             val now = System.currentTimeMillis()
             entries.count { entry -> entry.exactReleaseDate?.let { it > now && it - now < WEEK_MS } == true }
         }
+        val categoryCounts = remember(state.categoryCounts) { state.categoryCounts.toImmutableMap() }
 
         PullRefresh(
             refreshing = isRefreshing,
@@ -163,7 +317,7 @@ object AnnouncementsTab {
                 item(key = "quick_filters", contentType = "quick_filters") {
                     QuickCategoryRow(
                         selected = state.selectedCategory,
-                        counts = state.categoryCounts,
+                        counts = categoryCounts,
                         onSelect = onSelectCategory,
                     )
                 }
@@ -224,7 +378,7 @@ object AnnouncementsTab {
     @Composable
     private fun QuickCategoryRow(
         selected: AnnouncementCategory?,
-        counts: Map<AnnouncementCategory, Int>,
+        counts: ImmutableMap<AnnouncementCategory, Int>,
         onSelect: (AnnouncementCategory?) -> Unit,
     ) {
         val categories = remember(counts, selected) {
@@ -234,7 +388,7 @@ object AnnouncementsTab {
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 4.dp, bottom = 12.dp),
+                .padding(top = 2.dp, bottom = 10.dp),
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -253,7 +407,6 @@ object AnnouncementsTab {
                     count = counts[category] ?: 0,
                     selected = selected == category,
                     accent = category.accent(),
-                    // Tapping the active chip again goes back to "All"
                     onClick = { onSelect(if (selected == category) null else category) },
                 )
             }
@@ -303,7 +456,6 @@ object AnnouncementsTab {
                     maxLines = 1,
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                // Count sits in its own little capsule, like modern tab badges.
                 Text(
                     text = count.toString(),
                     style = MaterialTheme.typography.labelSmall,
@@ -329,7 +481,7 @@ object AnnouncementsTab {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 10.dp),
+                .padding(start = 20.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
@@ -426,9 +578,9 @@ object AnnouncementsTab {
             )
             Text(
                 text = if (hasFilters) {
-                    "Try another category or release year."
+                    "Try another format or release year."
                 } else {
-                    "New seasons, sequels and movies will show up here."
+                    "Upcoming anime seasons, movies and specials will show up here."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -448,88 +600,24 @@ object AnnouncementsTab {
 
     // region Loading / Error
 
-    /** Static skeleton: zero per-frame work apart from the thin progress bar. */
     @Composable
     private fun LoadingState(contentPadding: PaddingValues) {
-        val block = MaterialTheme.colorScheme.surfaceContainerHigh
-        val card = MaterialTheme.colorScheme.surfaceContainerLow
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(contentPadding),
+            contentAlignment = Alignment.Center,
         ) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            Column(
-                modifier = Modifier.padding(start = 20.dp, top = 14.dp, bottom = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 180.dp, height = 22.dp)
-                        .background(block, RoundedCornerShape(8.dp)),
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator()
+                Text(
+                    text = "Loading upcoming anime…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 16.dp),
                 )
-                Box(
-                    modifier = Modifier
-                        .size(width = 140.dp, height = 12.dp)
-                        .background(block, RoundedCornerShape(6.dp)),
-                )
-            }
-            Row(
-                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                listOf(64.dp, 104.dp, 92.dp, 80.dp).forEach { chipWidth ->
-                    Box(
-                        modifier = Modifier
-                            .size(width = chipWidth, height = 34.dp)
-                            .background(block, CircleShape),
-                    )
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .padding(horizontal = 20.dp, vertical = 4.dp)
-                    .fillMaxWidth()
-                    .height(AnnouncementHeroHeight)
-                    .background(block, AnnouncementHeroShape),
-            )
-            repeat(3) {
-                Row(
-                    modifier = Modifier
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .fillMaxWidth()
-                        .background(card, AnnouncementCardShape)
-                        .padding(12.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(width = 92.dp, height = 132.dp)
-                            .background(block, AnnouncementCoverShape),
-                    )
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(start = 14.dp, top = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        SkeletonLine(width = 0.35f, color = block)
-                        SkeletonLine(width = 0.9f, color = block)
-                        SkeletonLine(width = 0.7f, color = block)
-                        SkeletonLine(width = 0.45f, color = block)
-                    }
-                }
             }
         }
-    }
-
-    @Composable
-    private fun SkeletonLine(width: Float, color: Color) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(width)
-                .height(12.dp)
-                .background(color, RoundedCornerShape(6.dp)),
-        )
     }
 
     @Composable
@@ -543,7 +631,7 @@ object AnnouncementsTab {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(contentPadding)
-                .padding(32.dp),
+                .padding(horizontal = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
@@ -553,31 +641,31 @@ object AnnouncementsTab {
                 content = MaterialTheme.colorScheme.onErrorContainer,
             )
             Text(
-                text = "Couldn't reach AniList",
-                style = MaterialTheme.typography.titleLarge,
+                text = "Couldn't load announcements",
+                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 20.dp),
+                modifier = Modifier.padding(top = 16.dp),
             )
             Text(
-                text = "The service may be down or rate limiting requests. Give it a moment and try again.",
+                text = "Check your connection and try again.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.padding(top = 8.dp),
+                modifier = Modifier.padding(top = 6.dp),
             )
-            Button(onClick = onRetry, modifier = Modifier.padding(top = 24.dp)) {
-                Icon(
-                    imageVector = Icons.Outlined.Refresh,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Try again")
+            Button(
+                onClick = onRetry,
+                modifier = Modifier.padding(top = 20.dp),
+            ) {
+                Text(text = "Try again")
             }
             if (hasCache) {
-                OutlinedButton(onClick = onShowCached, modifier = Modifier.padding(top = 8.dp)) {
-                    Text("Show saved announcements")
+                TextButton(
+                    onClick = onShowCached,
+                    modifier = Modifier.padding(top = 4.dp),
+                ) {
+                    Text(text = "Show saved announcements")
                 }
             }
         }
@@ -585,13 +673,13 @@ object AnnouncementsTab {
 
     @Composable
     private fun StateIcon(
-        icon: androidx.compose.ui.graphics.vector.ImageVector,
+        icon: ImageVector,
         container: Color,
         content: Color,
     ) {
         Box(
             modifier = Modifier
-                .size(80.dp)
+                .size(STATE_ICON_SIZE)
                 .background(container, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
@@ -599,7 +687,7 @@ object AnnouncementsTab {
                 imageVector = icon,
                 contentDescription = null,
                 tint = content,
-                modifier = Modifier.size(36.dp),
+                modifier = Modifier.size(STATE_INNER_ICON_SIZE),
             )
         }
     }
@@ -643,7 +731,6 @@ object AnnouncementsTab {
                         Text(text = stringResource(MR.strings.action_reset))
                     }
                 }
-
                 SheetSection(title = stringResource(MR.strings.action_sort)) {
                     AnnouncementSort.entries.forEach { sort ->
                         FilterChip(
@@ -653,8 +740,7 @@ object AnnouncementsTab {
                         )
                     }
                 }
-
-                SheetSection(title = "Category") {
+                SheetSection(title = "Format") {
                     FilterChip(
                         selected = state.selectedCategory == null,
                         onClick = { onSelectCategory(null) },
@@ -675,7 +761,6 @@ object AnnouncementsTab {
                         )
                     }
                 }
-
                 if (state.availableYears.isNotEmpty()) {
                     SheetSection(title = "Release year") {
                         FilterChip(
@@ -692,28 +777,24 @@ object AnnouncementsTab {
                         }
                     }
                 }
-
                 FilterSwitchRow(
                     title = "Include 18+ content",
                     description = "Show adult and NSFW announcements",
                     checked = state.includeAdult,
                     onCheckedChange = onSetIncludeAdult,
                 )
-
                 FilterSwitchRow(
                     title = "Lock banner",
                     description = "Keep the Airing soon banner fixed while scrolling",
                     checked = state.lockBanner,
                     onCheckedChange = onSetLockBanner,
                 )
-
                 FilterSwitchRow(
                     title = "Show announcement catalog",
                     description = "Show or hide the announcement cards below the banner",
                     checked = state.showCatalog,
                     onCheckedChange = onSetShowCatalog,
                 )
-
                 SheetSection(title = "Auto refresh") {
                     AnnouncementAutoRefresh.entries.forEach { refresh ->
                         FilterChip(
@@ -723,7 +804,6 @@ object AnnouncementsTab {
                         )
                     }
                 }
-
                 val resultCount = state.filteredEntries.size
                 Button(
                     onClick = onDismissRequest,

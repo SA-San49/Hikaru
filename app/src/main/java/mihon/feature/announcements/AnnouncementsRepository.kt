@@ -1,6 +1,5 @@
 package mihon.feature.announcements
 
-import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
@@ -8,6 +7,7 @@ import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.util.concurrent.ConcurrentHashMap
 
 class AnnouncementsRepository(
     private val api: AnnouncementsApi = AnnouncementsApi(),
@@ -15,6 +15,7 @@ class AnnouncementsRepository(
     private val preferences: AnnouncementsPreferences = Injekt.get(),
     private val json: Json = Injekt.get(),
 ) {
+
     sealed interface Result {
         data class Success(val entries: List<AnnouncementEntry>, val fromCache: Boolean) : Result
         data class Failure(val cachedEntries: List<AnnouncementEntry>) : Result
@@ -24,12 +25,11 @@ class AnnouncementsRepository(
         val cached = readCache()
         val cacheAge = System.currentTimeMillis() - preferences.lastFetchedAt().get()
         val refreshAfter = preferences.autoRefresh().get().durationMillis()
-
         if (!forceRefresh && cached != null && (refreshAfter == null || cacheAge < refreshAfter)) {
             return@withIOContext Result.Success(cached, fromCache = true)
         }
 
-        val entries = if (cached.isNullOrEmpty()) {
+        val entries = if (cached.isNullOrEmpty() || forceRefresh) {
             val fromApi = try {
                 api.fetchAnnouncements()
             } catch (e: Exception) {
@@ -38,7 +38,11 @@ class AnnouncementsRepository(
                 }
                 emptyList()
             }
-            fromApi.ifEmpty { fallbackApi.fetchAnnouncements() }
+            if (fromApi.isNotEmpty()) {
+                fromApi
+            } else {
+                cached ?: fallbackApi.fetchAnnouncements()
+            }
         } else {
             val fromApi = try {
                 val newest = api.fetchNewestAnnouncements()
@@ -50,7 +54,6 @@ class AnnouncementsRepository(
                 }
                 emptyList()
             }
-
             if (fromApi.isNotEmpty()) {
                 val updatedIds = fromApi.map { it.mediaId }.toSet()
                 val remainingCached = cached.filter { it.mediaId !in updatedIds }
@@ -65,8 +68,22 @@ class AnnouncementsRepository(
             checkWatchlistForConfirmedDates(entries)
             return@withIOContext Result.Success(entries, fromCache = false)
         }
-
         return@withIOContext Result.Failure(cached ?: emptyList())
+    }
+
+    suspend fun getMediaDetail(
+        mediaId: Int,
+        forceRefresh: Boolean = false,
+    ): AnnouncementDetail? = withIOContext {
+        if (mediaId <= 0) return@withIOContext null
+        if (!forceRefresh) {
+            detailCache[mediaId]?.let { return@withIOContext it }
+        }
+        val fetched = runCatching { api.fetchMediaDetail(mediaId) }.getOrNull()
+        if (fetched != null) {
+            detailCache[mediaId] = fetched
+        }
+        fetched
     }
 
     fun getCached(): List<AnnouncementEntry>? = readCache()
@@ -107,14 +124,9 @@ class AnnouncementsRepository(
         preferences.lastFetchedAt().set(System.currentTimeMillis())
     }
 
-    companion object {
-        private const val ONE_DAY_MILLIS = 24 * 60 * 60 * 1000L
-    }
-
     private fun checkWatchlistForConfirmedDates(entries: List<AnnouncementEntry>) {
         val watchlist = preferences.watchlistMediaIds().get()
         if (watchlist.isEmpty()) return
-
         val alreadyNotified = preferences.notifiedReleaseDateMediaIds().get()
         val newlyConfirmed = entries.filter { entry ->
             entry.mediaId.toString() in watchlist &&
@@ -122,11 +134,14 @@ class AnnouncementsRepository(
                 entry.mediaId.toString() !in alreadyNotified
         }
         if (newlyConfirmed.isEmpty()) return
-
         newlyConfirmed.forEach { AnnouncementNotifications.notifyReleaseDateConfirmed(it) }
         preferences.notifiedReleaseDateMediaIds().set(
             alreadyNotified + newlyConfirmed.map { it.mediaId.toString() },
         )
     }
 
+    companion object {
+        private const val ONE_DAY_MILLIS = 24 * 60 * 60 * 1000L
+        private val detailCache = ConcurrentHashMap<Int, AnnouncementDetail>()
+    }
 }

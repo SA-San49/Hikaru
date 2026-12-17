@@ -1,24 +1,36 @@
 package mihon.feature.announcements
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import cafe.adriel.voyager.core.model.StateScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
+import eu.kanade.tachiyomi.data.comments.CommentsRepository
+import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
+@Suppress("TooManyFunctions")
 class AnnouncementsScreenModel(
     private val repository: AnnouncementsRepository = AnnouncementsRepository(),
     private val preferences: AnnouncementsPreferences = Injekt.get(),
+    private val commentsRepository: CommentsRepository = Injekt.get(),
 ) : StateScreenModel<AnnouncementsScreenModel.State>(
     repository.getCached()?.let { cached ->
         State.Success(
             allEntries = cached.toImmutableList(),
-            selectedCategory = preferences.categoryFilter().get().takeIf { it.isNotEmpty() }?.let { runCatching { AnnouncementCategory.valueOf(it) }.getOrNull() },
+            selectedCategory = parseSavedCategory(preferences.categoryFilter().get()),
             selectedYear = preferences.yearFilter().get().toIntOrNull(),
             sort = preferences.sort().get(),
             includeAdult = preferences.includeAdult().get(),
@@ -29,12 +41,35 @@ class AnnouncementsScreenModel(
         )
     } ?: State.Loading,
 ) {
+
     var showFiltersDialog by mutableStateOf(false)
         private set
 
-    /** True while a user-initiated refresh runs on top of already visible content. */
     var isRefreshing by mutableStateOf(false)
         private set
+
+    var selectedSectionIndex by mutableIntStateOf(SECTION_ANIME)
+        private set
+
+    private val _appState = MutableStateFlow(AppAnnouncementsState())
+    val appState: StateFlow<AppAnnouncementsState> = _appState.asStateFlow()
+
+    init {
+        screenModelScope.launch {
+            commentsRepository.announcementSyncVersion
+                .drop(1)
+                .collectLatest {
+                    loadAppAnnouncements(forceRefresh = true)
+                }
+        }
+    }
+
+    fun selectSection(index: Int) {
+        selectedSectionIndex = index.coerceIn(SECTION_ANIME, SECTION_APP)
+        if (selectedSectionIndex == SECTION_APP) {
+            ensureAppAnnouncementsLoaded()
+        }
+    }
 
     fun openFilters() {
         showFiltersDialog = true
@@ -42,6 +77,23 @@ class AnnouncementsScreenModel(
 
     fun closeFilters() {
         showFiltersDialog = false
+    }
+
+    data class AppAnnouncementsState(
+        val items: ImmutableList<CommentAnnouncement> = persistentListOf(),
+        val isLoading: Boolean = false,
+        val isRefreshing: Boolean = false,
+        val error: String? = null,
+        val expandedId: Long? = null,
+        val loadingDetailId: Long? = null,
+        val seenIds: Set<String> = emptySet(),
+        val readIds: Set<String> = emptySet(),
+    ) {
+        val hasUnreadBadge: Boolean
+            get() = items.any { !it.isRead && it.id.toString() !in seenIds && it.id.toString() !in readIds }
+
+        val unreadCount: Int
+            get() = items.count { !it.isRead && it.id.toString() !in readIds }
     }
 
     sealed interface State {
@@ -58,7 +110,7 @@ class AnnouncementsScreenModel(
             val autoRefresh: AnnouncementAutoRefresh,
             val fromCache: Boolean,
         ) : State {
-            // Computed once per state instance (not on every access / recomposition).
+
             val filteredEntries: ImmutableList<AnnouncementEntry> by lazy {
                 allEntries
                     .asSequence()
@@ -97,7 +149,6 @@ class AnnouncementsScreenModel(
                     .sortedDescending()
             }
 
-            /** Per-category counts honouring every filter except the category itself. */
             val categoryCounts: Map<AnnouncementCategory, Int> by lazy {
                 allEntries
                     .asSequence()
@@ -115,11 +166,28 @@ class AnnouncementsScreenModel(
     }
 
     private var hasTriggeredInitialLoad = false
+    private var hasTriggeredAppLoad = false
 
     fun ensureLoaded() {
         if (!hasTriggeredInitialLoad) {
             hasTriggeredInitialLoad = true
             load()
+        }
+        ensureAppAnnouncementsLoaded()
+    }
+
+    fun ensureAppAnnouncementsLoaded() {
+        if (!hasTriggeredAppLoad) {
+            hasTriggeredAppLoad = true
+            loadAppAnnouncements(forceRefresh = false)
+        }
+    }
+
+    fun refreshActiveSection() {
+        if (selectedSectionIndex == SECTION_APP) {
+            loadAppAnnouncements(forceRefresh = true)
+        } else {
+            load(forceRefresh = true)
         }
     }
 
@@ -130,7 +198,6 @@ class AnnouncementsScreenModel(
             if (previous == null) {
                 mutableState.value = State.Loading
             } else if (forceRefresh) {
-                // Keep the list on screen and show the pull-to-refresh indicator instead
                 isRefreshing = true
             }
             try {
@@ -141,15 +208,150 @@ class AnnouncementsScreenModel(
         }
     }
 
+    fun loadAppAnnouncements(forceRefresh: Boolean = false) {
+        val current = _appState.value
+        if (current.isLoading || (forceRefresh && current.isRefreshing)) return
+        screenModelScope.launch {
+            _appState.update { state ->
+                state.copy(
+                    isLoading = state.items.isEmpty(),
+                    isRefreshing = state.items.isNotEmpty() && forceRefresh,
+                    error = null,
+                    seenIds = preferences.seenAppAnnouncementIds().get(),
+                    readIds = preferences.readAppAnnouncementIds().get(),
+                )
+            }
+            val result = runCatching { commentsRepository.getPublishedAnnouncements(includeAuth = true) }
+            result.onSuccess { fetched ->
+                val sorted = sortAppAnnouncements(fetched)
+                val seen = preferences.seenAppAnnouncementIds().get()
+                val read = preferences.readAppAnnouncementIds().get()
+                _appState.update { state ->
+                    state.copy(
+                        items = sorted.toImmutableList(),
+                        isLoading = false,
+                        isRefreshing = false,
+                        error = null,
+                        seenIds = seen,
+                        readIds = read,
+                    )
+                }
+            }.onFailure { err ->
+                _appState.update { state ->
+                    state.copy(
+                        isLoading = false,
+                        isRefreshing = false,
+                        error = err.message ?: "Failed to load app announcements",
+                    )
+                }
+            }
+        }
+    }
+
+    fun markAppSectionViewed() {
+        val items = _appState.value.items
+        if (items.isEmpty()) return
+        val newSeen = preferences.seenAppAnnouncementIds().get() + items.map { it.id.toString() }
+        preferences.seenAppAnnouncementIds().set(newSeen)
+        _appState.update { it.copy(seenIds = newSeen) }
+    }
+
+    fun toggleAppAnnouncement(announcement: CommentAnnouncement) {
+        val currentlyExpanded = _appState.value.expandedId == announcement.id
+        if (currentlyExpanded) {
+            _appState.update { it.copy(expandedId = null) }
+            return
+        }
+        markAppAnnouncementReadLocal(announcement.id)
+        _appState.update {
+            it.copy(
+                expandedId = announcement.id,
+                loadingDetailId = if (announcement.fullContent.isBlank()) announcement.id else null,
+            )
+        }
+        screenModelScope.launch {
+            runCatching { commentsRepository.markAnnouncementViewed(announcement.id) }
+            runCatching { commentsRepository.markAnnouncementRead(announcement.id) }
+            if (announcement.fullContent.isBlank()) {
+                val detail = runCatching { commentsRepository.getPublicAnnouncementDetail(announcement.id) }.getOrNull()
+                _appState.update { state ->
+                    val updated = if (detail != null) {
+                        state.items.map { item -> if (item.id == detail.id) detail.copy(isRead = true) else item }
+                    } else {
+                        state.items
+                    }
+                    state.copy(
+                        items = updated.toImmutableList(),
+                        loadingDetailId = if (state.loadingDetailId == announcement.id) null else state.loadingDetailId,
+                    )
+                }
+            } else {
+                _appState.update { state ->
+                    state.copy(
+                        loadingDetailId = if (state.loadingDetailId == announcement.id) null else state.loadingDetailId,
+                    )
+                }
+            }
+        }
+    }
+
+    fun markAllAppAnnouncementsRead() {
+        val items = _appState.value.items
+        if (items.isEmpty()) return
+        val allIds = items.map { it.id.toString() }.toSet()
+        val updatedSeen = preferences.seenAppAnnouncementIds().get() + allIds
+        val updatedRead = preferences.readAppAnnouncementIds().get() + allIds
+        preferences.seenAppAnnouncementIds().set(updatedSeen)
+        preferences.readAppAnnouncementIds().set(updatedRead)
+        _appState.update { state ->
+            state.copy(
+                items = state.items.map { it.copy(isRead = true) }.toImmutableList(),
+                seenIds = updatedSeen,
+                readIds = updatedRead,
+            )
+        }
+        screenModelScope.launch {
+            items.forEach { item ->
+                runCatching { commentsRepository.markAnnouncementRead(item.id) }
+            }
+        }
+    }
+
+    private fun markAppAnnouncementReadLocal(announcementId: Long) {
+        val key = announcementId.toString()
+        val updatedSeen = preferences.seenAppAnnouncementIds().get() + key
+        val updatedRead = preferences.readAppAnnouncementIds().get() + key
+        preferences.seenAppAnnouncementIds().set(updatedSeen)
+        preferences.readAppAnnouncementIds().set(updatedRead)
+        _appState.update { state ->
+            state.copy(
+                items = state.items.map { item ->
+                    if (item.id == announcementId) item.copy(isRead = true) else item
+                }.toImmutableList(),
+                seenIds = updatedSeen,
+                readIds = updatedRead,
+            )
+        }
+    }
+
+    private fun sortAppAnnouncements(list: List<CommentAnnouncement>): List<CommentAnnouncement> {
+        return list.sortedWith(
+            compareByDescending<CommentAnnouncement> { it.pinned }
+                .thenByDescending { it.featured }
+                .thenByDescending { it.priority }
+                .thenByDescending { it.publishedAt.orEmpty() }
+                .thenByDescending { it.id },
+        )
+    }
+
     private fun applyResult(previous: State.Success?, result: AnnouncementsRepository.Result) {
-        // Prefer the latest state so filter changes made during a refresh are not reverted
         val latest = mutableState.value as? State.Success ?: previous
         when (result) {
             is AnnouncementsRepository.Result.Success -> {
                 mutableState.value = State.Success(
                     allEntries = result.entries.toImmutableList(),
                     selectedCategory = latest?.selectedCategory
-                        ?: preferences.categoryFilter().get().takeIf { it.isNotEmpty() }?.let { runCatching { AnnouncementCategory.valueOf(it) }.getOrNull() },
+                        ?: parseSavedCategory(preferences.categoryFilter().get()),
                     selectedYear = latest?.selectedYear ?: preferences.yearFilter().get().toIntOrNull(),
                     sort = latest?.sort ?: preferences.sort().get(),
                     includeAdult = latest?.includeAdult ?: preferences.includeAdult().get(),
@@ -169,7 +371,7 @@ class AnnouncementsScreenModel(
         val cached = (mutableState.value as? State.Error)?.cachedEntries ?: return
         mutableState.value = State.Success(
             allEntries = cached,
-            selectedCategory = preferences.categoryFilter().get().takeIf { it.isNotEmpty() }?.let { runCatching { AnnouncementCategory.valueOf(it) }.getOrNull() },
+            selectedCategory = parseSavedCategory(preferences.categoryFilter().get()),
             selectedYear = preferences.yearFilter().get().toIntOrNull(),
             sort = preferences.sort().get(),
             includeAdult = preferences.includeAdult().get(),
@@ -222,7 +424,6 @@ class AnnouncementsScreenModel(
         mutableState.value = current.copy(autoRefresh = autoRefresh)
     }
 
-    /** Clears only the content filters (category + year); used by the empty state. */
     fun clearFilters() {
         val current = mutableState.value as? State.Success ?: return
         preferences.categoryFilter().set("")
@@ -248,5 +449,15 @@ class AnnouncementsScreenModel(
             showCatalog = true,
             autoRefresh = AnnouncementAutoRefresh.OFF,
         )
+    }
+
+    companion object {
+        const val SECTION_ANIME = 0
+        const val SECTION_APP = 1
+
+        private fun parseSavedCategory(raw: String): AnnouncementCategory? {
+            if (raw.isEmpty()) return null
+            return runCatching { AnnouncementCategory.valueOf(raw) }.getOrNull()
+        }
     }
 }

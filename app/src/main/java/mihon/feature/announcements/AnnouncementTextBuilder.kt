@@ -2,113 +2,134 @@ package mihon.feature.announcements
 
 object AnnouncementTextBuilder {
 
-    fun sourceLabel(source: String?): String? = when (source) {
-        "MANGA" -> "manga"
-        "LIGHT_NOVEL" -> "light novel"
-        "VISUAL_NOVEL" -> "visual novel"
-        "GAME", "VIDEO_GAME" -> "game"
-        "WEB_NOVEL" -> "web novel"
-        "NOVEL" -> "novel"
-        "WEB_MANGA" -> "web manga"
-        "COMIC" -> "comic"
-        "DOUJINSHI" -> "doujinshi"
-        "PICTURE_BOOK" -> "picture book"
-        "MULTIMEDIA_PROJECT" -> "multimedia project"
-        "LIVE_ACTION" -> "live action"
+    fun preferredTitle(
+        english: String?,
+        romaji: String?,
+        userPreferred: String?,
+        native: String? = null,
+    ): String? {
+        return english?.trim()?.takeIf { it.isNotEmpty() }
+            ?: romaji?.trim()?.takeIf { it.isNotEmpty() }
+            ?: userPreferred?.trim()?.takeIf { it.isNotEmpty() }
+            ?: native?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun sourceLabel(source: String?): String? = when (source?.uppercase()) {
+        "MANGA" -> "Manga"
+        "LIGHT_NOVEL" -> "Light Novel"
+        "VISUAL_NOVEL" -> "Visual Novel"
+        "GAME", "VIDEO_GAME" -> "Video Game"
+        "WEB_NOVEL" -> "Web Novel"
+        "NOVEL" -> "Novel"
+        "ONE_SHOT" -> "One-shot"
+        "WEB_MANGA" -> "Web Manga"
+        "COMIC" -> "Comic"
+        "DOUJINSHI" -> "Doujinshi"
+        "PICTURE_BOOK" -> "Picture Book"
+        "MULTIMEDIA_PROJECT" -> "Multimedia Project"
+        "LIVE_ACTION" -> "Live Action"
+        "OTHER" -> "Other Source"
         "ORIGINAL" -> null
         else -> null
     }
 
-    fun formatLabel(format: String?): String = when (format) {
-        "TV", "TV_SHORT" -> "TV anime"
-        "MOVIE" -> "movie"
+    fun formatLabel(format: String?): String = when (format?.uppercase()) {
+        "TV" -> "TV"
+        "TV_SHORT" -> "TV Short"
+        "MOVIE" -> "Movie"
         "OVA" -> "OVA"
         "ONA" -> "ONA"
-        "SPECIAL" -> "special"
-        else -> "anime"
+        "SPECIAL" -> "Special"
+        "MUSIC" -> "Music"
+        else -> "TV"
     }
 
-    private val SEASON_REGEX = Regex(
-        """(?i)\b(?:season\s*\d+|s\d+|\d+(?:nd|rd|th|st)\s*season|final\s*season|part\s*\d+|cour\s*\d+|2nd|3rd|4th|5th|ii|iii|iv|v|vi)\b""",
-    )
-    private val REMAKE_REGEX = Regex(
-        """(?i)\b(?:remake|reboot|re-animation|re:version)\b""",
-    )
-    private val SPIN_OFF_REGEX = Regex(
-        """(?i)\b(?:spin[- ]?off|gaiden|side\s*story)\b""",
-    )
+    fun categoryForFormat(format: String?): AnnouncementCategory = when (format?.uppercase()) {
+        "MOVIE" -> AnnouncementCategory.MOVIE
+        "ONA" -> AnnouncementCategory.ONA
+        "OVA" -> AnnouncementCategory.OVA
+        "SPECIAL" -> AnnouncementCategory.SPECIAL
+        "TV_SHORT" -> AnnouncementCategory.TV_SHORT
+        "MUSIC" -> AnnouncementCategory.MUSIC
+        else -> AnnouncementCategory.TV
+    }
 
-    fun categoryFor(
-        format: String?,
+    fun relationLabel(relationType: String?): String = when (relationType?.uppercase()) {
+        "ADAPTATION" -> "Adapted From"
+        "PREQUEL" -> "Prequel"
+        "SEQUEL" -> "Sequel"
+        "PARENT" -> "Main Story"
+        "SIDE_STORY" -> "Side Story"
+        "SPIN_OFF" -> "Spin-off"
+        "ALTERNATIVE" -> "Alternative"
+        "REMAKE" -> "Remake"
+        "SUMMARY" -> "Summary"
+        "CHARACTER" -> "Shared Character"
+        "COMPILATION" -> "Compilation"
+        "CONTAINS" -> "Contains"
+        else -> relationType?.lowercase()?.replace('_', ' ')?.replaceFirstChar(Char::uppercase) ?: "Related"
+    }
+
+    fun classifyRelationKind(
         source: String?,
-        hasPrequelOrParent: Boolean = false,
-        hasSpinOffOrSideStory: Boolean = false,
-        hasAlternative: Boolean = false,
-        title: String? = null,
-    ): AnnouncementCategory {
-        val titleMatchesSeason = title != null && SEASON_REGEX.containsMatchIn(title)
-        val titleMatchesRemake = title != null && REMAKE_REGEX.containsMatchIn(title)
-        val titleMatchesSpinOff = title != null && SPIN_OFF_REGEX.containsMatchIn(title)
-
+        relationTypes: Collection<String>,
+    ): AnnouncementRelationKind {
+        val upper = relationTypes.map { it.uppercase() }.toSet()
         return when {
-            format == "MOVIE" -> AnnouncementCategory.MOVIE
-            hasPrequelOrParent || titleMatchesSeason -> AnnouncementCategory.NEW_SEASON
-            hasAlternative || titleMatchesRemake -> AnnouncementCategory.REMAKE
-            hasSpinOffOrSideStory || titleMatchesSpinOff -> AnnouncementCategory.SPIN_OFF
-            format in SPECIAL_FORMATS -> AnnouncementCategory.SPECIAL
-            source in ADAPTABLE_SOURCES -> AnnouncementCategory.ADAPTATION
-            else -> AnnouncementCategory.ORIGINAL
+            "PREQUEL" in upper -> AnnouncementRelationKind.SEQUEL
+            "SPIN_OFF" in upper || "SIDE_STORY" in upper -> AnnouncementRelationKind.SPIN_OFF
+            "ALTERNATIVE" in upper || "REMAKE" in upper -> AnnouncementRelationKind.ALTERNATIVE
+            "ADAPTATION" in upper || source in ADAPTABLE_SOURCES -> AnnouncementRelationKind.ADAPTATION
+            source == "ORIGINAL" -> AnnouncementRelationKind.ORIGINAL
+            else -> AnnouncementRelationKind.RELATED
         }
     }
 
-    fun buildDescription(
-        title: String,
-        category: AnnouncementCategory,
-        format: String?,
-        source: String?,
-        relatedTitle: String?,
-        relatedYear: Int?,
-        expectedYear: Int?,
-    ): String {
-        val fmt = formatLabel(format)
-        return when (category) {
-            AnnouncementCategory.ADAPTATION -> {
-                val src = sourceLabel(source)
-                if (src != null) {
-                    "$title is getting a $fmt adaptation, based on the original $src."
-                } else {
-                    "$title is getting a $fmt adaptation."
-                }
-            }
-            AnnouncementCategory.NEW_SEASON -> {
-                when {
-                    relatedTitle != null && relatedYear != null ->
-                        "A new season of $relatedTitle has been confirmed, continuing the story from $relatedYear."
-                    relatedTitle != null ->
-                        "A new season of $relatedTitle has been confirmed."
-                    else ->
-                        "$title has been confirmed for a new season."
-                }
-            }
-            AnnouncementCategory.MOVIE -> {
-                val yearClause = expectedYear?.let { ", expected in $it." } ?: "."
-                "$title is getting a new $fmt$yearClause"
-            }
-            AnnouncementCategory.SPIN_OFF ->
-                "$title is a confirmed spin-off project."
-            AnnouncementCategory.REMAKE ->
-                "$title is a confirmed remake / reboot of an existing anime."
-            AnnouncementCategory.ORIGINAL ->
-                "$title is an original anime project."
-            AnnouncementCategory.SPECIAL ->
-                "$title is a new ${formatLabel(format)} release."
+    fun seasonLabel(season: String?, year: Int?): String? {
+        val s = season?.lowercase()?.replaceFirstChar(Char::uppercase)
+        return when {
+            s != null && year != null -> "$s $year"
+            year != null -> year.toString()
+            else -> s
         }
     }
+
+    fun cleanDescription(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw
+            .replace(BR_REGEX, "\n")
+            .replace(HTML_TAG_REGEX, "")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace("&mdash;", "—")
+            .replace("&ndash;", "–")
+            .replace(MULTI_NEWLINE_REGEX, "\n\n")
+            .trim()
+    }
+
+    private val BR_REGEX = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
+    private val HTML_TAG_REGEX = Regex("""</?[a-zA-Z][^>]*>""")
+    private val MULTI_NEWLINE_REGEX = Regex("""\n{3,}""")
 
     private val ADAPTABLE_SOURCES = setOf(
-        "MANGA", "LIGHT_NOVEL", "VISUAL_NOVEL", "GAME", "VIDEO_GAME",
-        "WEB_NOVEL", "NOVEL", "WEB_MANGA", "COMIC", "DOUJINSHI",
-        "PICTURE_BOOK", "MULTIMEDIA_PROJECT", "LIVE_ACTION",
+        "MANGA",
+        "LIGHT_NOVEL",
+        "VISUAL_NOVEL",
+        "GAME",
+        "VIDEO_GAME",
+        "WEB_NOVEL",
+        "NOVEL",
+        "WEB_MANGA",
+        "COMIC",
+        "DOUJINSHI",
+        "PICTURE_BOOK",
+        "MULTIMEDIA_PROJECT",
+        "LIVE_ACTION",
+        "OTHER",
     )
-    private val SPECIAL_FORMATS = setOf("SPECIAL", "OVA", "ONA")
 }

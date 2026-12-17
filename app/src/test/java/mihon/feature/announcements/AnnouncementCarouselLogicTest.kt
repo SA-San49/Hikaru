@@ -12,7 +12,7 @@ class AnnouncementCarouselLogicTest {
     private fun entry(id: Int, release: Long?, title: String = "Anime $id") = AnnouncementEntry(
         mediaId = id,
         title = title,
-        category = AnnouncementCategory.NEW_SEASON,
+        category = AnnouncementCategory.TV,
         description = "",
         expectedYear = null,
         relatedAniListMediaId = null,

@@ -4,17 +4,24 @@ import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.preference.getEnum
 
 class AnnouncementsPreferences(private val preferenceStore: PreferenceStore) {
-    fun cacheBlob() = preferenceStore.getString("announcements_cache_v3", "")
 
-    fun lastFetchedAt() = preferenceStore.getLong("announcements_last_fetched_v3", 0L)
+    fun cacheBlob() = preferenceStore.getString("announcements_cache_v4", "")
 
-    fun categoryFilter() = preferenceStore.getString("announcements_category_filter", "")
+    fun lastFetchedAt() = preferenceStore.getLong("announcements_last_fetched_v4", 0L)
+
+    fun categoryFilter() = preferenceStore.getString("announcements_category_filter_v2", "")
 
     fun watchlistMediaIds() =
         preferenceStore.getStringSet("announcement_watchlist_media_ids", emptySet())
 
     fun notifiedReleaseDateMediaIds() =
         preferenceStore.getStringSet("announcement_notified_release_date_ids", emptySet())
+
+    fun seenAppAnnouncementIds() =
+        preferenceStore.getStringSet("app_announcement_seen_ids", emptySet())
+
+    fun readAppAnnouncementIds() =
+        preferenceStore.getStringSet("app_announcement_read_ids", emptySet())
 
     fun sort() = preferenceStore.getEnum(
         "announcements_sort",

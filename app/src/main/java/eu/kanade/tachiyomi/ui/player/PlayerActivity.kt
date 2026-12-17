@@ -93,7 +93,6 @@ import eu.kanade.tachiyomi.ui.player.settings.AdvancedPlayerPreferences
 import eu.kanade.tachiyomi.ui.player.settings.AudioPreferences
 import eu.kanade.tachiyomi.ui.player.settings.GesturePreferences
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
-import eu.kanade.tachiyomi.ui.player.utils.ChapterUtils
 import eu.kanade.tachiyomi.ui.player.utils.ChapterUtils.Companion.getStringRes
 import eu.kanade.tachiyomi.util.system.powerManager
 import eu.kanade.tachiyomi.util.system.toShareIntent
@@ -209,6 +208,8 @@ class PlayerActivity : BaseActivity() {
         private const val TG_LAVF_ANALYZE_SECS = "2.5"
         private const val TG_PROBE_ATTEMPTS = 15
         private const val TG_PROBE_DELAY_MS = 200L
+        private const val ANISKIP_DURATION_POLL_ATTEMPTS = 8
+        private const val ANISKIP_DURATION_POLL_DELAY_MS = 200L
         private val IMAGE_TRACK_CODECS = setOf("mjpeg", "png", "webp", "gif", "bmp", "tiff")
 
         fun newIntent(
@@ -1734,6 +1735,7 @@ class PlayerActivity : BaseActivity() {
         // Apply after mpv has created the subtitle tracks as well as before
         // loadfile; per-file subtitle defaults can otherwise win at this point.
         player.applySubtitlePreferences()
+        viewModel.resetEpisodeChapters()
         setMpvMediaTitle()
         setupPlayerOrientation()
         setupChapters()
@@ -1774,19 +1776,20 @@ class PlayerActivity : BaseActivity() {
         // aniSkip stuff
         viewModel.waitingSkipIntro = playerPreferences.waitingTimeIntroSkip().get()
         lifecycleScope.launchIO {
-            if (
-                viewModel.introSkipEnabled &&
+            var effectiveDuration = player.duration ?: viewModel.duration.value.toInt()
+            var tries = 0
+            while (effectiveDuration <= 0 && tries < ANISKIP_DURATION_POLL_ATTEMPTS && !player.isExiting) {
+                delay(ANISKIP_DURATION_POLL_DELAY_MS)
+                effectiveDuration = player.duration ?: viewModel.duration.value.toInt()
+                tries++
+            }
+            val aniSkipAllowed = viewModel.introSkipEnabled &&
                 playerPreferences.aniSkipEnabled().get() &&
-                !(playerPreferences.disableAniSkipOnChapters().get() && viewModel.chapters.value.isNotEmpty())
-            ) {
-                viewModel.aniSkipResponse(player.duration)?.let {
-                    viewModel.updateChapters(
-                        ChapterUtils.mergeChapters(
-                            currentChapters = viewModel.chapters.value,
-                            stamps = it,
-                            duration = player.duration,
-                        ),
-                    )
+                !(playerPreferences.disableAniSkipOnChapters().get() && viewModel.hasEmbeddedChapters())
+            if (!player.isExiting && aniSkipAllowed) {
+                val resolvedDuration = effectiveDuration.takeIf { it > 0 }
+                viewModel.aniSkipResponse(resolvedDuration)?.let { stamps ->
+                    viewModel.setAniSkipStamps(stamps, resolvedDuration)
                     viewModel.setChapter(viewModel.pos.value)
                 }
             }
@@ -1845,13 +1848,7 @@ class PlayerActivity : BaseActivity() {
             }
             ?: return
 
-        viewModel.updateChapters(
-            ChapterUtils.mergeChapters(
-                currentChapters = viewModel.chapters.value,
-                stamps = timestamps,
-                duration = player.duration,
-            ),
-        )
+        viewModel.setSourceTimestamps(timestamps, player.duration)
         viewModel.setChapter(viewModel.pos.value)
     }
 

@@ -23,6 +23,8 @@
 package eu.kanade.tachiyomi.ui.player
 
 import android.app.Application
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.ceil
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
@@ -263,6 +265,12 @@ class PlayerViewModel @JvmOverloads constructor(
     val selectedHosterVideoIndex = _selectedHosterVideoIndex.asStateFlow()
     private val _currentVideo = MutableStateFlow<Video?>(null)
     val currentVideo = _currentVideo.asStateFlow()
+
+    private val cachedAniSkipMalIds = ConcurrentHashMap<Long, Long>()
+    private var mpvChapters: List<IndexedSegment> = emptyList()
+    private var sourceTimestamps: List<TimeStamp> = emptyList()
+    private var aniSkipStamps: List<TimeStamp> = emptyList()
+    private var chapterDurationHint: Int? = null
 
     private val _chapters = MutableStateFlow<List<IndexedSegment>>(emptyList())
     val chapters = _chapters.asStateFlow()
@@ -813,13 +821,29 @@ class PlayerViewModel @JvmOverloads constructor(
         }
     }
 
+    fun resetEpisodeChapters() {
+        mpvChapters = emptyList()
+        sourceTimestamps = emptyList()
+        aniSkipStamps = emptyList()
+        chapterDurationHint = null
+        _chapters.update { emptyList() }
+        _currentChapter.update { null }
+        _skipIntroText.update { null }
+        waitingSkipIntro = defaultWaitingTime
+    }
+
+    fun hasEmbeddedChapters(): Boolean {
+        val hasRealMpvChapters = mpvChapters.any { it.start > 1f || it.name.isNotBlank() }
+        return hasRealMpvChapters || sourceTimestamps.isNotEmpty()
+    }
+
     fun loadChapters() {
-        val chapters = mutableListOf<IndexedSegment>()
-        val count = MPVLib.getPropertyInt("chapter-list/count")!!
+        val loaded = mutableListOf<IndexedSegment>()
+        val count = MPVLib.getPropertyInt("chapter-list/count") ?: 0
         for (i in 0 until count) {
             val title = MPVLib.getPropertyString("chapter-list/$i/title")
-            val time = MPVLib.getPropertyInt("chapter-list/$i/time")!!
-            chapters.add(
+            val time = MPVLib.getPropertyInt("chapter-list/$i/time") ?: continue
+            loaded.add(
                 IndexedSegment(
                     name = title.orEmpty(),
                     start = time.toFloat(),
@@ -827,7 +851,40 @@ class PlayerViewModel @JvmOverloads constructor(
                 ),
             )
         }
-        updateChapters(chapters.sortedBy { it.start })
+        mpvChapters = loaded.sortedBy { it.start }
+        rebuildChapters()
+    }
+
+    fun setSourceTimestamps(stamps: List<TimeStamp>, playerDuration: Int? = null) {
+        sourceTimestamps = stamps
+        if (playerDuration != null && playerDuration > 0) {
+            chapterDurationHint = playerDuration
+        }
+        rebuildChapters()
+    }
+
+    fun setAniSkipStamps(stamps: List<TimeStamp>, playerDuration: Int? = null) {
+        aniSkipStamps = stamps
+        if (playerDuration != null && playerDuration > 0) {
+            chapterDurationHint = playerDuration
+        }
+        rebuildChapters()
+    }
+
+    private fun rebuildChapters() {
+        val combinedStamps = sourceTimestamps + aniSkipStamps
+        val effectiveDuration = chapterDurationHint?.takeIf { it > 0 }
+            ?: duration.value.toInt().takeIf { it > 0 }
+        val merged = if (combinedStamps.isEmpty()) {
+            mpvChapters.sortedBy { it.start }
+        } else {
+            ChapterUtils.mergeChapters(
+                currentChapters = mpvChapters,
+                stamps = combinedStamps,
+                duration = effectiveDuration,
+            )
+        }
+        _chapters.update { merged }
     }
 
     fun updateChapters(chapters: List<IndexedSegment>) {
@@ -3007,32 +3064,63 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     /**
-     * Returns the response of the AniSkipApi for this episode.
-     * just works if tracking is enabled.
+     * Returns AniSkip timestamps for this episode. Uses linked MAL/AniList trackers first,
+     * and falls back to resolving the MAL ID via AniList title search when untracked.
      */
     suspend fun aniSkipResponse(playerDuration: Int?): List<TimeStamp>? {
-        val animeId = currentAnime.value?.id ?: return null
+        val anime = currentAnime.value ?: return null
+        val animeId = anime.id
+        val episodeNumber = currentEpisode.value?.episode_number?.toInt()?.let {
+            if (it <= 0) 1 else it
+        } ?: 1
+        val api = AniSkipApi()
         val trackerManager = Injekt.get<TrackerManager>()
-        var malId: Long?
-        val episodeNumber = currentEpisode.value?.episode_number?.toInt() ?: return null
-        if (getTracks.await(animeId).isEmpty()) {
-            logcat { "AniSkip: No tracks found for anime $animeId" }
+        val tracks = getTracks.await(animeId)
+        var malId = resolveMalIdFromTracks(tracks, trackerManager, api)
+        if (malId <= 0L) {
+            malId = cachedAniSkipMalIds[animeId] ?: resolveMalIdByTitle(anime, api).also { resolved ->
+                if (resolved > 0L) {
+                    cachedAniSkipMalIds[animeId] = resolved
+                }
+            }
+        }
+        if (malId <= 0L) {
+            logcat { "AniSkip: Unable to resolve MAL ID for anime $animeId (${anime.title})" }
             return null
         }
+        val effectiveDuration = playerDuration?.takeIf { it > 0 }?.toLong()
+            ?: duration.value.toLong().takeIf { it > 0L }
+            ?: 0L
+        return api.getResult(malId.toInt(), episodeNumber, effectiveDuration)
+    }
 
-        getTracks.await(animeId).map { track ->
+    private fun resolveMalIdFromTracks(
+        tracks: List<tachiyomi.domain.track.model.Track>,
+        trackerManager: TrackerManager,
+        api: AniSkipApi,
+    ): Long {
+        for (track in tracks) {
             val tracker = trackerManager.get(track.trackerId)
-            malId = when (tracker) {
+            val candidate = when (tracker) {
                 is MyAnimeList -> track.remoteId
-                is Anilist -> AniSkipApi().getMalIdFromAL(track.remoteId)
-                else -> null
+                is Anilist -> api.getMalIdFromAL(track.remoteId)
+                else -> 0L
             }
-            val duration = playerDuration ?: return null
-            return malId?.let {
-                AniSkipApi().getResult(it.toInt(), episodeNumber, duration.toLong())
-            }
+            if (candidate > 0L) return candidate
         }
-        return null
+        return 0L
+    }
+
+    private fun resolveMalIdByTitle(anime: Anime, api: AniSkipApi): Long {
+        val candidates = listOf(anime.ogTitle, anime.title)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        for (candidate in candidates) {
+            val id = api.searchMalIdByTitle(candidate)
+            if (id > 0L) return id
+        }
+        return 0L
     }
 
     val introSkipEnabled = playerPreferences.enableSkipIntro().get()
@@ -3043,44 +3131,76 @@ class PlayerViewModel @JvmOverloads constructor(
     var waitingSkipIntro = defaultWaitingTime
 
     fun setChapter(position: Float) {
-        getCurrentChapter(position)?.let { (chapterIndex, chapter) ->
-            if (currentChapter.value != chapter) {
-                _currentChapter.update { _ -> chapter }
+        val currentMatch = getCurrentChapter(position)
+        if (currentMatch == null) {
+            if (currentChapter.value != null) {
+                _currentChapter.update { null }
             }
-
-            if (!introSkipEnabled) {
-                return
-            }
-
-            if (chapter.chapterType == ChapterType.Other) {
-                _skipIntroText.update { _ -> null }
-                waitingSkipIntro = defaultWaitingTime
-            } else {
-                val nextChapterPos = chapters.value.getOrNull(chapterIndex + 1)?.start ?: pos.value
-
-                if (netflixStyle) {
-                    // show a toast with the seconds before the skip
-                    if (waitingSkipIntro == defaultWaitingTime) {
-                        activity.showToast(
-                            "Skip Intro: ${activity.stringResource(
-                                MR.strings.player_aniskip_dontskip_toast,
-                                chapter.name,
-                                waitingSkipIntro,
-                            )}",
-                        )
-                    }
-                    showSkipIntroButton(chapter, nextChapterPos, waitingSkipIntro)
-                    waitingSkipIntro--
-                } else if (autoSkip) {
-                    seekToWithText(
-                        seekValue = nextChapterPos.toInt(),
-                        text = activity.stringResource(MR.strings.player_intro_skipped, chapter.name),
-                    )
-                } else {
-                    updateSkipIntroButton(chapter.chapterType)
-                }
-            }
+            _skipIntroText.update { null }
+            waitingSkipIntro = defaultWaitingTime
+            return
         }
+        val (chapterIndex, chapter) = currentMatch
+        val chapterChanged = currentChapter.value != chapter
+        if (chapterChanged) {
+            _currentChapter.update { _ -> chapter }
+            waitingSkipIntro = defaultWaitingTime
+        }
+
+        if (!introSkipEnabled) {
+            return
+        }
+
+        if (chapter.chapterType == ChapterType.Other) {
+            _skipIntroText.update { _ -> null }
+            waitingSkipIntro = defaultWaitingTime
+            return
+        }
+
+        val nextChapterPos = resolveNextChapterPosition(chapterIndex, chapter)
+        if (netflixStyle) {
+            if (waitingSkipIntro == defaultWaitingTime) {
+                activity.showToast(
+                    "Skip Intro: ${activity.stringResource(
+                        MR.strings.player_aniskip_dontskip_toast,
+                        chapter.name,
+                        waitingSkipIntro,
+                    )}",
+                )
+            }
+            showSkipIntroButton(chapter, nextChapterPos, waitingSkipIntro)
+            waitingSkipIntro--
+        } else if (autoSkip) {
+            skipChapterTo(
+                nextChapterPos = nextChapterPos,
+                text = activity.stringResource(MR.strings.player_intro_skipped, chapter.name),
+            )
+        } else {
+            updateSkipIntroButton(chapter.chapterType)
+        }
+    }
+
+    private fun resolveNextChapterPosition(chapterIndex: Int, chapter: IndexedSegment): Float {
+        val nextStart = chapters.value.getOrNull(chapterIndex + 1)?.start
+        if (nextStart != null && nextStart > chapter.start) {
+            return nextStart
+        }
+        val totalDuration = duration.value
+        if (totalDuration > chapter.start + END_CHAPTER_MARGIN_SEC) {
+            return (totalDuration - END_CHAPTER_MARGIN_SEC).coerceAtLeast(chapter.start)
+        }
+        return pos.value
+    }
+
+    private fun skipChapterTo(nextChapterPos: Float, text: String) {
+        val seekValue = ceil(nextChapterPos.toDouble()).toInt()
+        _isSeekingForwards.value = seekValue >= pos.value.toInt()
+        _doubleTapSeekAmount.value = seekValue - pos.value.toInt()
+        _seekText.update { _ -> text }
+        _skipIntroText.update { _ -> null }
+        waitingSkipIntro = defaultWaitingTime
+        seekTo(seekValue, precise = true)
+        if (showSeekBar) showSeekBar()
     }
 
     private fun updateSkipIntroButton(chapterType: ChapterType) {
@@ -3101,8 +3221,8 @@ class PlayerViewModel @JvmOverloads constructor(
             if (waitingTime > 0) {
                 _skipIntroText.update { _ -> activity.stringResource(MR.strings.player_aniskip_dontskip) }
             } else {
-                seekToWithText(
-                    seekValue = nextChapterPos.toInt(),
+                skipChapterTo(
+                    nextChapterPos = nextChapterPos,
                     text = activity.stringResource(MR.strings.player_aniskip_skip, chapter.name),
                 )
             }
@@ -3120,10 +3240,9 @@ class PlayerViewModel @JvmOverloads constructor(
                 return
             }
 
-            val nextChapterPos = chapters.value.getOrNull(chapterIndex + 1)?.start ?: pos.value
-
-            seekToWithText(
-                seekValue = nextChapterPos.toInt(),
+            val nextChapterPos = resolveNextChapterPosition(chapterIndex, chapter)
+            skipChapterTo(
+                nextChapterPos = nextChapterPos,
                 text = activity.stringResource(MR.strings.player_aniskip_skip, chapter.name),
             )
         }
@@ -3189,3 +3308,5 @@ fun CustomButton.executeLongPress() {
 fun Float.normalize(inMin: Float, inMax: Float, outMin: Float, outMax: Float): Float {
     return (this - inMin) * (outMax - outMin) / (inMax - inMin) + outMin
 }
+
+private const val END_CHAPTER_MARGIN_SEC = 0.5f

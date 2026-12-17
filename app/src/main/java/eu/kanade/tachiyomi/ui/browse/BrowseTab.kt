@@ -87,6 +87,13 @@ data object BrowseTab : Tab {
             extensionsScreenModel.state.map { it.searchQuery }.distinctUntilChanged()
         }.collectAsStateFlow(initial = extensionsScreenModel.state.value.searchQuery)
         val announcementsScreenModel = rememberScreenModel { AnnouncementsScreenModel() }
+        LaunchedEffect(announcementsScreenModel) {
+            announcementsScreenModel.ensureAppAnnouncementsLoaded()
+        }
+        val hasUnreadAppAnnouncements by remember(announcementsScreenModel) {
+            announcementsScreenModel.appState.map { it.hasUnreadBadge }.distinctUntilChanged()
+        }.collectAsStateFlow(initial = false)
+        val selectedAnnouncementSection = announcementsScreenModel.selectedSectionIndex
         val hasAnnouncementsFilters by remember(announcementsScreenModel) {
             announcementsScreenModel.state.map { state ->
                 val s = state as? AnnouncementsScreenModel.State.Success
@@ -113,6 +120,8 @@ data object BrowseTab : Tab {
             effectivePanorama,
             announcementsScreenModel,
             hasAnnouncementsFilters,
+            hasUnreadAppAnnouncements,
+            selectedAnnouncementSection,
             activeFilterTint,
             filterTitle,
         ) {
@@ -153,20 +162,27 @@ data object BrowseTab : Tab {
                 add(
                     eu.kanade.presentation.components.TabContent(
                         titleRes = MR.strings.announcements,
+                        showDotBadge = hasUnreadAppAnnouncements,
                         searchEnabled = false,
-                        actions = persistentListOf(
-                            AppBar.Action(
-                                title = filterTitle,
-                                icon = Icons.Outlined.FilterList,
-                                iconTint = if (hasAnnouncementsFilters) activeFilterTint else null,
-                                onClick = { announcementsScreenModel.openFilters() },
-                            ),
-                            AppBar.Action(
-                                title = "Reload",
-                                icon = Icons.Outlined.Refresh,
-                                onClick = { announcementsScreenModel.load(forceRefresh = true) },
-                            ),
-                        ),
+                        actions = buildList {
+                            if (selectedAnnouncementSection == AnnouncementsScreenModel.SECTION_ANIME) {
+                                add(
+                                    AppBar.Action(
+                                        title = filterTitle,
+                                        icon = Icons.Outlined.FilterList,
+                                        iconTint = if (hasAnnouncementsFilters) activeFilterTint else null,
+                                        onClick = { announcementsScreenModel.openFilters() },
+                                    ),
+                                )
+                            }
+                            add(
+                                AppBar.Action(
+                                    title = "Reload",
+                                    icon = Icons.Outlined.Refresh,
+                                    onClick = { announcementsScreenModel.refreshActiveSection() },
+                                ),
+                            )
+                        }.toPersistentList(),
                         content = { contentPadding, _ ->
                             AnnouncementsTab.Content(contentPadding, announcementsScreenModel)
                         },

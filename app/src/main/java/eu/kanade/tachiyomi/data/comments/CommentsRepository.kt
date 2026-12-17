@@ -45,6 +45,7 @@ class CommentsRepository(
 
     private val _deletedAnnouncementIds = MutableStateFlow<Set<Long>>(emptySet())
     private val _announcementSyncVersion = MutableStateFlow(0L)
+    val announcementSyncVersion: StateFlow<Long> = _announcementSyncVersion.asStateFlow()
 
     fun currentDeletedAnnouncementIds(): Set<Long> = _deletedAnnouncementIds.value
 
