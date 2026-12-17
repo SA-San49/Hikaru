@@ -76,7 +76,7 @@ import eu.kanade.presentation.anime.components.CreditDetailsDialog
 import eu.kanade.tachiyomi.animesource.model.Credit
 import eu.kanade.tachiyomi.extension.ExtensionManager
 import eu.kanade.tachiyomi.extension.model.Extension
-import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseAnimeSourceScreen
+import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceScreen
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.GlobalSearchScreen
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
@@ -310,7 +310,7 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                 onSelectExtension = { extension ->
                     searchChooserQuery = null
                     val sourceId = extension.sources.firstOrNull()?.id ?: return@SourceChooserDialog
-                    navigator.push(BrowseAnimeSourceScreen(sourceId, activeQuery))
+                    navigator.push(BrowseSourceScreen(sourceId, activeQuery))
                 },
                 onSearchAllSources = {
                     searchChooserQuery = null
