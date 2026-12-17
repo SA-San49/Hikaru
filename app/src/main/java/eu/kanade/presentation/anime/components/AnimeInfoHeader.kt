@@ -67,6 +67,7 @@ import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -83,6 +84,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -170,7 +172,12 @@ fun AnimeInfoBox(
         val context = LocalContext.current
         val uiPreferences = remember { Injekt.get<eu.kanade.domain.ui.UiPreferences>() }
         val animatedTransitions by uiPreferences.animatedTransitions().collectAsState()
-        val backdropImageRequest = remember(anime.id, anime.thumbnailUrl, anime.coverLastModified, animatedTransitions) {
+        val backdropImageRequest = remember(
+            anime.id,
+            anime.thumbnailUrl,
+            anime.coverLastModified,
+            animatedTransitions,
+        ) {
             ImageRequest.Builder(context)
                 .data(anime.asAnimeCover())
                 .crossfade(animatedTransitions)
@@ -1024,3 +1031,4 @@ private fun RowScope.AnimeActionButton(
         }
     }
 }
+private const val BACKDROP_ASPECT_RATIO = 1.5f

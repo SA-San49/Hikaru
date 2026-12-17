@@ -84,7 +84,10 @@ class AniListNextEpisodeLookup {
                 titleEnglish = title?.english,
                 titleRomaji = title?.romaji,
                 titleNative = title?.native,
-                coverImageUrl = coverImage?.large.orEmpty(),
+                coverImageUrl = coverImage?.extraLarge?.takeIf { it.isNotBlank() }
+                    ?: coverImage?.large?.takeIf { it.isNotBlank() }
+                    ?: coverImage?.medium?.takeIf { it.isNotBlank() }
+                    .orEmpty(),
                 totalEpisodes = episodes,
                 averageScore = averageScore,
                 format = format,
@@ -100,7 +103,9 @@ class AniListNextEpisodeLookup {
         private const val API_URL = "https://graphql.anilist.co/"
         private const val PAGE_SIZE = 50
         private const val QUERY =
-            "query NextAiring(\$ids:[Int],\$perPage:Int){Page(page:1,perPage:\$perPage){media(id_in:\$ids,type:ANIME){id status episodes averageScore format isAdult genres title{userPreferred english romaji native}coverImage{large}nextAiringEpisode{id airingAt episode}}}}"
+            "query NextAiring(\$ids:[Int],\$perPage:Int){Page(page:1,perPage:\$perPage){media(id_in:\$ids,type:ANIME)" +
+                "{id status episodes averageScore format isAdult genres title{userPreferred english romaji native}" +
+                "coverImage{extraLarge large medium}nextAiringEpisode{id airingAt episode}}}}"
     }
 }
 
@@ -142,7 +147,11 @@ private data class LookupTitle(
 )
 
 @Serializable
-private data class LookupCover(val large: String? = null)
+private data class LookupCover(
+    val extraLarge: String? = null,
+    val large: String? = null,
+    val medium: String? = null,
+)
 
 @Serializable
 private data class LookupNextAiring(

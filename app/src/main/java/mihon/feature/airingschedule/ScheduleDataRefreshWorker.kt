@@ -4,31 +4,39 @@ import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.Data
 import androidx.work.WorkRequest
 import androidx.work.WorkerParameters
+import coil3.ImageLoader
+import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
+import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.util.system.DeviceUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import mihon.feature.airingschedule.notification.ScheduleNotifications
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.File
 import java.time.DayOfWeek
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.temporal.TemporalAdjusters
 import java.util.concurrent.TimeUnit
 
 /**
- * Periodic WorkManager job that automatically refreshes the weekly airing schedule
- * from the selected primary schedule source and caches it locally. Frequency is configurable by
- * the user (1–7 days). Disabled by default.
+ * Background WorkManager job that refreshes the weekly airing schedule, warms posters in parallel,
+ * optionally preloads next week's 7-day schedule in advance, and prunes expired caches.
  */
 class ScheduleDataRefreshWorker(
     private val context: Context,
@@ -36,92 +44,245 @@ class ScheduleDataRefreshWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val schedulePrefs = Injekt.get<SchedulePreferences>()
+        val primarySource = schedulePrefs.primarySource().get()
         try {
-            val schedulePrefs = Injekt.get<SchedulePreferences>()
-
+            val onlyPreloadNextWeek = inputData.getBoolean(INPUT_ONLY_PRELOAD_NEXT_WEEK, false)
             val forceRefresh = inputData.getBoolean(INPUT_FORCE_REFRESH, false)
-            if (!forceRefresh && !schedulePrefs.scheduleAutoRefreshEnabled().get()) {
-                return@withContext Result.success()
-            }
 
             val repository = AiringScheduleRepository()
             val includeAdult = schedulePrefs.showAdultContent().get()
             val titleLanguage = schedulePrefs.titleLanguage().get()
-            val primarySource = schedulePrefs.primarySource().get()
-
             val zone = ZoneId.systemDefault()
             val now = ZonedDateTime.now(zone)
             val weekStart = now.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
                 .toLocalDate().atStartOfDay(zone)
-            val weekEnd = weekStart.plusDays(7)
+            val weekEnd = weekStart.plusDays(DAYS_PER_WEEK)
+            val currentWeekStartEpoch = weekStart.toEpochSecond()
 
-            val entries = repository.getWeeklySchedule(
-                weekStart.toEpochSecond(),
-                weekEnd.toEpochSecond(),
+            val cacheManager = SchedulePosterCacheManager.shared(context)
+            val networkHelper = Injekt.get<NetworkHelper>()
+            val executor = PosterResampleExecutor.shared
+                ?: PosterResampleExecutor(DeviceUtil.isLowRamDevice(context)).also {
+                    PosterResampleExecutor.shared = it
+                }
+
+            if (onlyPreloadNextWeek) {
+                if (!schedulePrefs.preloadNextWeekSchedule().get()) {
+                    clearNextWeekCache(context)
+                    return@withContext Result.success()
+                }
+                preloadNextWeekData(
+                    repository = repository,
+                    schedulePrefs = schedulePrefs,
+                    cacheManager = cacheManager,
+                    networkHelper = networkHelper,
+                    executor = executor,
+                    nextWeekStartEpoch = weekEnd.toEpochSecond(),
+                    nextWeekEndEpoch = weekEnd.plusDays(DAYS_PER_WEEK).toEpochSecond(),
+                    includeAdult = includeAdult,
+                    titleLanguage = titleLanguage,
+                    primarySource = primarySource,
+                )
+                return@withContext Result.success()
+            }
+
+            if (!forceRefresh && !schedulePrefs.scheduleAutoRefreshEnabled().get()) {
+                return@withContext Result.success()
+            }
+
+            cacheManager.invalidateForSourceChange(newSource = primarySource)
+
+            val result = repository.getScheduleWithStatus(
+                rangeStart = currentWeekStartEpoch,
+                rangeEnd = weekEnd.toEpochSecond(),
                 includeAdult = includeAdult,
                 titleLanguage = titleLanguage,
                 primarySource = primarySource,
             )
 
+            schedulePrefs.recordFetchResult(result)
+            val cachedIncludesAdult = includeAdult ||
+                result.activeSource == SchedulePreferences.ScheduleSource.ANILIST
+
             writeCache(
                 context = context,
-                weekStartEpoch = weekStart.toEpochSecond(),
-                entries = entries,
+                weekStartEpoch = currentWeekStartEpoch,
+                entries = result.entries,
                 titleLanguage = titleLanguage,
                 primarySource = primarySource,
+                includesAdult = cachedIncludesAdult,
             )
 
-            // Re-arm alarms for any anime the user subscribed to "notify every episode" for.
-            // Series alarms are only ever scheduled from whichever week is currently loaded in
-            // the UI, so without this, a series subscription silently stops alerting once the
-            // originally-loaded week's episodes are exhausted. This periodic refresh (which runs
-            // independently of the Schedule tab being open) re-schedules alarms for each newly
-            // fetched week's unaired episodes belonging to a subscribed series.
+            cacheManager.preloadEntries(
+                entries = result.entries,
+                weekStartEpoch = currentWeekStartEpoch,
+                schedulePrefs = schedulePrefs,
+                callFactory = networkHelper.client,
+                executor = executor,
+            )
+
+            val currentMonth = YearMonth.from(now)
+            runCatching {
+                val monthResult = repository.getMonthlySchedule(
+                    yearMonth = currentMonth,
+                    includeAdult = includeAdult,
+                    titleLanguage = titleLanguage,
+                    primarySource = primarySource,
+                )
+                writeMonthCache(
+                    context = context,
+                    yearMonth = currentMonth,
+                    entries = monthResult.entries,
+                    titleLanguage = titleLanguage,
+                    primarySource = primarySource,
+                    includesAdult = includeAdult || monthResult.activeSource == SchedulePreferences.ScheduleSource.ANILIST,
+                )
+                cacheManager.registerMonthEntries(monthResult.entries)
+            }
+
+            var nextWeekUrls = emptySet<String>()
+            if (schedulePrefs.preloadNextWeekSchedule().get()) {
+                runCatching {
+                    val nextEntries = preloadNextWeekData(
+                        repository = repository,
+                        schedulePrefs = schedulePrefs,
+                        cacheManager = cacheManager,
+                        networkHelper = networkHelper,
+                        executor = executor,
+                        nextWeekStartEpoch = weekEnd.toEpochSecond(),
+                        nextWeekEndEpoch = weekEnd.plusDays(DAYS_PER_WEEK).toEpochSecond(),
+                        includeAdult = includeAdult,
+                        titleLanguage = titleLanguage,
+                        primarySource = primarySource,
+                    )
+                    nextWeekUrls = nextEntries.mapNotNull { it.coverImageUrl.takeIf(String::isNotBlank) }.toSet()
+                }
+            } else {
+                clearNextWeekCache(context)
+            }
+
+            val activeUrls = result.entries.mapNotNull { it.coverImageUrl.takeIf(String::isNotBlank) }.toSet()
+            cacheManager.purgeEndedWeeks(
+                currentWeekStartEpoch = currentWeekStartEpoch,
+                activeWeekUrls = activeUrls,
+                nextWeekUrls = nextWeekUrls,
+            )
+
             val seriesIds = schedulePrefs.notifySeriesMediaIds().get()
             if (seriesIds.isNotEmpty()) {
-                entries
-                    .filter { it.mediaId.toString() in seriesIds && !it.hasAired() }
-                    .forEach { mihon.feature.airingschedule.notification.ScheduleNotifications.ensureScheduled(context, it) }
+                val delayMinutes = ScheduleNotifications.currentDelayMinutes()
+                result.entries
+                    .filter { it.mediaId.toString() in seriesIds && ScheduleNotifications.isUpcoming(it, delayMinutes) }
+                    .forEach { ScheduleNotifications.ensureScheduled(context, it) }
             }
 
             schedulePrefs.scheduleLastAutoRefresh().set(System.currentTimeMillis())
             Result.success()
-        } catch (_: Exception) {
-            // WorkManager will retry this with the exponential backoff policy configured in
-            // `schedule()` below, so a transient failure here (rate limiting, no network, etc.)
-            // self-heals without any user action.
+        } catch (e: Exception) {
+            schedulePrefs.recordFetchFailure(primarySource, e.message)
             Result.retry()
         }
     }
 
+    private suspend fun preloadNextWeekData(
+        repository: AiringScheduleRepository,
+        schedulePrefs: SchedulePreferences,
+        cacheManager: SchedulePosterCacheManager,
+        networkHelper: NetworkHelper,
+        executor: PosterResampleExecutor,
+        nextWeekStartEpoch: Long,
+        nextWeekEndEpoch: Long,
+        includeAdult: Boolean,
+        titleLanguage: SchedulePreferences.TitleLanguage,
+        primarySource: SchedulePreferences.ScheduleSource,
+    ): List<AiringScheduleEntry> {
+        val nextResult = repository.getScheduleWithStatus(
+            rangeStart = nextWeekStartEpoch,
+            rangeEnd = nextWeekEndEpoch,
+            includeAdult = includeAdult,
+            titleLanguage = titleLanguage,
+            primarySource = primarySource,
+        )
+        val cachedIncludesAdult = includeAdult ||
+            nextResult.activeSource == SchedulePreferences.ScheduleSource.ANILIST
+        writeNextWeekCache(
+            context = context,
+            weekStartEpoch = nextWeekStartEpoch,
+            entries = nextResult.entries,
+            titleLanguage = titleLanguage,
+            primarySource = primarySource,
+            includesAdult = cachedIncludesAdult,
+        )
+        cacheManager.preloadEntries(
+            entries = nextResult.entries,
+            weekStartEpoch = nextWeekStartEpoch,
+            schedulePrefs = schedulePrefs,
+            callFactory = networkHelper.client,
+            executor = executor,
+        )
+        return nextResult.entries
+    }
+
     companion object {
         private const val WORK_NAME = "ScheduleDataRefreshWorker"
+        private const val IMMEDIATE_WORK_NAME = "ScheduleDataRefreshWorker.immediate"
+        private const val NEXT_WEEK_WORK_NAME = "ScheduleDataRefreshWorker.preloadNextWeek"
+        private const val INPUT_FORCE_REFRESH = "force_refresh"
+        private const val INPUT_ONLY_PRELOAD_NEXT_WEEK = "only_preload_next_week"
+        private const val SCHEDULE_CACHE_FILE = "schedule_cache.json"
+        private const val NEXT_WEEK_CACHE_FILE = "next_week_schedule_cache.json"
+        private const val MONTH_CACHE_DIR = "schedule_month_cache"
+        private const val IMMEDIATE_DELAY_MS = 300L
+        private const val DAYS_PER_WEEK = 7L
+        private const val HOURS_PER_STALE_WINDOW = 12L
+        private const val HOURS_PER_DAY = 24L
+        private const val SECONDS_PER_HOUR = 3600L
+        private const val MILLIS_PER_SECOND = 1000L
+        private const val MAX_CACHED_MONTHS = 6
         private val cacheJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-        private fun Context.cacheFile() = java.io.File(filesDir, "schedule_cache.json")
 
-        fun schedule(context: Context, frequency: SchedulePreferences.AutoRefreshFrequency) {
+        fun schedule(
+            context: Context,
+            frequency: SchedulePreferences.AutoRefreshFrequency,
+            replaceExisting: Boolean = false,
+        ) {
             val days = frequency.toDays()
             val request = PeriodicWorkRequestBuilder<ScheduleDataRefreshWorker>(days, TimeUnit.DAYS)
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
-                        .setRequiresBatteryNotLow(true)
                         .build(),
                 )
-                // If a refresh attempt fails (e.g. transient network/rate-limit issue), WorkManager
-                // retries with growing delays instead of hammering the API or giving up until the
-                // next full period, so the "one week ends, next week fails to load" scenario
-                // self-heals well before the week is over.
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS)
                 .build()
+            val policy = if (replaceExisting) {
+                ExistingPeriodicWorkPolicy.UPDATE
+            } else {
+                ExistingPeriodicWorkPolicy.KEEP
+            }
             WorkManager.getInstance(context)
-                .enqueueUniquePeriodicWork(WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, request)
+                .enqueueUniquePeriodicWork(WORK_NAME, policy, request)
+        }
+
+        fun ensureScheduled(context: Context) {
+            val prefs = Injekt.get<SchedulePreferences>()
+            if (prefs.scheduleAutoRefreshEnabled().get()) {
+                schedule(
+                    context = context,
+                    frequency = prefs.scheduleAutoRefreshFrequency().get(),
+                    replaceExisting = false,
+                )
+            } else {
+                cancel(context)
+            }
         }
 
         fun refreshNow(context: Context) {
             val request = OneTimeWorkRequestBuilder<ScheduleDataRefreshWorker>()
                 .setInputData(Data.Builder().putBoolean(INPUT_FORCE_REFRESH, true).build())
+                .setInitialDelay(IMMEDIATE_DELAY_MS, TimeUnit.MILLISECONDS)
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -129,60 +290,240 @@ class ScheduleDataRefreshWorker(
                 )
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
-                "ScheduleDataRefreshWorker.immediate",
+                IMMEDIATE_WORK_NAME,
                 ExistingWorkPolicy.REPLACE,
                 request,
             )
         }
 
-        private const val INPUT_FORCE_REFRESH = "force_refresh"
+        fun preloadNextWeekNow(context: Context) {
+            val request = OneTimeWorkRequestBuilder<ScheduleDataRefreshWorker>()
+                .setInputData(Data.Builder().putBoolean(INPUT_ONLY_PRELOAD_NEXT_WEEK, true).build())
+                .setInitialDelay(IMMEDIATE_DELAY_MS, TimeUnit.MILLISECONDS)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build(),
+                )
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                NEXT_WEEK_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                request,
+            )
+        }
 
         fun cancel(context: Context) {
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
         }
 
+        @OptIn(ExperimentalSerializationApi::class)
         suspend fun readCache(context: Context): ScheduleCacheData? = withContext(Dispatchers.IO) {
             try {
-                val file = context.cacheFile()
+                val file = File(context.filesDir, SCHEDULE_CACHE_FILE)
                 if (!file.exists()) return@withContext null
-                val cache = cacheJson.decodeFromString(ScheduleCacheData.serializer(), file.readText())
+                val cache = file.inputStream().buffered().use {
+                    cacheJson.decodeFromStream(ScheduleCacheData.serializer(), it)
+                }
                 cache.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
             } catch (_: Exception) {
                 null
             }
         }
 
-        /**
-         * Persists a successfully fetched schedule to disk so it survives app process death and
-         * can be used as a fallback if a later refresh attempt fails. Safe to call regardless of
-         * whether auto-refresh is enabled. Also syncs upcoming exact air times to matched library anime.
-         */
         suspend fun writeCache(
             context: Context,
             weekStartEpoch: Long,
             entries: List<AiringScheduleEntry>,
             titleLanguage: SchedulePreferences.TitleLanguage,
             primarySource: SchedulePreferences.ScheduleSource,
-        ) =
-            withContext(Dispatchers.IO) {
-                if (entries.isEmpty()) return@withContext
-                try {
-                    val cacheData = ScheduleCacheData(
-                        cacheVersion = ScheduleCacheData.CURRENT_VERSION,
-                        fetchedAt = System.currentTimeMillis(),
-                        weekStartEpoch = weekStartEpoch,
-                        entries = entries,
-                        titleLanguage = titleLanguage.name,
-                        primarySource = primarySource.name,
-                    )
-                    val file = context.cacheFile()
-                    file.parentFile?.mkdirs()
-                    file.writeText(cacheJson.encodeToString(ScheduleCacheData.serializer(), cacheData))
-                    syncLibraryNextUpdate(entries)
-                } catch (_: Exception) {
-                    // Best-effort cache write; failing to persist shouldn't break the current load.
-                }
+            includesAdult: Boolean = true,
+        ) = withContext(Dispatchers.IO) {
+            if (entries.isEmpty()) return@withContext
+            try {
+                val cacheData = ScheduleCacheData(
+                    cacheVersion = ScheduleCacheData.CURRENT_VERSION,
+                    fetchedAt = System.currentTimeMillis(),
+                    weekStartEpoch = weekStartEpoch,
+                    entries = entries,
+                    titleLanguage = titleLanguage.name,
+                    primarySource = primarySource.name,
+                    includesAdult = includesAdult,
+                )
+                val file = File(context.filesDir, SCHEDULE_CACHE_FILE)
+                file.parentFile?.mkdirs()
+                file.writeText(cacheJson.encodeToString(ScheduleCacheData.serializer(), cacheData))
+                syncLibraryNextUpdate(entries)
+            } catch (_: Exception) {
+                // Best-effort cache write
             }
+        }
+
+        @OptIn(ExperimentalSerializationApi::class)
+        suspend fun readNextWeekCache(context: Context): ScheduleCacheData? = withContext(Dispatchers.IO) {
+            try {
+                val file = File(context.filesDir, NEXT_WEEK_CACHE_FILE)
+                if (!file.exists()) return@withContext null
+                val cache = file.inputStream().buffered().use {
+                    cacheJson.decodeFromStream(ScheduleCacheData.serializer(), it)
+                }
+                cache.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        suspend fun writeNextWeekCache(
+            context: Context,
+            weekStartEpoch: Long,
+            entries: List<AiringScheduleEntry>,
+            titleLanguage: SchedulePreferences.TitleLanguage,
+            primarySource: SchedulePreferences.ScheduleSource,
+            includesAdult: Boolean = true,
+        ) = withContext(Dispatchers.IO) {
+            if (entries.isEmpty()) return@withContext
+            try {
+                val cacheData = ScheduleCacheData(
+                    cacheVersion = ScheduleCacheData.CURRENT_VERSION,
+                    fetchedAt = System.currentTimeMillis(),
+                    weekStartEpoch = weekStartEpoch,
+                    entries = entries,
+                    titleLanguage = titleLanguage.name,
+                    primarySource = primarySource.name,
+                    includesAdult = includesAdult,
+                )
+                val file = File(context.filesDir, NEXT_WEEK_CACHE_FILE)
+                file.parentFile?.mkdirs()
+                file.writeText(cacheJson.encodeToString(ScheduleCacheData.serializer(), cacheData))
+            } catch (_: Exception) {
+                // Best-effort next-week cache write
+            }
+        }
+
+        suspend fun promoteNextWeekCacheIfMatching(
+            context: Context,
+            currentWeekStartEpoch: Long,
+            titleLanguage: SchedulePreferences.TitleLanguage,
+            primarySource: SchedulePreferences.ScheduleSource,
+            includeAdult: Boolean,
+        ): ScheduleCacheData? = withContext(Dispatchers.IO) {
+            val nextCache = readNextWeekCache(context) ?: return@withContext null
+            if (nextCache.weekStartEpoch < currentWeekStartEpoch) {
+                File(context.filesDir, NEXT_WEEK_CACHE_FILE).delete()
+                return@withContext null
+            }
+            if (nextCache.weekStartEpoch != currentWeekStartEpoch) {
+                return@withContext null
+            }
+            val matchesMeta = nextCache.titleLanguage == titleLanguage.name &&
+                nextCache.primarySource == primarySource.name
+            val adultOk = !includeAdult || nextCache.includesAdult
+            val matchesPrefs = nextCache.entries.isNotEmpty() && matchesMeta && adultOk
+            if (!matchesPrefs) {
+                File(context.filesDir, NEXT_WEEK_CACHE_FILE).delete()
+                return@withContext null
+            }
+            writeCache(
+                context = context,
+                weekStartEpoch = nextCache.weekStartEpoch,
+                entries = nextCache.entries,
+                titleLanguage = titleLanguage,
+                primarySource = primarySource,
+                includesAdult = nextCache.includesAdult,
+            )
+            File(context.filesDir, NEXT_WEEK_CACHE_FILE).delete()
+            nextCache
+        }
+
+        fun isNextWeekCacheReady(
+            cache: ScheduleCacheData?,
+            nextWeekStartEpoch: Long,
+            titleLanguage: SchedulePreferences.TitleLanguage,
+            primarySource: SchedulePreferences.ScheduleSource,
+            includeAdult: Boolean,
+            frequency: SchedulePreferences.AutoRefreshFrequency,
+        ): Boolean {
+            if (cache == null || cache.entries.isEmpty()) return false
+            if (cache.weekStartEpoch != nextWeekStartEpoch) return false
+            if (cache.primarySource != primarySource.name) return false
+            if (cache.titleLanguage != titleLanguage.name) return false
+            if (includeAdult && !cache.includesAdult) return false
+            return isCacheFresh(cache, frequency)
+        }
+
+        fun clearNextWeekCache(context: Context, imageLoader: ImageLoader? = null) {
+            WorkManager.getInstance(context).cancelUniqueWork(NEXT_WEEK_WORK_NAME)
+            File(context.filesDir, NEXT_WEEK_CACHE_FILE).delete()
+            val zone = ZoneId.systemDefault()
+            val weekStart = ZonedDateTime.now(zone)
+                .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+                .toLocalDate()
+                .atStartOfDay(zone)
+                .toEpochSecond()
+            SchedulePosterCacheManager.shared(context).purgeFutureWeeks(
+                currentWeekStartEpoch = weekStart,
+                imageLoader = imageLoader,
+            )
+        }
+
+        fun clearAllScheduleDataCaches(context: Context) {
+            File(context.filesDir, SCHEDULE_CACHE_FILE).delete()
+            File(context.filesDir, NEXT_WEEK_CACHE_FILE).delete()
+            File(context.filesDir, MONTH_CACHE_DIR).deleteRecursively()
+        }
+
+        @OptIn(ExperimentalSerializationApi::class)
+        suspend fun readMonthCache(
+            context: Context,
+            yearMonth: YearMonth,
+        ): ScheduleMonthCacheData? = withContext(Dispatchers.IO) {
+            try {
+                val file = File(File(context.filesDir, MONTH_CACHE_DIR), "$yearMonth.json")
+                if (!file.exists()) return@withContext null
+                val cache = file.inputStream().buffered().use {
+                    cacheJson.decodeFromStream(ScheduleMonthCacheData.serializer(), it)
+                }
+                cache.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        suspend fun writeMonthCache(
+            context: Context,
+            yearMonth: YearMonth,
+            entries: List<AiringScheduleEntry>,
+            titleLanguage: SchedulePreferences.TitleLanguage,
+            primarySource: SchedulePreferences.ScheduleSource,
+            includesAdult: Boolean = true,
+        ) = withContext(Dispatchers.IO) {
+            if (entries.isEmpty()) return@withContext
+            try {
+                val cacheData = ScheduleMonthCacheData(
+                    cacheVersion = ScheduleCacheData.CURRENT_VERSION,
+                    yearMonth = yearMonth.toString(),
+                    fetchedAt = System.currentTimeMillis(),
+                    entries = entries,
+                    titleLanguage = titleLanguage.name,
+                    primarySource = primarySource.name,
+                    includesAdult = includesAdult,
+                )
+                val file = File(File(context.filesDir, MONTH_CACHE_DIR), "$yearMonth.json")
+                file.parentFile?.mkdirs()
+                file.writeText(cacheJson.encodeToString(ScheduleMonthCacheData.serializer(), cacheData))
+                pruneOldMonthCaches(file.parentFile)
+            } catch (_: Exception) {
+                // Best-effort monthly cache write
+            }
+        }
+
+        private fun pruneOldMonthCaches(dir: File?) {
+            val files = dir?.listFiles()?.filter { it.name.endsWith(".json") } ?: return
+            if (files.size <= MAX_CACHED_MONTHS) return
+            files.sortedByDescending { it.lastModified() }
+                .drop(MAX_CACHED_MONTHS)
+                .forEach { it.delete() }
+        }
 
         suspend fun syncLibraryNextUpdate(entries: List<AiringScheduleEntry>) = withContext(Dispatchers.IO) {
             if (entries.isEmpty()) return@withContext
@@ -192,7 +533,7 @@ class ScheduleDataRefreshWorker(
                 val libraryAnime = getLibraryAnime.await()
                 if (libraryAnime.isEmpty()) return@withContext
 
-                val nowEpoch = System.currentTimeMillis() / 1000L
+                val nowEpoch = System.currentTimeMillis() / MILLIS_PER_SECOND
                 val upcomingEntries = entries.filter { it.airingAt >= nowEpoch }
 
                 val updates = mutableListOf<tachiyomi.domain.anime.model.AnimeUpdate>()
@@ -220,7 +561,7 @@ class ScheduleDataRefreshWorker(
                         .minByOrNull { it.airingAt }
 
                     if (matchedEntry != null) {
-                        val nextUpdateMillis = matchedEntry.airingAt * 1000L
+                        val nextUpdateMillis = matchedEntry.airingAt * MILLIS_PER_SECOND
                         if (item.anime.nextUpdate != nextUpdateMillis) {
                             updates.add(
                                 tachiyomi.domain.anime.model.AnimeUpdate(
@@ -229,13 +570,17 @@ class ScheduleDataRefreshWorker(
                                 ),
                             )
                         }
-                    } else if (item.anime.nextUpdate in 1 until ((nowEpoch - 86400L * 7) * 1000L)) {
-                        updates.add(
-                            tachiyomi.domain.anime.model.AnimeUpdate(
-                                id = item.anime.id,
-                                nextUpdate = 0L,
-                            ),
-                        )
+                    } else {
+                        val staleCutoffMillis =
+                            (nowEpoch - SECONDS_PER_HOUR * HOURS_PER_DAY * DAYS_PER_WEEK) * MILLIS_PER_SECOND
+                        if (item.anime.nextUpdate in 1 until staleCutoffMillis) {
+                            updates.add(
+                                tachiyomi.domain.anime.model.AnimeUpdate(
+                                    id = item.anime.id,
+                                    nextUpdate = 0L,
+                                ),
+                            )
+                        }
                     }
                 }
 
@@ -246,9 +591,22 @@ class ScheduleDataRefreshWorker(
         }
 
         fun isCacheFresh(cacheData: ScheduleCacheData, frequency: SchedulePreferences.AutoRefreshFrequency): Boolean {
-            val maxAge = frequency.toDays() * 24L * 60L * 60L * 1000L
+            val maxAge = frequency.toDays() * HOURS_PER_DAY * SECONDS_PER_HOUR * MILLIS_PER_SECOND
             val age = System.currentTimeMillis() - cacheData.fetchedAt
             return age < maxAge
+        }
+
+        fun isMonthCacheFresh(
+            cacheData: ScheduleMonthCacheData,
+            frequency: SchedulePreferences.AutoRefreshFrequency,
+            autoRefreshEnabled: Boolean,
+        ): Boolean {
+            val maxAge = if (autoRefreshEnabled) {
+                frequency.toDays() * HOURS_PER_DAY * SECONDS_PER_HOUR * MILLIS_PER_SECOND
+            } else {
+                TimeUnit.HOURS.toMillis(HOURS_PER_STALE_WINDOW)
+            }
+            return (System.currentTimeMillis() - cacheData.fetchedAt) < maxAge
         }
 
         private fun SchedulePreferences.AutoRefreshFrequency.toDays(): Long = when (this) {
@@ -265,15 +623,26 @@ class ScheduleDataRefreshWorker(
 
 @Serializable
 data class ScheduleCacheData(
-    // Bump when schedule/title matching semantics change so stale entries cannot mask fixes.
     val cacheVersion: Int? = null,
     val fetchedAt: Long,
     val weekStartEpoch: Long,
     val entries: List<AiringScheduleEntry>,
     val titleLanguage: String? = null,
     val primarySource: String? = null,
+    val includesAdult: Boolean = true,
 ) {
     companion object {
-        const val CURRENT_VERSION = 5
+        const val CURRENT_VERSION = 7
     }
 }
+
+@Serializable
+data class ScheduleMonthCacheData(
+    val cacheVersion: Int? = null,
+    val yearMonth: String,
+    val fetchedAt: Long,
+    val entries: List<AiringScheduleEntry>,
+    val titleLanguage: String? = null,
+    val primarySource: String? = null,
+    val includesAdult: Boolean = true,
+)

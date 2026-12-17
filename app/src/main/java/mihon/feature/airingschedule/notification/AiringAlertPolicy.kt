@@ -31,19 +31,11 @@ object AiringAlertPolicy {
         totalEpisodes != null && totalEpisodes > 0 && episode >= totalEpisodes
 
     /**
-     * Mirrors the delay the Schedule card applies to its countdown: a user-entered custom delay
-     * wins, otherwise the largest learned delay among the favourite sources. Returns null when
-     * no delay applies (countdown == official air time).
+     * Mirrors the delay the Schedule card applies to its countdown: returns the user-configured
+     * custom delay when non-zero, or null when no delay applies (countdown == official air time).
      */
-    fun effectiveDelayMinutes(
-        uploadDelayEnabled: Boolean,
-        customDelayMinutes: Long?,
-        favoriteSourceIds: Set<String>,
-        learnedDelays: Map<String, Long>,
-    ): Long? {
-        if (!uploadDelayEnabled) return null
-        return customDelayMinutes ?: favoriteSourceIds.mapNotNull { learnedDelays[it] }.maxOrNull()
-    }
+    fun effectiveDelayMinutes(customDelayMinutes: Long?): Long? =
+        customDelayMinutes?.takeIf { it != 0L }
 
     /** Epoch second at which the alert should fire: the same moment the card countdown hits zero. */
     fun notifyAtSeconds(officialAiringAt: Long, delayMinutes: Long?): Long =

@@ -23,7 +23,6 @@ import eu.kanade.tachiyomi.ui.player.settings.TtsPreferences
 import eu.kanade.tachiyomi.util.LocalHttpServerHolder
 import eu.kanade.tachiyomi.util.system.isDebugBuildType
 import mihon.feature.airingschedule.SchedulePreferences
-import mihon.feature.airingschedule.UploadDelayTracker
 import mihon.feature.announcements.AnnouncementsPreferences
 import tachiyomi.core.common.preference.AndroidPreferenceStore
 import tachiyomi.core.common.preference.PreferenceStore
@@ -116,7 +115,6 @@ class PreferenceModule(val app: Application) : InjektModule {
         // <-- AM (CONNECTIONS)
 
         addSingletonFactory { SchedulePreferences(get()) }
-        addSingletonFactory { UploadDelayTracker() }
         addSingletonFactory { AnnouncementsPreferences(get()) }
 
         addSingletonFactory {
