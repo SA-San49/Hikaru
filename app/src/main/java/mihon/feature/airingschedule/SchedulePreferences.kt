@@ -67,7 +67,7 @@ class SchedulePreferences(
 
     fun adaptivePosterResolution() = preferenceStore.getBoolean(
         "schedule_adaptive_poster_resolution",
-        true,
+        false,
     )
 
     fun adaptivePosterResolutionPreset() = preferenceStore.getEnum(

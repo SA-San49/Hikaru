@@ -320,7 +320,7 @@ object SettingsScheduleScreen : SearchableSettings {
                             val cardScale by schedulePreferences.posterCardScalePercent().collectAsState()
                             SchedulePosterSizePreferenceWidget(
                                 scalePercent = cardScale,
-                                adaptiveResolutionEnabled = true,
+                                adaptiveResolutionEnabled = false,
                                 resolutionPreset = PosterResolutionPreset.AUTO,
                                 onScaleChange = { updated ->
                                     val clamped = SchedulePreferences.clampPosterCardScalePercent(updated)
@@ -329,7 +329,7 @@ object SettingsScheduleScreen : SearchableSettings {
                                         reconcileAdaptivePosterCache(
                                             context = context,
                                             schedulePreferences = schedulePreferences,
-                                            adaptiveEnabled = true,
+                                            adaptiveEnabled = false,
                                             preset = PosterResolutionPreset.AUTO,
                                             cardScalePercent = clamped,
                                         )

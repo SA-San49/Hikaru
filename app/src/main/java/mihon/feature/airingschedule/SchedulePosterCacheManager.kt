@@ -421,7 +421,7 @@ class SchedulePosterCacheManager private constructor(
     ) = withContext(Dispatchers.IO) {
         if (entries.isEmpty()) return@withContext
 
-        val adaptiveEnabled = true
+        val adaptiveEnabled = false
         val preset = PosterResolutionPreset.AUTO
         val cardScalePercent = SchedulePreferences.clampPosterCardScalePercent(
             schedulePrefs.posterCardScalePercent().get(),

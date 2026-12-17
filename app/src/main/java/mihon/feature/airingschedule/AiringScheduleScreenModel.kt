@@ -69,7 +69,7 @@ class AiringScheduleScreenModel(
     private var lastObservedAutoRefresh = schedulePrefs.scheduleLastAutoRefresh().get()
     private var lastPreloadNextWeek = schedulePrefs.preloadNextWeekSchedule().get()
     private var lastAdaptiveSignature = SchedulePosterCacheManager.buildAdaptiveSignature(
-        adaptiveEnabled = true,
+        adaptiveEnabled = false,
         preset = PosterResolutionPreset.AUTO,
         cardScalePercent = SchedulePreferences.clampPosterCardScalePercent(
             schedulePrefs.posterCardScalePercent().get(),
@@ -122,7 +122,7 @@ class AiringScheduleScreenModel(
     }
 
     private fun currentPosterOptions(): SchedulePosterOptions = SchedulePosterOptions(
-        adaptiveResolution = true,
+        adaptiveResolution = false,
         resolutionPreset = PosterResolutionPreset.AUTO,
         cardScalePercent = SchedulePreferences.clampPosterCardScalePercent(
             schedulePrefs.posterCardScalePercent().get(),
@@ -202,7 +202,7 @@ class AiringScheduleScreenModel(
                     schedulePrefs.posterCardScalePercent().get(),
                 )
                 val adaptiveSignature = SchedulePosterCacheManager.buildAdaptiveSignature(
-                    adaptiveEnabled = true,
+                    adaptiveEnabled = false,
                     preset = PosterResolutionPreset.AUTO,
                     cardScalePercent = cardScale,
                 )
@@ -211,7 +211,7 @@ class AiringScheduleScreenModel(
                     lastAdaptiveSignature = adaptiveSignature
                     withIOContext {
                         posterCacheManager.invalidateForAdaptiveChange(
-                            adaptiveEnabled = true,
+                            adaptiveEnabled = false,
                             preset = PosterResolutionPreset.AUTO,
                             cardScalePercent = cardScale,
                             imageLoader = application.imageLoader,
@@ -455,7 +455,7 @@ class AiringScheduleScreenModel(
                 }
             withIOContext {
                 posterCacheManager.invalidateForAdaptiveChange(
-                    adaptiveEnabled = true,
+                    adaptiveEnabled = false,
                     preset = PosterResolutionPreset.AUTO,
                     cardScalePercent = cardScale,
                     imageLoader = application.imageLoader,

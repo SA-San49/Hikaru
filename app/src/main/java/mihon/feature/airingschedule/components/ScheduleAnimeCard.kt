@@ -85,7 +85,7 @@ private const val POSTER_FADE_MS = 220
 
 @Immutable
 data class SchedulePosterOptions(
-    val adaptiveResolution: Boolean = true,
+    val adaptiveResolution: Boolean = false,
     val resolutionPreset: PosterResolutionPreset = PosterResolutionPreset.AUTO,
     val cardScalePercent: Int = SchedulePreferences.DEFAULT_POSTER_CARD_SCALE_PERCENT,
 )
