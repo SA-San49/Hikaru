@@ -31,8 +31,8 @@ class AnnouncementsRepository(
     private val preferences: AnnouncementsPreferences = Injekt.get(),
 ) {
     private val client = networkHelper.client
-    private val api = AnnouncementsApi(networkHelper)
-    private val fallbackApi = AnnouncementsFallbackApi(client)
+    private val api = AnnouncementsApi(client)
+    private val fallbackApi = AnnouncementsFallbackApi(networkHelper)
     private val libraryScanner = LibraryRelationScanner(context = context, api = api)
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
