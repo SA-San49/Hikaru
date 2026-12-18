@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import eu.kanade.presentation.anime.components.MarkdownRender
 import eu.kanade.tachiyomi.data.comments.CommentTimestampFormatter
 import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
+import eu.kanade.tachiyomi.data.comments.model.CommentumRole
 import tachiyomi.presentation.core.components.material.PullRefresh
 import tachiyomi.presentation.core.util.plus
 
@@ -61,6 +62,13 @@ private val StateIconBoxSize = 68.dp
 private val StateIconInnerSize = 34.dp
 private val UrgentColor = Color(0xFFE53935)
 private val HighColor = Color(0xFFF57C00)
+private val OwnerRoleColor = Color(0xFFFFB300)
+private val AppOwnerRoleColor = Color(0xFFEC407A)
+private val SuperAdminRoleColor = Color(0xFFAB47BC)
+private val AdminRoleColor = Color(0xFF42A5F5)
+private val ModeratorRoleColor = Color(0xFF26A69A)
+private val StaffFallbackColor = Color(0xFF7E8CA4)
+private const val ROLE_BADGE_ALPHA = 0.16f
 
 @Composable
 internal fun AppAnnouncementsSection(
@@ -297,23 +305,31 @@ private fun AppAnnouncementCard(
                 overflow = TextOverflow.Ellipsis,
             )
 
-            val metaLine = buildString {
-                if (announcement.authorName.isNotBlank()) {
-                    append(announcement.authorName)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                StaffRoleBadge(role = announcement.authorRole)
+                val metaLine = buildString {
+                    if (announcement.authorName.isNotBlank()) {
+                        append(announcement.authorName)
+                    }
+                    if (publishedLabel.isNotBlank()) {
+                        if (isNotEmpty()) append(" · ")
+                        append(publishedLabel)
+                    }
                 }
-                if (publishedLabel.isNotBlank()) {
-                    if (isNotEmpty()) append(" · ")
-                    append(publishedLabel)
+                if (metaLine.isNotEmpty()) {
+                    Text(
+                        text = metaLine,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                 }
-            }
-            if (metaLine.isNotEmpty()) {
-                Text(
-                    text = metaLine,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
 
             if (announcement.shortDescription.isNotBlank() && (!isExpanded || announcement.fullContent.isBlank())) {
@@ -474,5 +490,45 @@ private fun AppErrorState(
         ) {
             Text("Retry")
         }
+    }
+}
+
+internal fun staffRoleBadgeLabel(role: CommentumRole?): String = when (role) {
+    CommentumRole.OWNER -> "OWNER"
+    CommentumRole.APP_OWNER -> "APP OWNER"
+    CommentumRole.SUPER_ADMIN -> "SUPER ADMIN"
+    CommentumRole.ADMIN -> "ADMIN"
+    CommentumRole.MODERATOR -> "MODERATOR"
+    CommentumRole.USER, null -> "STAFF"
+}
+
+private fun staffRoleBadgeColor(role: CommentumRole?): Color = when (role) {
+    CommentumRole.OWNER -> OwnerRoleColor
+    CommentumRole.APP_OWNER -> AppOwnerRoleColor
+    CommentumRole.SUPER_ADMIN -> SuperAdminRoleColor
+    CommentumRole.ADMIN -> AdminRoleColor
+    CommentumRole.MODERATOR -> ModeratorRoleColor
+    CommentumRole.USER, null -> StaffFallbackColor
+}
+
+@Composable
+private fun StaffRoleBadge(
+    role: CommentumRole?,
+    modifier: Modifier = Modifier,
+) {
+    val accent = staffRoleBadgeColor(role)
+    Surface(
+        shape = BadgeShape,
+        color = accent.copy(alpha = ROLE_BADGE_ALPHA),
+        modifier = modifier,
+    ) {
+        Text(
+            text = staffRoleBadgeLabel(role),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = accent,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+        )
     }
 }

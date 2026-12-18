@@ -34,6 +34,7 @@ import eu.kanade.tachiyomi.ui.browse.source.sourcesTab
 import eu.kanade.tachiyomi.ui.home.FeedManageScreen
 import eu.kanade.tachiyomi.ui.home.FeedTab
 import eu.kanade.tachiyomi.ui.main.MainActivity
+import mihon.feature.announcements.AnnouncementFetchScope
 import mihon.feature.announcements.AnnouncementSort
 import mihon.feature.announcements.AnnouncementsTab
 import mihon.feature.announcements.AnnouncementsScreenModel
@@ -68,7 +69,10 @@ data object BrowseTab : Tab {
         navigator.push(GlobalSearchScreen())
     }
 
-    private val switchToExtensionTabChannel = kotlinx.coroutines.channels.Channel<Unit>(1, kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    private val switchToExtensionTabChannel = kotlinx.coroutines.channels.Channel<Unit>(
+        1,
+        kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+    )
 
     fun showExtension() {
         switchToExtensionTabChannel.trySend(Unit)
@@ -97,7 +101,13 @@ data object BrowseTab : Tab {
         val hasAnnouncementsFilters by remember(announcementsScreenModel) {
             announcementsScreenModel.state.map { state ->
                 val s = state as? AnnouncementsScreenModel.State.Success
-                s != null && (s.selectedCategory != null || s.selectedYear != null || s.includeAdult || s.sort != AnnouncementSort.AIRING_SOON)
+                val scopeFiltered = s != null && (
+                    s.fetchScope != AnnouncementFetchScope.AUTO || s.libraryRadarOnly
+                    )
+                s != null && (
+                    s.selectedCategory != null || scopeFiltered || s.includeAdult ||
+                        s.sort != AnnouncementSort.AIRING_SOON
+                    )
             }.distinctUntilChanged()
         }.collectAsStateFlow(initial = false)
         val activeFilterTint = MaterialTheme.colorScheme.active

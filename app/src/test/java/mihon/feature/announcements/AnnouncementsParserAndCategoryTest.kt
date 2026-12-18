@@ -75,4 +75,57 @@ class AnnouncementsParserAndCategoryTest {
         AnnouncementsApi.extractYouTubeId("https://youtu.be/abc123XYZ") shouldBe "abc123XYZ"
         AnnouncementsApi.extractYouTubeId("https://www.youtube.com/channel/UC123456") shouldBe null
     }
+
+    @Test
+    fun `selectEnglishSynonym and hasConfirmedEnglishTitle prioritize true English titles`() {
+        val englishFromSynonym = AnnouncementTextBuilder.selectEnglishSynonym(
+            synonyms = listOf("進撃の巨人", "Attack on Titan Final Season", "Shingeki no Kyojin"),
+            romaji = "Shingeki no Kyojin",
+        )
+        englishFromSynonym shouldBe "Attack on Titan Final Season"
+        AnnouncementTextBuilder.hasConfirmedEnglishTitle(
+            english = null,
+            userPreferred = "Sousou no Frieren",
+            romaji = "Sousou no Frieren",
+            synonyms = listOf("Frieren: Beyond Journey's End"),
+        ) shouldBe true
+        AnnouncementTextBuilder.hasConfirmedEnglishTitle(
+            english = null,
+            userPreferred = "Sousou no Frieren",
+            romaji = "Sousou no Frieren",
+            synonyms = emptyList(),
+        ) shouldBe false
+    }
+
+    @Test
+    fun `LibraryRelationScanner dynamically matches any relation edge without hardcoding categories`() {
+        val entries = listOf(
+            AnnouncementEntry(
+                mediaId = 2001,
+                title = "Side Project Anime",
+                format = "OVA",
+                relations = listOf(
+                    AnnouncementRelation(
+                        mediaId = 1001,
+                        title = "Main Franchise",
+                        relationType = "ALTERNATIVE",
+                        mediaType = "ANIME",
+                    ),
+                ),
+            ),
+            AnnouncementEntry(
+                mediaId = 2002,
+                title = "Unrelated Show",
+                format = "TV",
+            ),
+        )
+        val matches = LibraryRelationScanner.matchEntries(
+            entries = entries,
+            libraryMediaIdToTitle = mapOf(1001 to "Main Franchise"),
+            libraryNormalizedTitleToTitle = mapOf("mainfranchise" to "Main Franchise"),
+            reverseRelationsByLibraryMediaId = emptyMap(),
+        )
+        matches.size shouldBe 1
+        matches[2001]?.libraryTitle shouldBe "Main Franchise"
+    }
 }

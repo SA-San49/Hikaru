@@ -1067,10 +1067,15 @@ class AiringScheduleScreenModel(
             if (target != null && ScheduleNotifications.ensureScheduled(application, target)) {
                 ScheduleNotifications.setOnce(mediaId, true)
                 application.toast(
-                    if (wasSeries) {
-                        "Stopped alerts for every episode. You'll still be notified for episode ${target.episode}"
-                    } else {
-                        "You'll be notified when episode ${target.episode} of $title airs"
+                    buildString {
+                        if (wasSeries) {
+                            append("Stopped alerts for every episode. You'll still be notified for episode ${target.episode}")
+                        } else {
+                            append("You'll be notified when episode ${target.episode} of $title airs")
+                        }
+                        if (!ScheduleNotifications.canScheduleExactAlarms(application)) {
+                            append(" (Enable Exact Alarms in Schedule settings for pinpoint timing)")
+                        }
                     },
                 )
             } else {
@@ -1105,7 +1110,12 @@ class AiringScheduleScreenModel(
             .forEach { ScheduleNotifications.ensureScheduled(application, it) }
         AiringAlertSyncWorker.ensurePeriodic(application)
         AiringAlertSyncWorker.enqueueNow(application)
-        application.toast("You'll be notified for every new episode of $title until it finishes airing")
+        val seriesMsg = if (ScheduleNotifications.canScheduleExactAlarms(application)) {
+            "You'll be notified for every new episode of $title until it finishes airing"
+        } else {
+            "Alerts active for every new episode of $title (enable Exact Alarms in Schedule settings for pinpoint timing)"
+        }
+        application.toast(seriesMsg)
         applyWeeklyFilters()
         applyMonthlyFilters()
     }

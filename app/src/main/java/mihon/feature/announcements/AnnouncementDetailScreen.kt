@@ -32,18 +32,18 @@ import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.People
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Business
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -102,35 +102,43 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
     @Composable
     override fun Content() {
         val repository = remember { AnnouncementsRepository() }
+        val trackerSyncHelper = remember { AnnouncementTrackerSyncHelper() }
         val extensionManager = remember { Injekt.get<ExtensionManager>() }
         val installedExtensions by extensionManager.installedExtensionsFlow.collectAsState()
         val context = LocalContext.current
         val navigator = LocalNavigator.currentOrThrow
 
+        val loggedInTrackers = remember { trackerSyncHelper.availableLoggedInTrackers().toImmutableList() }
         var isWatchlisted by remember { mutableStateOf(repository.isWatchlisted(entry.mediaId)) }
-        var detail by remember { mutableStateOf<AnnouncementDetail?>(null) }
-        var isLoadingDetail by remember { mutableStateOf(entry.mediaId > 0) }
+        var detail by remember(entry.mediaId) { mutableStateOf(entry.toInitialDetail()) }
+        var isEnriching by remember(entry.mediaId) { mutableStateOf(entry.mediaId > 0) }
         var searchChooserQuery by remember { mutableStateOf<String?>(null) }
         var selectedCredits by remember { mutableStateOf<Pair<List<Credit>, Int>?>(null) }
+        var showTrackerDialog by remember { mutableStateOf(false) }
 
         LaunchedEffect(entry.mediaId) {
-            if (entry.mediaId > 0) {
-                isLoadingDetail = true
-                detail = repository.getMediaDetail(entry.mediaId)
-                isLoadingDetail = false
-            } else {
-                isLoadingDetail = false
+            if (entry.mediaId <= 0) {
+                isEnriching = false
+                return@LaunchedEffect
+            }
+            isEnriching = true
+            try {
+                repository.observeMediaDetail(entry).collect { updated ->
+                    detail = updated
+                }
+            } finally {
+                isEnriching = false
             }
         }
 
         val placeholder = entry.coverTint() ?: MaterialTheme.colorScheme.surfaceContainerHighest
-        val displayTitle = detail?.title ?: entry.title
-        val displayRomaji = detail?.romajiTitle ?: entry.romajiTitle
-        val displayBanner = detail?.bannerImageUrl ?: entry.bannerImageUrl ?: entry.coverImageUrl
-        val displayCover = detail?.coverImageUrl ?: entry.coverImageUrl
-        val displayDescription = detail?.description?.ifBlank { entry.description } ?: entry.description
-        val displayGenres = (detail?.genres?.takeIf { it.isNotEmpty() } ?: entry.genres).toImmutableList()
-        val displayStudios = detail?.studios.orEmpty().ifEmpty {
+        val displayTitle = detail.title.ifBlank { entry.title }
+        val displayRomaji = detail.romajiTitle ?: entry.romajiTitle
+        val displayBanner = detail.bannerImageUrl ?: entry.bannerImageUrl ?: entry.coverImageUrl
+        val displayCover = detail.coverImageUrl ?: entry.coverImageUrl
+        val displayDescription = detail.description.ifBlank { entry.description }
+        val displayGenres = detail.genres.ifEmpty { entry.genres }.toImmutableList()
+        val displayStudios = detail.studios.ifEmpty {
             entry.studios.map { AnnouncementStudio(name = it, isMain = true) }
         }
         val mainStudioText = displayStudios
@@ -156,7 +164,7 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                         topInset = contentPadding.calculateTopPadding(),
                     )
 
-                    if (isLoadingDetail) {
+                    if (isEnriching) {
                         LinearProgressIndicator(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -176,23 +184,50 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
 
                         DetailWatchlistButton(
                             isWatchlisted = isWatchlisted,
+                            hasLoggedInTrackers = loggedInTrackers.isNotEmpty(),
                             onClick = {
-                                repository.toggleWatchlist(entry.mediaId)
-                                isWatchlisted = !isWatchlisted
+                                if (loggedInTrackers.isNotEmpty()) {
+                                    showTrackerDialog = true
+                                } else {
+                                    repository.toggleWatchlist(entry.mediaId)
+                                    isWatchlisted = !isWatchlisted
+                                }
                             },
                             modifier = Modifier.padding(top = 12.dp),
+                        )
+
+                        DetailHighlightBadgesRow(
+                            rankings = detail.rankings.toImmutableList(),
+                            hashtag = detail.hashtag ?: entry.hashtag,
+                            isLicensed = detail.isLicensed ?: entry.isLicensed,
+                            trending = detail.trending ?: entry.trending,
+                            modifier = Modifier.padding(top = 14.dp),
                         )
 
                         DetailStatsGrid(
                             entry = entry,
                             detail = detail,
-                            modifier = Modifier.padding(top = 18.dp),
+                            modifier = Modifier.padding(top = 16.dp),
                         )
 
-                        val adaptationType = detail?.adaptationSourceType ?: entry.adaptationSourceType
-                        val adaptationTitle = detail?.adaptationSourceTitle ?: entry.adaptationSourceTitle
+                        val distribution = detail.statusDistribution.toImmutableList()
+                        if (distribution.isNotEmpty()) {
+                            CommunityHypeCard(
+                                distribution = distribution,
+                                modifier = Modifier.padding(top = 14.dp),
+                            )
+                        }
+
+                        val upcomingSchedule = detail.upcomingSchedule.toImmutableList()
+                        if (upcomingSchedule.isNotEmpty()) {
+                            DetailSectionTitle("Upcoming Episodes")
+                            UpcomingAiringScheduleCard(nodes = upcomingSchedule)
+                        }
+
+                        val adaptationType = detail.adaptationSourceType ?: entry.adaptationSourceType
+                        val adaptationTitle = detail.adaptationSourceTitle ?: entry.adaptationSourceTitle
                         AdaptationSourceCallout(
-                            relationKind = detail?.relationKind ?: entry.relationKind,
+                            relationKind = detail.relationKind,
                             sourceType = adaptationType,
                             sourceTitle = adaptationTitle,
                             onSearchClick = adaptationTitle?.let { q -> { searchChooserQuery = q } },
@@ -206,20 +241,20 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                             },
                         )
 
-                        val trailers = detail?.trailers.orEmpty().toImmutableList()
+                        val trailers = detail.trailers.toImmutableList()
                         if (trailers.isNotEmpty()) {
                             DetailSectionTitle("Trailers")
                             TrailerPlayerSection(trailers = trailers)
                         }
 
-                        val tags = detail?.tags.orEmpty().toImmutableList()
+                        val tags = detail.tags.toImmutableList()
                         if (displayGenres.isNotEmpty() || tags.isNotEmpty()) {
                             DetailSectionTitle("Genres & Tags")
                             GenresAndTagsBlock(genres = displayGenres, tags = tags)
                         }
 
                         val characters = remember(detail) {
-                            detail?.characters.orEmpty().map { it.toCredit() }.toImmutableList()
+                            detail.characters.map { it.toCredit() }.toImmutableList()
                         }
                         if (characters.isNotEmpty()) {
                             DetailSectionTitle("Characters")
@@ -233,7 +268,7 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                         }
 
                         val staff = remember(detail) {
-                            detail?.staff.orEmpty().map { it.toCredit() }.toImmutableList()
+                            detail.staff.map { it.toCredit() }.toImmutableList()
                         }
                         if (staff.isNotEmpty()) {
                             DetailSectionTitle("Staff")
@@ -247,7 +282,7 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                         }
 
                         val relations = remember(detail, entry) {
-                            val rich = detail?.relations.orEmpty()
+                            val rich = detail.relations
                             if (rich.isNotEmpty()) {
                                 rich.toImmutableList()
                             } else {
@@ -275,12 +310,21 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                             }
                         }
 
-                        val externalLinks = detail?.externalLinks.orEmpty().toImmutableList()
+                        val recommendations = detail.recommendations.toImmutableList()
+                        if (recommendations.isNotEmpty()) {
+                            DetailSectionTitle("Similar & Recommended")
+                            RecommendationsRow(
+                                recommendations = recommendations,
+                                onRecommendationClick = { rec -> searchChooserQuery = rec.title },
+                            )
+                        }
+
+                        val externalLinks = detail.externalLinks.toImmutableList()
                         if (externalLinks.isNotEmpty() || entry.mediaId > 0) {
                             DetailSectionTitle("Links")
                             ExternalLinksSection(
                                 links = externalLinks,
-                                anilistUrl = detail?.siteUrl ?: "https://anilist.co/anime/${entry.mediaId}",
+                                anilistUrl = detail.siteUrl ?: "https://anilist.co/anime/${entry.mediaId}",
                                 mediaId = entry.mediaId,
                                 onOpenUrl = { url ->
                                     runCatching {
@@ -329,6 +373,33 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                     selectedCredits = null
                     navigator.push(GlobalSearchScreen(query))
                 },
+            )
+        }
+
+        if (showTrackerDialog) {
+            val enrichedEntry = remember(entry, detail) {
+                entry.copy(
+                    idMal = detail.idMal ?: entry.idMal,
+                    siteUrl = detail.siteUrl ?: entry.siteUrl,
+                    title = detail.title.ifBlank { entry.title },
+                    romajiTitle = detail.romajiTitle ?: entry.romajiTitle,
+                    nativeTitle = detail.nativeTitle ?: entry.nativeTitle,
+                    synonyms = detail.synonyms.ifEmpty { entry.synonyms },
+                    episodes = detail.episodes ?: entry.episodes,
+                )
+            }
+            WatchlistAndTrackerDialog(
+                entry = enrichedEntry,
+                isWatchlisted = isWatchlisted,
+                loggedInTrackers = loggedInTrackers,
+                syncHelper = trackerSyncHelper,
+                onToggleAppWatchlist = { enabled ->
+                    if (repository.isWatchlisted(entry.mediaId) != enabled) {
+                        repository.toggleWatchlist(entry.mediaId)
+                    }
+                    isWatchlisted = repository.isWatchlisted(entry.mediaId)
+                },
+                onDismiss = { showTrackerDialog = false },
             )
         }
     }
@@ -531,6 +602,7 @@ private fun DetailReleaseCard(entry: AnnouncementEntry) {
 @Composable
 private fun DetailWatchlistButton(
     isWatchlisted: Boolean,
+    hasLoggedInTrackers: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -540,12 +612,18 @@ private fun DetailWatchlistButton(
     if (isWatchlisted) {
         FilledTonalButton(onClick = onClick, modifier = buttonModifier) {
             Icon(Icons.Filled.NotificationsActive, contentDescription = null)
-            Text("Watching for release date", modifier = Modifier.padding(start = 8.dp))
+            Text(
+                text = if (hasLoggedInTrackers) "Watching · Trackers" else "Watching for release date",
+                modifier = Modifier.padding(start = 8.dp),
+            )
         }
     } else {
         Button(onClick = onClick, modifier = buttonModifier) {
             Icon(Icons.Outlined.Notifications, contentDescription = null)
-            Text("Add to watchlist", modifier = Modifier.padding(start = 8.dp))
+            Text(
+                text = if (hasLoggedInTrackers) "Add to watchlist / Tracker" else "Add to watchlist",
+                modifier = Modifier.padding(start = 8.dp),
+            )
         }
     }
 }
@@ -559,22 +637,22 @@ private data class StatTileData(
 @Composable
 private fun DetailStatsGrid(
     entry: AnnouncementEntry,
-    detail: AnnouncementDetail?,
+    detail: AnnouncementDetail,
     modifier: Modifier = Modifier,
 ) {
-    val score = detail?.averageScore ?: entry.score
-    val popularity = detail?.popularity ?: entry.popularity
-    val favourites = detail?.favourites ?: entry.favourites
-    val episodes = detail?.episodes ?: entry.episodes
-    val duration = detail?.duration ?: entry.duration
-    val studio = detail?.studios?.firstOrNull { it.isMain }?.name
-        ?: detail?.studios?.firstOrNull()?.name
+    val popularity = detail.popularity ?: entry.popularity
+    val favourites = detail.favourites ?: entry.favourites
+    val episodes = detail.episodes ?: entry.episodes
+    val duration = detail.duration ?: entry.duration
+    val country = AnnouncementTextBuilder.countryName(detail.countryOfOrigin ?: entry.countryOfOrigin)
+    val studio = detail.studios.firstOrNull { it.isMain }?.name
+        ?: detail.studios.firstOrNull()?.name
         ?: entry.studios.firstOrNull()
 
     val tiles = buildList {
-        add(StatTileData("Rating", score?.takeIf { it > 0 }?.let { "$it%" } ?: "N/A", Icons.Filled.Star))
         add(StatTileData("Tracking", popularity?.takeIf { it > 0 }?.let(::formatCompactNumber) ?: "—", Icons.Filled.People))
         add(StatTileData("Favourites", favourites?.takeIf { it > 0 }?.let(::formatCompactNumber) ?: "—", Icons.Filled.Favorite))
+        add(StatTileData("Origin", country ?: "TBA", Icons.Outlined.Public))
         add(StatTileData("Episodes", episodes?.takeIf { it > 0 }?.toString() ?: "TBA"))
         add(StatTileData("Duration", duration?.takeIf { it > 0 }?.let { "$it min" } ?: "TBA"))
         add(StatTileData("Studio", studio ?: "TBA", Icons.Outlined.Business))

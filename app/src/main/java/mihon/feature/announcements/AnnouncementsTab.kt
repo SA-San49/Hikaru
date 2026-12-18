@@ -87,6 +87,10 @@ object AnnouncementsTab {
             screenModel.ensureLoaded()
         }
 
+        LaunchedEffect(Unit) {
+            screenModel.refreshIfAutoDue()
+        }
+
         val state by screenModel.state.collectAsState()
         val appState by screenModel.appState.collectAsState()
         val navigator = LocalNavigator.currentOrThrow
@@ -138,6 +142,7 @@ object AnnouncementsTab {
                             onRefresh = { screenModel.load(forceRefresh = true) },
                             onCardClick = { entry -> navigator.push(AnnouncementDetailScreen(entry)) },
                             onSelectCategory = screenModel::selectCategory,
+                            onToggleLibraryRadar = { screenModel.setLibraryRadarOnly(!current.libraryRadarOnly) },
                             onOpenFilters = screenModel::openFilters,
                             onClearFilters = screenModel::clearFilters,
                         )
@@ -160,7 +165,8 @@ object AnnouncementsTab {
                 onDismissRequest = screenModel::closeFilters,
                 onSelectCategory = screenModel::selectCategory,
                 onSelectSort = screenModel::setSort,
-                onSelectYear = screenModel::selectYear,
+                onSelectScope = screenModel::setFetchScope,
+                onSetLibraryRadarOnly = screenModel::setLibraryRadarOnly,
                 onSetIncludeAdult = screenModel::setIncludeAdult,
                 onSetLockBanner = screenModel::setLockBanner,
                 onSetShowCatalog = screenModel::setShowCatalog,
@@ -274,6 +280,7 @@ object AnnouncementsTab {
         onRefresh: () -> Unit,
         onCardClick: (AnnouncementEntry) -> Unit,
         onSelectCategory: (AnnouncementCategory?) -> Unit,
+        onToggleLibraryRadar: () -> Unit,
         onOpenFilters: () -> Unit,
         onClearFilters: () -> Unit,
     ) {
@@ -318,6 +325,9 @@ object AnnouncementsTab {
                     QuickCategoryRow(
                         selected = state.selectedCategory,
                         counts = categoryCounts,
+                        libraryRadarSelected = state.libraryRadarOnly,
+                        libraryRadarCount = state.libraryMatchCount,
+                        onToggleLibraryRadar = onToggleLibraryRadar,
                         onSelect = onSelectCategory,
                     )
                 }
@@ -367,6 +377,7 @@ object AnnouncementsTab {
                         AnnouncementCard(
                             entry = entry,
                             onClick = { onCardClick(entry) },
+                            libraryMatch = state.libraryMatches[entry.mediaId],
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                         )
                     }
@@ -379,12 +390,16 @@ object AnnouncementsTab {
     private fun QuickCategoryRow(
         selected: AnnouncementCategory?,
         counts: ImmutableMap<AnnouncementCategory, Int>,
+        libraryRadarSelected: Boolean,
+        libraryRadarCount: Int,
+        onToggleLibraryRadar: () -> Unit,
         onSelect: (AnnouncementCategory?) -> Unit,
     ) {
         val categories = remember(counts, selected) {
             AnnouncementCategory.entries.filter { (counts[it] ?: 0) > 0 || it == selected }
         }
         val total = remember(counts) { counts.values.sum() }
+        val radarAccent = MaterialTheme.colorScheme.tertiary
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
@@ -396,10 +411,24 @@ object AnnouncementsTab {
                 CategoryChip(
                     label = "All",
                     count = total,
-                    selected = selected == null,
+                    selected = selected == null && !libraryRadarSelected,
                     accent = null,
-                    onClick = { onSelect(null) },
+                    onClick = {
+                        if (libraryRadarSelected) onToggleLibraryRadar()
+                        onSelect(null)
+                    },
                 )
+            }
+            if (libraryRadarCount > 0 || libraryRadarSelected) {
+                item(key = "library_radar") {
+                    CategoryChip(
+                        label = "Library Radar",
+                        count = libraryRadarCount,
+                        selected = libraryRadarSelected,
+                        accent = radarAccent,
+                        onClick = onToggleLibraryRadar,
+                    )
+                }
             }
             items(categories, key = { it.name }) { category ->
                 CategoryChip(
@@ -703,7 +732,8 @@ object AnnouncementsTab {
         onDismissRequest: () -> Unit,
         onSelectCategory: (AnnouncementCategory?) -> Unit,
         onSelectSort: (AnnouncementSort) -> Unit,
-        onSelectYear: (Int?) -> Unit,
+        onSelectScope: (AnnouncementFetchScope) -> Unit,
+        onSetLibraryRadarOnly: (Boolean) -> Unit,
         onSetIncludeAdult: (Boolean) -> Unit,
         onSetLockBanner: (Boolean) -> Unit,
         onSetShowCatalog: (Boolean) -> Unit,
@@ -761,22 +791,21 @@ object AnnouncementsTab {
                         )
                     }
                 }
-                if (state.availableYears.isNotEmpty()) {
-                    SheetSection(title = "Release year") {
+                SheetSection(title = "Announcement fetch scope") {
+                    AnnouncementFetchScope.entries.forEach { scope ->
                         FilterChip(
-                            selected = state.selectedYear == null,
-                            onClick = { onSelectYear(null) },
-                            label = { Text("Any") },
+                            selected = state.fetchScope == scope,
+                            onClick = { onSelectScope(scope) },
+                            label = { Text(scope.label) },
                         )
-                        state.availableYears.forEach { year ->
-                            FilterChip(
-                                selected = state.selectedYear == year,
-                                onClick = { onSelectYear(year) },
-                                label = { Text(year.toString()) },
-                            )
-                        }
                     }
                 }
+                FilterSwitchRow(
+                    title = "Library Radar",
+                    description = "Show only upcoming anime related to your library (${state.libraryMatchCount})",
+                    checked = state.libraryRadarOnly,
+                    onCheckedChange = onSetLibraryRadarOnly,
+                )
                 FilterSwitchRow(
                     title = "Include 18+ content",
                     description = "Show adult and NSFW announcements",

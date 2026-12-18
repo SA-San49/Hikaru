@@ -6,6 +6,9 @@ package mihon.feature.airingschedule.notification
  */
 object AiringAlertPolicy {
 
+    const val MISSED_ALARM_GRACE_SECONDS: Long = 12L * 3600L
+    private const val SECONDS_PER_MINUTE = 60L
+
     /** What the background sync should do with a "notify every episode" subscription. */
     enum class SeriesDecision {
         /** Arm an alarm for the next known episode. */
@@ -39,5 +42,21 @@ object AiringAlertPolicy {
 
     /** Epoch second at which the alert should fire: the same moment the card countdown hits zero. */
     fun notifyAtSeconds(officialAiringAt: Long, delayMinutes: Long?): Long =
-        if (delayMinutes == null) officialAiringAt else officialAiringAt + delayMinutes * 60
+        if (delayMinutes == null) officialAiringAt else officialAiringAt + delayMinutes * SECONDS_PER_MINUTE
+
+    /**
+     * Only suppress a schedule notification if the user has already watched the episode;
+     * metadata sync (`dateFetch > 0`) must never silence an airing notification.
+     */
+    fun shouldSkipNotificationForLibraryEpisode(seen: Boolean): Boolean = seen
+
+    /**
+     * Returns true when a missed alarm's trigger time fell within the grace window so
+     * reboot/Doze recovery still notifies the user instead of silently dropping it.
+     */
+    fun isWithinMissedGrace(
+        triggerAtSeconds: Long,
+        nowSeconds: Long,
+        graceSeconds: Long = MISSED_ALARM_GRACE_SECONDS,
+    ): Boolean = nowSeconds >= triggerAtSeconds && (nowSeconds - triggerAtSeconds) <= graceSeconds
 }

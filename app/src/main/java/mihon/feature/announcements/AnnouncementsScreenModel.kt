@@ -9,8 +9,11 @@ import cafe.adriel.voyager.core.model.screenModelScope
 import eu.kanade.tachiyomi.data.comments.CommentsRepository
 import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
 import kotlinx.collections.immutable.ImmutableList
+import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,7 +34,9 @@ class AnnouncementsScreenModel(
         State.Success(
             allEntries = cached.toImmutableList(),
             selectedCategory = parseSavedCategory(preferences.categoryFilter().get()),
-            selectedYear = preferences.yearFilter().get().toIntOrNull(),
+            fetchScope = preferences.fetchScope().get(),
+            libraryRadarOnly = preferences.libraryRadarOnly().get(),
+            libraryMatches = persistentMapOf(),
             sort = preferences.sort().get(),
             includeAdult = preferences.includeAdult().get(),
             lockBanner = preferences.lockBanner().get(),
@@ -61,6 +66,9 @@ class AnnouncementsScreenModel(
                 .collectLatest {
                     loadAppAnnouncements(forceRefresh = true)
                 }
+        }
+        (mutableState.value as? State.Success)?.let { cachedSuccess ->
+            refreshLibraryMatches(cachedSuccess.allEntries, forceRefresh = false)
         }
     }
 
@@ -102,7 +110,9 @@ class AnnouncementsScreenModel(
         data class Success(
             val allEntries: ImmutableList<AnnouncementEntry>,
             val selectedCategory: AnnouncementCategory?,
-            val selectedYear: Int?,
+            val fetchScope: AnnouncementFetchScope,
+            val libraryRadarOnly: Boolean,
+            val libraryMatches: ImmutableMap<Int, LibraryRelationMatch>,
             val sort: AnnouncementSort,
             val includeAdult: Boolean,
             val lockBanner: Boolean,
@@ -115,7 +125,7 @@ class AnnouncementsScreenModel(
                 allEntries
                     .asSequence()
                     .filter { selectedCategory == null || it.category == selectedCategory }
-                    .filter { selectedYear == null || it.expectedYear == selectedYear }
+                    .filter { !libraryRadarOnly || libraryMatches.containsKey(it.mediaId) }
                     .filter { includeAdult || !it.isAdult }
                     .let { entries ->
                         when (sort) {
@@ -142,24 +152,23 @@ class AnnouncementsScreenModel(
                     .toImmutableList()
             }
 
-            val availableYears: List<Int> by lazy {
-                allEntries
-                    .mapNotNull { it.expectedYear }
-                    .distinct()
-                    .sortedDescending()
+            val libraryMatchCount: Int by lazy {
+                allEntries.count { entry ->
+                    (includeAdult || !entry.isAdult) && libraryMatches.containsKey(entry.mediaId)
+                }
             }
 
             val categoryCounts: Map<AnnouncementCategory, Int> by lazy {
                 allEntries
                     .asSequence()
-                    .filter { selectedYear == null || it.expectedYear == selectedYear }
+                    .filter { !libraryRadarOnly || libraryMatches.containsKey(it.mediaId) }
                     .filter { includeAdult || !it.isAdult }
                     .groupingBy { it.category }
                     .eachCount()
             }
 
             val hasContentFilters: Boolean
-                get() = selectedCategory != null || selectedYear != null
+                get() = selectedCategory != null || libraryRadarOnly
         }
 
         data class Error(val cachedEntries: ImmutableList<AnnouncementEntry>) : State
@@ -174,6 +183,13 @@ class AnnouncementsScreenModel(
             load()
         }
         ensureAppAnnouncementsLoaded()
+    }
+
+    fun refreshIfAutoDue() {
+        if (!hasTriggeredInitialLoad) return
+        if (!isRefreshing && repository.isAutoRefreshDue()) {
+            load(forceRefresh = false)
+        }
     }
 
     fun ensureAppAnnouncementsLoaded() {
@@ -202,9 +218,23 @@ class AnnouncementsScreenModel(
             }
             try {
                 applyResult(previous, repository.getAnnouncements(forceRefresh))
+                (mutableState.value as? State.Success)?.let { latest ->
+                    refreshLibraryMatches(latest.allEntries, forceRefresh = forceRefresh)
+                }
             } finally {
                 isRefreshing = false
             }
+        }
+    }
+
+    private fun refreshLibraryMatches(entries: List<AnnouncementEntry>, forceRefresh: Boolean) {
+        if (entries.isEmpty()) return
+        screenModelScope.launch {
+            val matches = runCatching {
+                repository.getLibraryMatches(entries, forceRefresh = forceRefresh)
+            }.getOrDefault(emptyMap())
+            val current = mutableState.value as? State.Success ?: return@launch
+            mutableState.value = current.copy(libraryMatches = matches.toImmutableMap())
         }
     }
 
@@ -262,18 +292,19 @@ class AnnouncementsScreenModel(
             _appState.update { it.copy(expandedId = null) }
             return
         }
-        markAppAnnouncementReadLocal(announcement.id)
-        _appState.update {
-            it.copy(
+        _appState.update { state ->
+            state.copy(
                 expandedId = announcement.id,
-                loadingDetailId = if (announcement.fullContent.isBlank()) announcement.id else null,
+                loadingDetailId = if (announcement.fullContent.isNullOrBlank()) announcement.id else null,
             )
         }
+        markAppAnnouncementReadLocal(announcement.id)
         screenModelScope.launch {
-            runCatching { commentsRepository.markAnnouncementViewed(announcement.id) }
             runCatching { commentsRepository.markAnnouncementRead(announcement.id) }
-            if (announcement.fullContent.isBlank()) {
-                val detail = runCatching { commentsRepository.getPublicAnnouncementDetail(announcement.id) }.getOrNull()
+            if (announcement.fullContent.isNullOrBlank()) {
+                val detail = runCatching {
+                    commentsRepository.getPublishedAnnouncementDetail(announcement.id)
+                }.getOrNull()
                 _appState.update { state ->
                     val updated = if (detail != null) {
                         state.items.map { item -> if (item.id == detail.id) detail.copy(isRead = true) else item }
@@ -352,7 +383,9 @@ class AnnouncementsScreenModel(
                     allEntries = result.entries.toImmutableList(),
                     selectedCategory = latest?.selectedCategory
                         ?: parseSavedCategory(preferences.categoryFilter().get()),
-                    selectedYear = latest?.selectedYear ?: preferences.yearFilter().get().toIntOrNull(),
+                    fetchScope = preferences.fetchScope().get(),
+                    libraryRadarOnly = latest?.libraryRadarOnly ?: preferences.libraryRadarOnly().get(),
+                    libraryMatches = latest?.libraryMatches ?: persistentMapOf(),
                     sort = latest?.sort ?: preferences.sort().get(),
                     includeAdult = latest?.includeAdult ?: preferences.includeAdult().get(),
                     lockBanner = latest?.lockBanner ?: preferences.lockBanner().get(),
@@ -372,7 +405,9 @@ class AnnouncementsScreenModel(
         mutableState.value = State.Success(
             allEntries = cached,
             selectedCategory = parseSavedCategory(preferences.categoryFilter().get()),
-            selectedYear = preferences.yearFilter().get().toIntOrNull(),
+            fetchScope = preferences.fetchScope().get(),
+            libraryRadarOnly = preferences.libraryRadarOnly().get(),
+            libraryMatches = persistentMapOf(),
             sort = preferences.sort().get(),
             includeAdult = preferences.includeAdult().get(),
             lockBanner = preferences.lockBanner().get(),
@@ -380,6 +415,7 @@ class AnnouncementsScreenModel(
             autoRefresh = preferences.autoRefresh().get(),
             fromCache = true,
         )
+        refreshLibraryMatches(cached, forceRefresh = false)
     }
 
     fun selectCategory(category: AnnouncementCategory?) {
@@ -388,10 +424,18 @@ class AnnouncementsScreenModel(
         mutableState.value = current.copy(selectedCategory = category)
     }
 
-    fun selectYear(year: Int?) {
+    fun setFetchScope(scope: AnnouncementFetchScope) {
         val current = mutableState.value as? State.Success ?: return
-        preferences.yearFilter().set(year?.toString().orEmpty())
-        mutableState.value = current.copy(selectedYear = year)
+        if (current.fetchScope == scope) return
+        preferences.fetchScope().set(scope)
+        mutableState.value = current.copy(fetchScope = scope)
+        load(forceRefresh = true)
+    }
+
+    fun setLibraryRadarOnly(enabled: Boolean) {
+        val current = mutableState.value as? State.Success ?: return
+        preferences.libraryRadarOnly().set(enabled)
+        mutableState.value = current.copy(libraryRadarOnly = enabled)
     }
 
     fun setSort(sort: AnnouncementSort) {
@@ -427,28 +471,34 @@ class AnnouncementsScreenModel(
     fun clearFilters() {
         val current = mutableState.value as? State.Success ?: return
         preferences.categoryFilter().set("")
-        preferences.yearFilter().set("")
-        mutableState.value = current.copy(selectedCategory = null, selectedYear = null)
+        preferences.libraryRadarOnly().set(false)
+        mutableState.value = current.copy(selectedCategory = null, libraryRadarOnly = false)
     }
 
     fun resetFilters() {
         val current = mutableState.value as? State.Success ?: return
+        val scopeChanged = current.fetchScope != AnnouncementFetchScope.AUTO
         preferences.categoryFilter().set("")
-        preferences.yearFilter().set("")
+        preferences.libraryRadarOnly().set(false)
+        preferences.fetchScope().set(AnnouncementFetchScope.AUTO)
         preferences.sort().set(AnnouncementSort.AIRING_SOON)
         preferences.includeAdult().set(false)
         preferences.lockBanner().set(false)
         preferences.showCatalog().set(true)
-        preferences.autoRefresh().set(AnnouncementAutoRefresh.OFF)
+        preferences.autoRefresh().set(AnnouncementAutoRefresh.ONE_DAY)
         mutableState.value = current.copy(
             selectedCategory = null,
-            selectedYear = null,
+            libraryRadarOnly = false,
+            fetchScope = AnnouncementFetchScope.AUTO,
             sort = AnnouncementSort.AIRING_SOON,
             includeAdult = false,
             lockBanner = false,
             showCatalog = true,
-            autoRefresh = AnnouncementAutoRefresh.OFF,
+            autoRefresh = AnnouncementAutoRefresh.ONE_DAY,
         )
+        if (scopeChanged) {
+            load(forceRefresh = true)
+        }
     }
 
     companion object {

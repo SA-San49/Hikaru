@@ -42,6 +42,8 @@ class CommentsRepository(
 
     private val roleMutex = Mutex()
     private var lastVerifiedAtMs: Long = 0L
+    private var cachedStaffMembers: List<CommentStaffMember> = emptyList()
+    private var cachedStaffAtMs: Long = 0L
 
     private val _deletedAnnouncementIds = MutableStateFlow<Set<Long>>(emptySet())
     private val _announcementSyncVersion = MutableStateFlow(0L)
@@ -212,12 +214,13 @@ class CommentsRepository(
             api.getPublishedAnnouncements(session = null)
         }
         val deleted = _deletedAnnouncementIds.value
-        return if (deleted.isEmpty()) list else list.filterNot { it.id in deleted }
+        val visible = if (deleted.isEmpty()) list else list.filterNot { it.id in deleted }
+        return enrichAnnouncementStaffRoles(visible, allowNetworkFetch = session != null)
     }
 
     suspend fun getPublicAnnouncementDetail(announcementId: Long): CommentAnnouncement? {
         val session = authProvider.activeSession()
-        return if (session != null) {
+        val detail = if (session != null) {
             try {
                 api.getPublicAnnouncementDetail(session, announcementId)
             } catch (_: CommentumUnauthorizedException) {
@@ -228,6 +231,7 @@ class CommentsRepository(
         } else {
             api.getPublicAnnouncementDetail(session = null, announcementId = announcementId)
         }
+        return detail?.let { enrichSingleAnnouncementStaffRole(it, allowNetworkFetch = session != null) }
     }
 
     suspend fun markAnnouncementViewed(announcementId: Long) {
@@ -384,10 +388,11 @@ class CommentsRepository(
                 emptySet()
             }
 
-            all.map { item ->
+            val resolved = all.map { item ->
                 val exactStatus = resolveAnnouncementStatus(item, pubIds, draftIds)
                 item.copy(status = exactStatus)
             }
+            enrichAnnouncementStaffRoles(resolved, allowNetworkFetch = true)
         }
 
     private fun resolveAnnouncementStatus(
@@ -404,7 +409,10 @@ class CommentsRepository(
     }
 
     suspend fun getAnnouncementDetail(announcementId: Long): CommentAnnouncement? =
-        withStaffSession { session, _ -> api.getAnnouncementDetail(session, announcementId) }
+        withStaffSession { session, _ ->
+            api.getAnnouncementDetail(session, announcementId)
+                ?.let { enrichSingleAnnouncementStaffRole(it, allowNetworkFetch = true) }
+        }
 
     suspend fun createAnnouncement(draft: AnnouncementDraftPayload): CommentAnnouncement? =
         withStaffSession { session, _ ->
@@ -448,7 +456,88 @@ class CommentsRepository(
         withStaffSession { session, _ -> api.getAnnouncementAnalytics(session, announcementId) }
 
     suspend fun listStaff(): List<CommentStaffMember> =
-        withStaffSession { session, _ -> api.listStaff(session) }
+        withStaffSession { session, _ ->
+            api.listStaff(session).also { members ->
+                cachedStaffMembers = members
+                cachedStaffAtMs = System.currentTimeMillis()
+            }
+        }
+
+    private suspend fun getCachedOrFetchStaff(allowNetworkFetch: Boolean): List<CommentStaffMember> {
+        val now = System.currentTimeMillis()
+        if (cachedStaffMembers.isNotEmpty() && now - cachedStaffAtMs < STAFF_CACHE_TTL_MS) {
+            return cachedStaffMembers
+        }
+        val canFetchStaff = allowNetworkFetch && currentRole.canAccessStaffPanel
+        if (!canFetchStaff) return cachedStaffMembers
+        val session = authProvider.activeSession() ?: return cachedStaffMembers
+        return runCatching { api.listStaff(session) }.getOrNull()?.also { fetched ->
+            cachedStaffMembers = fetched
+            cachedStaffAtMs = now
+        } ?: cachedStaffMembers
+    }
+
+    private suspend fun enrichAnnouncementStaffRoles(
+        announcements: List<CommentAnnouncement>,
+        allowNetworkFetch: Boolean,
+    ): List<CommentAnnouncement> {
+        if (announcements.isEmpty()) return announcements
+        val staff = if (announcements.any { it.authorRole == null }) {
+            getCachedOrFetchStaff(allowNetworkFetch)
+        } else {
+            cachedStaffMembers
+        }
+        val identity = currentIdentity
+        return announcements.map { item ->
+            if (item.authorRole != null) {
+                item
+            } else {
+                val matched = resolveAuthorStaffRole(item, staff, identity)
+                if (matched != null) item.copy(authorRole = matched) else item
+            }
+        }
+    }
+
+    private suspend fun enrichSingleAnnouncementStaffRole(
+        announcement: CommentAnnouncement,
+        allowNetworkFetch: Boolean,
+    ): CommentAnnouncement {
+        if (announcement.authorRole != null) return announcement
+        val staff = getCachedOrFetchStaff(allowNetworkFetch)
+        val matched = resolveAuthorStaffRole(announcement, staff, currentIdentity)
+        return if (matched != null) announcement.copy(authorRole = matched) else announcement
+    }
+
+    private fun resolveAuthorStaffRole(
+        announcement: CommentAnnouncement,
+        staffMembers: List<CommentStaffMember>,
+        identity: CommentumIdentity?,
+    ): CommentumRole? {
+        val authorId = announcement.authorId?.trim()?.takeIf { it.isNotEmpty() }
+        val authorName = announcement.authorName.trim().lowercase()
+
+        if (identity != null && identity.isStaff) {
+            val idMatch = authorId != null &&
+                (authorId == identity.userId || authorId == identity.qualifiedId)
+            val nameMatch = authorName.isNotEmpty() && authorName == identity.username.trim().lowercase()
+            if (idMatch || nameMatch) return identity.role
+        }
+
+        val staffMatch = staffMembers.firstOrNull { member ->
+            val byId = authorId != null && (
+                authorId == member.id.toString() ||
+                    authorId == member.linkedUserId ||
+                    authorId == "${member.linkedClientType}:${member.linkedUserId}"
+                )
+            val byName = authorName.isNotEmpty() && (
+                authorName == member.username.trim().lowercase() ||
+                    authorName == member.displayName.trim().lowercase() ||
+                    authorName == member.linkedUsername?.trim()?.lowercase()
+                )
+            byId || byName
+        }
+        return staffMatch?.role?.takeIf { it.isStaff }
+    }
 
     suspend fun createStaff(payload: StaffCreatePayload): CommentStaffMember? =
         withStaffSession { session, _ -> api.createStaff(session, payload) }
@@ -527,3 +616,5 @@ class CommentsRepository(
         private const val AUTH_RETRY_BASE_DELAY_MS = 650L
     }
 }
+
+private const val STAFF_CACHE_TTL_MS = 10L * 60L * 1000L

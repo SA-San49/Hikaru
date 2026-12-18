@@ -31,7 +31,7 @@ class AiringAlertSyncWorker(
     override suspend fun doWork(): Result {
         val context = applicationContext
         // Re-register anything AlarmManager may have lost.
-        runCatching { ScheduleNotifications.rearmAll(context) }
+        runCatching { ScheduleNotifications.restoreAsync(context) }
 
         val seriesIds = ScheduleNotifications.seriesMediaIds()
         if (seriesIds.isEmpty()) {

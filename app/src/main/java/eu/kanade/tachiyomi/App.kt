@@ -335,7 +335,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             diskCache {
                 DiskCache.Builder()
                     .directory(this@App.cacheDir.resolve("image_cache").absolutePath.toPath())
-                    .maxSizeBytes(100L * 1024 * 1024) // Reduced from 500MB to 100MB for low-end
+                    .maxSizeBytes(if (isLowRamDevice) 100L * 1024 * 1024 else 200L * 1024 * 1024)
                     .build()
             }
 

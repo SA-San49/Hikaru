@@ -1,7 +1,9 @@
 package mihon.feature.airingschedule
 
+import mihon.feature.airingschedule.notification.AiringAlertPolicy
 import mihon.feature.airingschedule.notification.ScheduleNotifications
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -96,5 +98,20 @@ class ScheduleNotificationsTest {
         assertEquals("Only Default", entryWithFallback.displayTitle(SchedulePreferences.TitleLanguage.ENGLISH))
         assertEquals("Only Default", entryWithFallback.displayTitle(SchedulePreferences.TitleLanguage.ROMAJI))
         assertEquals("Only Default", entryWithFallback.displayTitle(SchedulePreferences.TitleLanguage.NATIVE))
+    }
+
+    @Test
+    fun `unseen library episodes always notify while seen episodes are skipped`() {
+        assertFalse(AiringAlertPolicy.shouldSkipNotificationForLibraryEpisode(seen = false))
+        assertTrue(AiringAlertPolicy.shouldSkipNotificationForLibraryEpisode(seen = true))
+    }
+
+    @Test
+    fun `missed alarms within grace window remain eligible for recovery delivery`() {
+        val now = 1_750_000_000L
+        assertTrue(AiringAlertPolicy.isWithinMissedGrace(now - 60L, now))
+        assertTrue(AiringAlertPolicy.isWithinMissedGrace(now - AiringAlertPolicy.MISSED_ALARM_GRACE_SECONDS, now))
+        assertFalse(AiringAlertPolicy.isWithinMissedGrace(now - AiringAlertPolicy.MISSED_ALARM_GRACE_SECONDS - 1L, now))
+        assertFalse(AiringAlertPolicy.isWithinMissedGrace(now + 60L, now))
     }
 }

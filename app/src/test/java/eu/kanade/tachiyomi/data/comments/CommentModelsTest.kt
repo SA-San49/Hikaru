@@ -3,7 +3,6 @@ package eu.kanade.tachiyomi.data.comments
 import eu.kanade.tachiyomi.data.comments.model.CommentFilterState
 import eu.kanade.tachiyomi.data.comments.model.CommentItem
 import eu.kanade.tachiyomi.data.comments.model.CommentSort
-import eu.kanade.tachiyomi.data.comments.model.CommentThreadUi
 import eu.kanade.tachiyomi.data.comments.model.CommentumIdentity
 import eu.kanade.tachiyomi.data.comments.model.CommentumProvider
 import eu.kanade.tachiyomi.data.comments.model.CommentumRole
@@ -11,6 +10,8 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import mihon.feature.announcements.staffRoleBadgeLabel
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -145,5 +146,44 @@ class CommentModelsTest {
         val filter = CommentFilterState()
         assertTrue(filter.isDefault)
         assertEquals(CommentSort.NEWEST, filter.sort)
+    }
+
+    @Test
+    fun `parses app announcement staff role metadata and falls back to STAFF badge`() {
+        val ownerPayload = """
+            {
+              "announcements": [
+                {
+                  "id": 77,
+                  "app_id": "hikaru",
+                  "title": "Hikaru Update",
+                  "short_description": "Release notes",
+                  "author_name": "San49",
+                  "author_id": "anilist:101",
+                  "author_role": "app_owner"
+                },
+                {
+                  "id": 78,
+                  "app_id": "hikaru",
+                  "title": "Maintenance Notice",
+                  "short_description": "Scheduled maintenance",
+                  "author_name": "Team"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val list = CommentumApiParser.parseAnnouncements(ownerPayload, json)
+        assertEquals(2, list.size)
+        assertEquals(CommentumRole.APP_OWNER, list[0].authorRole)
+        assertEquals("anilist:101", list[0].authorId)
+        assertEquals("APP OWNER", staffRoleBadgeLabel(list[0].authorRole))
+
+        assertNull(list[1].authorRole)
+        assertEquals("STAFF", staffRoleBadgeLabel(list[1].authorRole))
+        assertEquals("MODERATOR", staffRoleBadgeLabel(CommentumRole.MODERATOR))
+        assertEquals("SUPER ADMIN", staffRoleBadgeLabel(CommentumRole.SUPER_ADMIN))
+        assertEquals("OWNER", staffRoleBadgeLabel(CommentumRole.OWNER))
+        assertEquals("ADMIN", staffRoleBadgeLabel(CommentumRole.ADMIN))
     }
 }

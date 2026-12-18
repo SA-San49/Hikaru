@@ -1,157 +1,506 @@
 package mihon.feature.announcements
 
-import eu.kanade.tachiyomi.data.track.TrackerManager
-import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.await
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import logcat.LogPriority
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import tachiyomi.core.common.util.lang.withIOContext
-import tachiyomi.core.common.util.system.logcat
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.concurrent.ConcurrentHashMap
 
 @Suppress("TooManyFunctions")
-class AnnouncementsApi(
-    private val trackerManager: TrackerManager = Injekt.get(),
-    private val networkHelper: NetworkHelper = Injekt.get(),
-    private val json: Json = Injekt.get(),
-) {
-    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+class AnnouncementsApi(private val client: OkHttpClient) {
 
-    suspend fun fetchAnnouncements(maxPages: Int = MAX_PAGES): List<AnnouncementEntry> = withIOContext {
-        val pageLimit = maxPages.coerceIn(1, MAX_PAGES)
-        val seenIds = mutableSetOf<Int>()
-        val results = mutableListOf<AnnouncementEntry>()
-        for (page in 1..pageLimit) {
-            val pageResult = fetchPage(page, QUERY_POPULARITY)
-            for (dto in pageResult.media) {
-                if (seenIds.add(dto.id)) {
-                    dto.toAnnouncementEntry()?.let { results.add(it) }
-                }
-            }
-            if (!pageResult.hasNextPage) break
-        }
-        results
+    data class MediaDigest(
+        val id: Int,
+        val popularity: Int? = null,
+        val nextAiringAt: Long? = null,
+        val startDateKey: String = "",
+        val episodes: Int? = null,
+        val titleHash: Int = 0,
+    ) {
+        fun signature(): String = "${popularity ?: 0}:${nextAiringAt ?: 0L}:$startDateKey:${episodes ?: 0}:$titleHash"
     }
 
-    suspend fun fetchNewestAnnouncements(): List<AnnouncementEntry> = withIOContext {
-        val pageResult = fetchPage(1, QUERY_NEWEST_IDS)
-        pageResult.media.mapNotNull { it.toAnnouncementEntry() }
-    }
+    private val aniZipTitleCache = ConcurrentHashMap<Int, String>()
 
-    suspend fun fetchMediaDetail(mediaId: Int): AnnouncementDetail? = withIOContext {
-        if (mediaId <= 0) return@withIOContext null
-        val requestBody = GraphQlRequest(
-            query = QUERY_MEDIA_DETAIL,
-            variables = mapOf("id" to mediaId),
-        )
-        val request = Request.Builder()
-            .url(ANILIST_GRAPHQL_URL)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .post(json.encodeToString(requestBody).toRequestBody(jsonMediaType))
-            .build()
-        val media = trackerManager.aniList.api.newPublicCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IllegalStateException("AniList detail query failed: HTTP ${response.code}")
-            }
-            val body = response.body.string()
-            apiJson.decodeFromString<GraphQlDetailResponse>(body).data?.media
-        } ?: return@withIOContext null
+    suspend fun fetchUpcoming(scope: AnnouncementFetchScope = AnnouncementFetchScope.AUTO): List<AnnouncementEntry> =
+        withContext(Dispatchers.IO) {
+            val targetCount = scope.maxEntries
+            val yearsAhead = scope.yearsAhead
+            val maxFuzzyDate = yearsAhead?.let { computeMaxFuzzyDate(it) }
+            val byId = LinkedHashMap<Int, MediaDto>(targetCount)
 
-        val detail = media.toAnnouncementDetail() ?: return@withIOContext null
-        val extraTrailers = media.idMal?.let { fetchJikanPromoTrailers(it) }.orEmpty()
-        val mergedTrailers = mergeTrailers(detail.trailers, extraTrailers)
-        detail.copy(trailers = mergedTrailers)
-    }
-
-    private fun fetchPage(page: Int, query: String): PageResult {
-        val requestBody = GraphQlRequest(
-            query = query,
-            variables = mapOf("page" to page, "perPage" to PER_PAGE),
-        )
-        val request = Request.Builder()
-            .url(ANILIST_GRAPHQL_URL)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .post(json.encodeToString(requestBody).toRequestBody(jsonMediaType))
-            .build()
-        return trackerManager.aniList.api.newPublicCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IllegalStateException("AniList announcements query failed: HTTP ${response.code}")
-            }
-            val body = response.body.string()
-            val pageData = apiJson.decodeFromString<GraphQlResponse>(body).data?.page
-            PageResult(
-                media = pageData?.media.orEmpty(),
-                hasNextPage = pageData?.pageInfo?.hasNextPage == true,
+            val totalPages = (targetCount + PER_PAGE - 1) / PER_PAGE
+            val popularityQuery = if (maxFuzzyDate != null) QUERY_POPULARITY_WITH_MAX_DATE else QUERY_POPULARITY
+            val firstPage = fetchPage(
+                query = popularityQuery,
+                page = 1,
+                perPage = PER_PAGE,
+                startDateLesser = maxFuzzyDate,
             )
-        }
-    }
+            firstPage.media.forEach { byId[it.id] = it }
 
-    private fun fetchJikanPromoTrailers(malId: Int): List<AnnouncementTrailer> {
-        return try {
-            val request = Request.Builder()
-                .url("https://api.jikan.moe/v4/anime/$malId/videos")
-                .build()
-            networkHelper.client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return emptyList()
-                val parsed = apiJson.decodeFromString<JikanVideosResponse>(response.body.string())
-                parsed.data?.promo.orEmpty().mapNotNull { promo ->
-                    val ytId = promo.trailer?.youtubeId?.takeIf { it.isNotBlank() }
-                        ?: promo.trailer?.embedUrl?.let { extractYouTubeId(it) }
-                        ?: promo.trailer?.url?.let { extractYouTubeId(it) }
-                        ?: return@mapNotNull null
-                    val title = promo.title?.trim()?.takeIf { it.isNotEmpty() } ?: "Trailer"
-                    val thumb = promo.trailer?.images?.maximumImageUrl
-                        ?: promo.trailer?.images?.largeImageUrl
-                        ?: promo.trailer?.images?.imageUrl
-                        ?: youtubeThumbnail(ytId)
-                    buildYouTubeTrailer(id = ytId, title = title, thumbnail = thumb)
+            val extraPages = if (firstPage.hasNextPage && totalPages > 1) {
+                coroutineScope {
+                    (2..totalPages).map { pageNum ->
+                        async {
+                            runCatching {
+                                fetchPage(
+                                    query = popularityQuery,
+                                    page = pageNum,
+                                    perPage = PER_PAGE,
+                                    startDateLesser = maxFuzzyDate,
+                                )
+                            }.getOrNull()
+                        }
+                    }.awaitAll().filterNotNull()
+                }
+            } else {
+                emptyList()
+            }
+            extraPages.forEach { page ->
+                page.media.forEach { dto ->
+                    if (byId.size < targetCount) {
+                        byId[dto.id] = dto
+                    }
                 }
             }
-        } catch (e: Exception) {
-            logcat(LogPriority.DEBUG, e) { "Jikan trailer supplement skipped for malId=$malId" }
+
+            if (byId.size < targetCount) {
+                val newestQuery = if (maxFuzzyDate != null) QUERY_NEWEST_WITH_MAX_DATE else QUERY_NEWEST_IDS
+                val newestPage = runCatching {
+                    fetchPage(
+                        query = newestQuery,
+                        page = 1,
+                        perPage = PER_PAGE,
+                        startDateLesser = maxFuzzyDate,
+                    )
+                }.getOrNull()
+                newestPage?.media?.forEach { dto ->
+                    if (byId.size < targetCount && !byId.containsKey(dto.id)) {
+                        byId[dto.id] = dto
+                    }
+                }
+            }
+
+            byId.values.mapNotNull { it.toAnnouncementEntry() }
+        }
+
+    suspend fun fetchUpcomingDigests(scope: AnnouncementFetchScope): List<MediaDigest> = withContext(Dispatchers.IO) {
+        val targetCount = scope.maxEntries
+        val maxFuzzyDate = scope.yearsAhead?.let { computeMaxFuzzyDate(it) }
+        val query = if (maxFuzzyDate != null) QUERY_IDS_WITH_MAX_DATE else QUERY_IDS_AUTO
+        val totalPages = (targetCount + PER_PAGE - 1) / PER_PAGE
+        val pages = coroutineScope {
+            (1..totalPages).map { pageNum ->
+                async {
+                    runCatching {
+                        fetchDigestPage(
+                            query = query,
+                            page = pageNum,
+                            perPage = PER_PAGE,
+                            startDateLesser = maxFuzzyDate,
+                        )
+                    }.getOrDefault(emptyList())
+                }
+            }.awaitAll()
+        }
+        val byId = LinkedHashMap<Int, MediaDigest>(targetCount)
+        pages.flatten().forEach { item ->
+            if (byId.size < targetCount && !byId.containsKey(item.id)) {
+                byId[item.id] = item
+            }
+        }
+        byId.values.toList()
+    }
+
+    suspend fun fetchMediaByIds(ids: List<Int>): List<AnnouncementEntry> = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext emptyList()
+        val chunks = ids.distinct().chunked(PER_PAGE)
+        val dtos = coroutineScope {
+            chunks.map { batch ->
+                async {
+                    runCatching { fetchFeedBatch(batch) }.getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
+        }
+        dtos.mapNotNull { it.toAnnouncementEntry() }
+    }
+
+    suspend fun fetchMediaDetailCore(mediaId: Int): AnnouncementDetail? = withContext(Dispatchers.IO) {
+        val body = executeGraphQl(
+            request = GraphQlIntRequest(
+                query = QUERY_MEDIA_DETAIL,
+                variables = mapOf("id" to mediaId),
+            ),
+        ) ?: return@withContext null
+        val parsed = apiJson.decodeFromString(GraphQlDetailResponse.serializer(), body)
+        parsed.data?.media?.toAnnouncementDetail()
+    }
+
+    suspend fun fetchMediaDetailsBatch(mediaIds: List<Int>): List<AnnouncementDetail> = withContext(Dispatchers.IO) {
+        if (mediaIds.isEmpty()) return@withContext emptyList()
+        val body = executeGraphQl(
+            request = GraphQlIdListRequest(
+                query = QUERY_MEDIA_DETAIL_BATCH,
+                variables = GraphQlIdListVariables(ids = mediaIds.distinct().take(BATCH_DETAIL_LIMIT)),
+            ),
+        ) ?: return@withContext emptyList()
+        val parsed = apiJson.decodeFromString(GraphQlDetailBatchResponse.serializer(), body)
+        parsed.data?.page?.media.orEmpty().mapNotNull { it.toAnnouncementDetail() }
+    }
+
+    suspend fun fetchJikanTrailers(idMal: Int): List<AnnouncementTrailer> = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("https://api.jikan.moe/v4/anime/$idMal/videos")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            val body = client.newCall(req).await().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                resp.body.string()
+            } ?: return@withContext emptyList()
+            val parsed = apiJson.decodeFromString(JikanVideosResponse.serializer(), body)
+            parsed.data?.promo.orEmpty().mapNotNull { promo ->
+                val tr = promo.trailer ?: return@mapNotNull null
+                val ytId = tr.youtubeId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: tr.url?.let(::extractYouTubeId)
+                    ?: tr.embedUrl?.let(::extractYouTubeId)
+                    ?: return@mapNotNull null
+                val thumb = tr.images?.maximumImageUrl
+                    ?: tr.images?.largeImageUrl
+                    ?: tr.images?.imageUrl
+                    ?: youtubeThumbnail(ytId)
+                buildYouTubeTrailer(
+                    id = ytId,
+                    title = promo.title?.trim()?.takeIf { it.isNotEmpty() } ?: "Promotional Video",
+                    thumbnail = thumb,
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             emptyList()
         }
     }
 
+    suspend fun fetchReverseRelationsBatch(anilistIds: List<Int>): Map<Int, List<AnnouncementRelation>> =
+        withContext(Dispatchers.IO) {
+            if (anilistIds.isEmpty()) return@withContext emptyMap()
+            val result = LinkedHashMap<Int, List<AnnouncementRelation>>()
+            val chunks = anilistIds.distinct().chunked(PER_PAGE)
+            coroutineScope {
+                val pages = chunks.map { chunk ->
+                    async {
+                        runCatching { fetchReverseRelationsPage(chunk) }.getOrDefault(emptyMap())
+                    }
+                }.awaitAll()
+                pages.forEach { partial -> result.putAll(partial) }
+            }
+            result
+        }
+
+    suspend fun resolveAniZipEnglishTitle(anilistId: Int): String? = withContext(Dispatchers.IO) {
+        if (anilistId <= 0) return@withContext null
+        aniZipTitleCache[anilistId]?.let { cached ->
+            return@withContext cached.ifEmpty { null }
+        }
+        val title = try {
+            val req = Request.Builder()
+                .url("https://api.ani.zip/mappings?anilist_id=$anilistId")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            val body = client.newCall(req).await().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                resp.body.string()
+            }
+            if (body.isNullOrBlank()) null else parseAniZipEnglishTitle(body)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        aniZipTitleCache[anilistId] = title.orEmpty()
+        title
+    }
+
+    fun mergeTrailers(
+        primary: List<AnnouncementTrailer>,
+        secondary: List<AnnouncementTrailer>,
+    ): List<AnnouncementTrailer> {
+        val seen = mutableSetOf<String>()
+        val merged = mutableListOf<AnnouncementTrailer>()
+        for (item in primary + secondary) {
+            val key = "${item.site}:${item.id}"
+            if (seen.add(key)) {
+                merged += item
+            }
+        }
+        return merged
+    }
+
+    private suspend fun fetchPage(
+        query: String,
+        page: Int,
+        perPage: Int,
+        startDateLesser: Int? = null,
+    ): PageResult {
+        val vars = buildMap {
+            put("page", page)
+            put("perPage", perPage)
+            if (startDateLesser != null) {
+                put("startDateLesser", startDateLesser)
+            }
+        }
+        val body = executeGraphQl(GraphQlIntRequest(query = query, variables = vars))
+            ?: return PageResult(emptyList(), hasNextPage = false)
+        val parsed = apiJson.decodeFromString(GraphQlResponse.serializer(), body)
+        val pageData = parsed.data?.page
+        return PageResult(
+            media = pageData?.media.orEmpty(),
+            hasNextPage = pageData?.pageInfo?.hasNextPage ?: false,
+        )
+    }
+
+    private suspend fun fetchDigestPage(
+        query: String,
+        page: Int,
+        perPage: Int,
+        startDateLesser: Int? = null,
+    ): List<MediaDigest> {
+        val vars = buildMap {
+            put("page", page)
+            put("perPage", perPage)
+            if (startDateLesser != null) {
+                put("startDateLesser", startDateLesser)
+            }
+        }
+        val body = executeGraphQl(GraphQlIntRequest(query = query, variables = vars)) ?: return emptyList()
+        val parsed = apiJson.decodeFromString(GraphQlDigestResponse.serializer(), body)
+        return parsed.data?.page?.media.orEmpty().map { dto ->
+            val dateKey = listOfNotNull(dto.startDate?.year, dto.startDate?.month, dto.startDate?.day)
+                .joinToString("-")
+            MediaDigest(
+                id = dto.id,
+                popularity = dto.popularity,
+                nextAiringAt = dto.nextAiringEpisode?.airingAt,
+                startDateKey = dateKey,
+                episodes = dto.episodes,
+                titleHash = (dto.title.english ?: dto.title.romaji.orEmpty()).hashCode(),
+            )
+        }
+    }
+
+    private suspend fun fetchFeedBatch(ids: List<Int>): List<MediaDto> {
+        val body = executeGraphQl(
+            GraphQlIdListRequest(
+                query = QUERY_MEDIA_BY_IDS,
+                variables = GraphQlIdListVariables(ids = ids),
+            ),
+        ) ?: return emptyList()
+        val parsed = apiJson.decodeFromString(GraphQlResponse.serializer(), body)
+        return parsed.data?.page?.media.orEmpty()
+    }
+
+    private suspend fun fetchReverseRelationsPage(ids: List<Int>): Map<Int, List<AnnouncementRelation>> {
+        val body = executeGraphQl(
+            GraphQlIdListRequest(
+                query = QUERY_REVERSE_RELATIONS,
+                variables = GraphQlIdListVariables(ids = ids),
+            ),
+        ) ?: return emptyMap()
+        val parsed = apiJson.decodeFromString(GraphQlReverseRelResponse.serializer(), body)
+        return parsed.data?.page?.media.orEmpty().associate { node ->
+            val edges = node.relations?.edges.orEmpty().mapNotNull { edge ->
+                val relNode = edge.node
+                if (relNode.type != null && relNode.type != "ANIME") return@mapNotNull null
+                val relTitle = AnnouncementTextBuilder.preferredTitle(
+                    english = relNode.title.english,
+                    romaji = relNode.title.romaji,
+                    userPreferred = relNode.title.userPreferred,
+                    native = relNode.title.native,
+                    synonyms = relNode.synonyms,
+                ) ?: return@mapNotNull null
+                AnnouncementRelation(
+                    mediaId = relNode.id,
+                    relationType = edge.relationType ?: "RELATED",
+                    title = relTitle,
+                    romajiTitle = relNode.title.romaji,
+                    mediaType = relNode.type,
+                    format = relNode.format,
+                    coverImageUrl = relNode.coverImage?.large ?: relNode.coverImage?.medium,
+                    expectedYear = relNode.seasonYear ?: relNode.startDate?.year,
+                    status = relNode.status,
+                )
+            }
+            node.id to edges
+        }
+    }
+
+    private suspend inline fun <reified T> executeGraphQl(request: T): String? {
+        val payload = apiJson.encodeToString(kotlinx.serialization.serializer<T>(), request)
+        val httpReq = Request.Builder()
+            .url(ANILIST_GRAPHQL_URL)
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        return client.newCall(httpReq).await().use { response ->
+            if (!response.isSuccessful) {
+                throw IllegalStateException("AniList HTTP ${response.code}")
+            }
+            response.body.string()
+        }
+    }
+
+    private fun parseAniZipEnglishTitle(raw: String): String? {
+        val root = runCatching { apiJson.decodeFromString(JsonElement.serializer(), raw) }.getOrNull()
+            as? JsonObject ?: return null
+        val titles = root["titles"] as? JsonObject ?: return null
+        val en = (titles["en"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        if (en != null) return en
+        return (titles["x-jat"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf {
+            it.isNotEmpty() && AnnouncementTextBuilder.isLikelyEnglishTitle(it)
+        }
+    }
+
     private fun MediaDto.toAnnouncementEntry(): AnnouncementEntry? {
-        val titleText = AnnouncementTextBuilder.preferredTitle(
+        val edges = relations?.edges.orEmpty()
+        val adaptationEdge = edges.firstOrNull {
+            it.relationType == "ADAPTATION" || (it.node.type == "MANGA" && it.relationType == "SOURCE")
+        }
+        val animeEdges = edges.filter { it.node.type == "ANIME" || it.node.type == null }
+        val primaryAnimeRel = selectPrimaryAnimeRelation(animeEdges)
+        val relatedEn = animeEdges
+            .firstOrNull { it.relationType == "PREQUEL" || it.relationType == "PARENT" }
+            ?.node?.title?.english
+
+        val primaryTitle = AnnouncementTextBuilder.preferredTitle(
             english = title.english,
             romaji = title.romaji,
             userPreferred = title.userPreferred,
             native = title.native,
+            synonyms = synonyms,
+            relatedEnglishTitle = relatedEn,
         ) ?: return null
-        val romajiText = title.romaji?.trim()?.takeIf { it.isNotEmpty() && !it.equals(titleText, ignoreCase = true) }
-        val edges = relations?.edges.orEmpty()
-        val animeEdges = edges.filter { it.node.type == "ANIME" }
-        val adaptationEdge = edges.firstOrNull { it.relationType == "ADAPTATION" }
-        val relationTypes = edges.mapNotNull { it.relationType }
-        val relationKind = AnnouncementTextBuilder.classifyRelationKind(source = source, relationTypes = relationTypes)
-        val relatedEdge = selectPrimaryAnimeRelation(animeEdges)
-        val relatedTitle = relatedEdge?.node?.title?.let {
-            AnnouncementTextBuilder.preferredTitle(it.english, it.romaji, it.userPreferred, it.native)
+
+        val hasEn = AnnouncementTextBuilder.hasConfirmedEnglishTitle(
+            english = title.english,
+            userPreferred = title.userPreferred,
+            romaji = title.romaji,
+            synonyms = synonyms,
+        ) || (relatedEn != null && AnnouncementTextBuilder.extractSeasonOrPartSuffix(title.romaji) != null)
+
+        val romaji = title.romaji?.trim()?.takeIf {
+            it.isNotEmpty() && !it.equals(primaryTitle, ignoreCase = true)
         }
-        val adaptationTitle = adaptationEdge?.node?.title?.let {
-            AnnouncementTextBuilder.preferredTitle(it.english, it.romaji, it.userPreferred, it.native)
+        val relationKind = AnnouncementTextBuilder.classifyRelationKind(
+            source = source,
+            relationTypes = edges.mapNotNull { it.relationType },
+        )
+
+        val adaptationTitle = adaptationEdge?.node?.let { node ->
+            AnnouncementTextBuilder.preferredTitle(
+                english = node.title.english,
+                romaji = node.title.romaji,
+                userPreferred = node.title.userPreferred,
+                native = node.title.native,
+                synonyms = node.synonyms,
+            )
         }
         val adaptationType = AnnouncementTextBuilder.sourceLabel(source)
             ?: adaptationEdge?.node?.format?.let { AnnouncementTextBuilder.sourceLabel(it) }
-        val exactReleaseDate = resolveExactReleaseMillis(nextAiringEpisode, startDate)
+
+        val relatedTitle = primaryAnimeRel?.node?.let { node ->
+            AnnouncementTextBuilder.preferredTitle(
+                english = node.title.english,
+                romaji = node.title.romaji,
+                userPreferred = node.title.userPreferred,
+                native = node.title.native,
+                synonyms = node.synonyms,
+            )
+        }
+
+        val mappedRelations = edges.mapNotNull { edge ->
+            val node = edge.node
+            val relTitle = AnnouncementTextBuilder.preferredTitle(
+                english = node.title.english,
+                romaji = node.title.romaji,
+                userPreferred = node.title.userPreferred,
+                native = node.title.native,
+                synonyms = node.synonyms,
+            ) ?: return@mapNotNull null
+            AnnouncementRelation(
+                mediaId = node.id,
+                relationType = edge.relationType ?: "RELATED",
+                title = relTitle,
+                romajiTitle = node.title.romaji?.trim()?.takeIf { !it.equals(relTitle, ignoreCase = true) },
+                mediaType = node.type,
+                format = node.format,
+                coverImageUrl = node.coverImage?.large ?: node.coverImage?.medium,
+                expectedYear = node.seasonYear ?: node.startDate?.year,
+                status = node.status,
+            )
+        }
+
+        val linkList = externalLinks.mapNotNull { link ->
+            val url = link.url?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            AnnouncementExternalLink(
+                id = link.id,
+                site = link.site?.trim()?.takeIf { it.isNotEmpty() } ?: "Link",
+                url = url,
+                type = link.type,
+                language = link.language,
+                color = link.color,
+            )
+        }
+        val trailers = buildTrailersFromAniList(trailer, linkList)
+        val mappedTags = tags.mapNotNull { t ->
+            val name = t.name?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            AnnouncementTag(
+                name = name,
+                rank = t.rank ?: 0,
+                isMediaSpoiler = t.isMediaSpoiler,
+                category = t.category,
+            )
+        }
+        val mappedRankings = rankings
+            .filter { !it.type.equals("RATED", ignoreCase = true) && (it.rank ?: 0) > 0 }
+            .map { r ->
+                AnnouncementRanking(
+                    rank = r.rank ?: 0,
+                    type = r.type ?: "POPULAR",
+                    allTime = r.allTime,
+                    context = r.context.orEmpty(),
+                    season = r.season,
+                    year = r.year,
+                )
+            }
 
         return AnnouncementEntry(
             mediaId = id,
-            title = titleText,
-            romajiTitle = romajiText,
+            idMal = idMal,
+            siteUrl = siteUrl ?: "https://anilist.co/anime/$id",
+            title = primaryTitle,
+            romajiTitle = romaji,
             nativeTitle = title.native?.trim()?.takeIf { it.isNotEmpty() },
+            synonyms = synonyms.filter { it.isNotBlank() },
+            hasEnglishTitle = hasEn,
             category = AnnouncementTextBuilder.categoryForFormat(format),
             relationKind = relationKind,
             format = format,
@@ -165,71 +514,90 @@ class AnnouncementsApi(
             season = season,
             episodes = episodes,
             duration = duration,
-            relatedAniListMediaId = relatedEdge?.node?.id,
+            relatedAniListMediaId = primaryAnimeRel?.node?.id,
             relatedTitle = relatedTitle,
-            relatedYear = relatedEdge?.node?.seasonYear ?: relatedEdge?.node?.startDate?.year,
+            relatedYear = primaryAnimeRel?.node?.seasonYear ?: primaryAnimeRel?.node?.startDate?.year,
             coverImageUrl = coverImage?.extraLarge ?: coverImage?.large ?: coverImage?.medium,
             bannerImageUrl = bannerImage,
-            exactReleaseDate = exactReleaseDate,
-            fetchedFrom = "AniList API",
+            exactReleaseDate = resolveExactReleaseMillis(nextAiringEpisode, startDate),
             popularity = popularity,
             favourites = favourites,
             score = averageScore,
+            trending = trending,
+            countryOfOrigin = countryOfOrigin,
+            isLicensed = isLicensed,
+            hashtag = hashtag?.trim()?.takeIf { it.isNotEmpty() },
             genres = genres.filter { it.isNotBlank() },
             studios = studios?.nodes.orEmpty().mapNotNull { it.name?.trim()?.takeIf(String::isNotEmpty) },
             isAdult = isAdult,
             coverColor = coverImage?.color,
+            tags = mappedTags,
+            trailers = trailers,
+            externalLinks = linkList,
+            relations = mappedRelations,
+            rankings = mappedRankings,
         )
     }
 
     private fun MediaDetailDto.toAnnouncementDetail(): AnnouncementDetail? {
+        val edges = relations?.edges.orEmpty()
+        val animeEdges = edges.filter { it.node.type == "ANIME" || it.node.type == null }
+        val relatedEn = animeEdges
+            .firstOrNull { it.relationType == "PREQUEL" || it.relationType == "PARENT" }
+            ?.node?.title?.english
+
         val titleText = AnnouncementTextBuilder.preferredTitle(
             english = title.english,
             romaji = title.romaji,
             userPreferred = title.userPreferred,
             native = title.native,
+            synonyms = synonyms,
+            relatedEnglishTitle = relatedEn,
         ) ?: return null
-        val romajiText = title.romaji?.trim()?.takeIf { it.isNotEmpty() && !it.equals(titleText, ignoreCase = true) }
-        val edges = relations?.edges.orEmpty()
-        val adaptationEdge = edges.firstOrNull { it.relationType == "ADAPTATION" }
-        val relationTypes = edges.mapNotNull { it.relationType }
-        val relationKind = AnnouncementTextBuilder.classifyRelationKind(source = source, relationTypes = relationTypes)
-        val adaptationTitle = adaptationEdge?.node?.title?.let {
-            AnnouncementTextBuilder.preferredTitle(it.english, it.romaji, it.userPreferred, it.native)
+
+        val hasEn = AnnouncementTextBuilder.hasConfirmedEnglishTitle(
+            english = title.english,
+            userPreferred = title.userPreferred,
+            romaji = title.romaji,
+            synonyms = synonyms,
+        ) || (relatedEn != null && AnnouncementTextBuilder.extractSeasonOrPartSuffix(title.romaji) != null)
+
+        val romajiText = title.romaji?.trim()?.takeIf { !it.equals(titleText, ignoreCase = true) }
+
+        val adaptationEdge = edges.firstOrNull {
+            it.relationType == "ADAPTATION" || (it.node.type == "MANGA" && it.relationType == "SOURCE")
         }
         val adaptationType = AnnouncementTextBuilder.sourceLabel(source)
             ?: adaptationEdge?.node?.format?.let { AnnouncementTextBuilder.sourceLabel(it) }
-
-        val linkList = externalLinks.mapNotNull { link ->
-            val linkUrl = link.url?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            AnnouncementExternalLink(
-                id = link.id,
-                site = link.site?.trim()?.takeIf { it.isNotEmpty() } ?: "Link",
-                url = linkUrl,
-                type = link.type,
-                language = link.language,
-                color = link.color,
+        val adaptationTitle = adaptationEdge?.node?.let { node ->
+            AnnouncementTextBuilder.preferredTitle(
+                english = node.title.english,
+                romaji = node.title.romaji,
+                userPreferred = node.title.userPreferred,
+                native = node.title.native,
+                synonyms = node.synonyms,
             )
         }
 
-        val initialTrailers = buildTrailersFromAniList(trailer, linkList)
+        val relationKind = AnnouncementTextBuilder.classifyRelationKind(
+            source = source,
+            relationTypes = edges.mapNotNull { it.relationType },
+        )
+
         val mappedRelations = edges.mapNotNull { edge ->
-            val relType = edge.relationType ?: return@mapNotNull null
             val node = edge.node
             val relTitle = AnnouncementTextBuilder.preferredTitle(
                 english = node.title.english,
                 romaji = node.title.romaji,
                 userPreferred = node.title.userPreferred,
                 native = node.title.native,
+                synonyms = node.synonyms,
             ) ?: return@mapNotNull null
-            val relRomaji = node.title.romaji?.trim()?.takeIf {
-                it.isNotEmpty() && !it.equals(relTitle, ignoreCase = true)
-            }
             AnnouncementRelation(
                 mediaId = node.id,
-                relationType = relType,
+                relationType = edge.relationType ?: "RELATED",
                 title = relTitle,
-                romajiTitle = relRomaji,
+                romajiTitle = node.title.romaji?.trim()?.takeIf { !it.equals(relTitle, ignoreCase = true) },
                 mediaType = node.type,
                 format = node.format,
                 coverImageUrl = node.coverImage?.large ?: node.coverImage?.medium,
@@ -237,6 +605,20 @@ class AnnouncementsApi(
                 status = node.status,
             )
         }
+
+        val linkList = externalLinks.mapNotNull { link ->
+            val url = link.url?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            AnnouncementExternalLink(
+                id = link.id,
+                site = link.site?.trim()?.takeIf { it.isNotEmpty() } ?: "Link",
+                url = url,
+                type = link.type,
+                language = link.language,
+                color = link.color,
+            )
+        }
+
+        val initialTrailers = buildTrailersFromAniList(trailer, linkList)
 
         val mappedCharacters = characters?.edges.orEmpty().mapNotNull { edge ->
             val node = edge.node ?: return@mapNotNull null
@@ -250,7 +632,9 @@ class AnnouncementsApi(
                 val lang = va.languageV2?.trim()?.takeIf { it.isNotEmpty() }
                 if (lang != null) "$vaName ($lang)" else vaName
             }
-            val vaFallbackImg = edge.voiceActors.firstNotNullOfOrNull { normalizeImageUrl(it.image?.large ?: it.image?.medium) }
+            val vaFallbackImg = edge.voiceActors.firstNotNullOfOrNull {
+                normalizeImageUrl(it.image?.large ?: it.image?.medium)
+            }
             AnnouncementCredit(
                 id = node.id,
                 name = charName,
@@ -297,6 +681,48 @@ class AnnouncementsApi(
             )
         }
 
+        val mappedRankings = rankings
+            .filter { !it.type.equals("RATED", ignoreCase = true) && (it.rank ?: 0) > 0 }
+            .map { r ->
+                AnnouncementRanking(
+                    rank = r.rank ?: 0,
+                    type = r.type ?: "POPULAR",
+                    allTime = r.allTime,
+                    context = r.context.orEmpty(),
+                    season = r.season,
+                    year = r.year,
+                )
+            }
+
+        val mappedStatusDist = stats?.statusDistribution.orEmpty().mapNotNull { stat ->
+            val st = stat.status?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val amount = stat.amount ?: 0
+            if (amount <= 0) return@mapNotNull null
+            AnnouncementStatusStat(status = st, amount = amount)
+        }
+
+        val mappedRecs = recommendations?.nodes.orEmpty().mapNotNull { node ->
+            val rec = node.mediaRecommendation ?: return@mapNotNull null
+            val recTitle = AnnouncementTextBuilder.preferredTitle(
+                english = rec.title.english,
+                romaji = rec.title.romaji,
+                userPreferred = rec.title.userPreferred,
+                native = rec.title.native,
+                synonyms = rec.synonyms,
+            ) ?: return@mapNotNull null
+            AnnouncementRecommendation(
+                mediaId = rec.id,
+                title = recTitle,
+                format = rec.format,
+                coverImageUrl = rec.coverImage?.large ?: rec.coverImage?.medium,
+                coverColor = rec.coverImage?.color,
+            )
+        }
+
+        val mappedSchedule = airingSchedule?.nodes.orEmpty()
+            .filter { (it.airingAt ?: 0L) > 0L && (it.episode ?: 0) > 0 }
+            .map { AnnouncementAiringNode(episode = it.episode ?: 0, airingAt = it.airingAt ?: 0L) }
+
         return AnnouncementDetail(
             mediaId = id,
             idMal = idMal,
@@ -304,6 +730,8 @@ class AnnouncementsApi(
             title = titleText,
             romajiTitle = romajiText,
             nativeTitle = title.native?.trim()?.takeIf { it.isNotEmpty() },
+            synonyms = synonyms.filter { it.isNotBlank() },
+            hasEnglishTitle = hasEn,
             category = AnnouncementTextBuilder.categoryForFormat(format),
             relationKind = relationKind,
             format = format,
@@ -317,11 +745,14 @@ class AnnouncementsApi(
             duration = duration,
             season = season,
             seasonYear = seasonYear ?: startDate?.year,
-            averageScore = averageScore,
-            meanScore = meanScore,
+            averageScore = null,
+            meanScore = null,
             popularity = popularity,
             favourites = favourites,
             trending = trending,
+            countryOfOrigin = countryOfOrigin,
+            isLicensed = isLicensed,
+            hashtag = hashtag?.trim()?.takeIf { it.isNotEmpty() },
             coverImageUrl = coverImage?.extraLarge ?: coverImage?.large ?: coverImage?.medium,
             bannerImageUrl = bannerImage,
             coverColor = coverImage?.color,
@@ -333,6 +764,10 @@ class AnnouncementsApi(
             trailers = initialTrailers,
             externalLinks = linkList,
             relations = mappedRelations,
+            rankings = mappedRankings,
+            statusDistribution = mappedStatusDist,
+            recommendations = mappedRecs,
+            upcomingSchedule = mappedSchedule,
             characters = mappedCharacters,
             staff = mappedStaff,
         )
@@ -374,25 +809,12 @@ class AnnouncementsApi(
         return mergeTrailers(list, emptyList())
     }
 
-    private fun mergeTrailers(
-        primary: List<AnnouncementTrailer>,
-        secondary: List<AnnouncementTrailer>,
-    ): List<AnnouncementTrailer> {
-        val seen = mutableSetOf<String>()
-        val merged = mutableListOf<AnnouncementTrailer>()
-        for (item in primary + secondary) {
-            val key = "${item.site}:${item.id}"
-            if (seen.add(key)) {
-                merged += item
-            }
-        }
-        return merged
-    }
-
     companion object {
         private const val ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
         private const val PER_PAGE = 50
-        private const val MAX_PAGES = 3
+        private const val BATCH_DETAIL_LIMIT = 10
+        private const val FUZZY_YEAR_MULTIPLIER = 10000
+        private const val FUZZY_END_MONTH_DAY = 1231
         private const val MILLIS_PER_SECOND = 1000L
 
         internal val apiJson = Json {
@@ -405,8 +827,12 @@ class AnnouncementsApi(
             """(?:youtube\.com/(?:watch\?v=|embed/|shorts/)|youtu\.be/)([A-Za-z0-9_-]{6,})""",
         )
 
-        internal fun extractYouTubeId(url: String): String? {
-            return YT_ID_REGEX.find(url)?.groupValues?.getOrNull(1)
+        internal fun extractYouTubeId(url: String): String? =
+            YT_ID_REGEX.find(url)?.groupValues?.getOrNull(1)
+
+        private fun computeMaxFuzzyDate(yearsAhead: Int): Int {
+            val targetYear = LocalDate.now(ZoneOffset.UTC).year + yearsAhead
+            return targetYear * FUZZY_YEAR_MULTIPLIER + FUZZY_END_MONTH_DAY
         }
 
         private fun youtubeThumbnail(videoId: String): String =
@@ -457,7 +883,10 @@ class AnnouncementsApi(
 
         private const val FEED_MEDIA_FIELDS = """
             id
+            idMal
+            siteUrl
             title { english romaji userPreferred native }
+            synonyms
             format
             source
             status
@@ -468,6 +897,10 @@ class AnnouncementsApi(
             averageScore
             popularity
             favourites
+            trending
+            countryOfOrigin
+            isLicensed
+            hashtag
             genres
             isAdult
             description(asHtml: false)
@@ -476,6 +909,10 @@ class AnnouncementsApi(
             coverImage { extraLarge large medium color }
             bannerImage
             studios(isMain: true) { nodes { name } }
+            tags { name rank isMediaSpoiler category }
+            trailer { id site thumbnail }
+            externalLinks { id site url type language color }
+            rankings { rank type allTime context season year }
             relations {
                 edges {
                     relationType(version: 2)
@@ -483,9 +920,109 @@ class AnnouncementsApi(
                         id
                         type
                         format
+                        status
                         seasonYear
+                        coverImage { large medium }
                         title { english romaji userPreferred native }
+                        synonyms
                         startDate { year }
+                    }
+                }
+            }
+        """
+
+        private const val DETAIL_MEDIA_FIELDS = """
+            id
+            idMal
+            siteUrl
+            title { english romaji userPreferred native }
+            synonyms
+            format
+            source
+            status
+            episodes
+            duration
+            season
+            seasonYear
+            popularity
+            favourites
+            trending
+            countryOfOrigin
+            isLicensed
+            hashtag
+            genres
+            description(asHtml: false)
+            bannerImage
+            coverImage { extraLarge large medium color }
+            startDate { year month day }
+            nextAiringEpisode { airingAt episode timeUntilAiring }
+            tags { name rank isMediaSpoiler category }
+            studios {
+                edges {
+                    isMain
+                    node { id name siteUrl }
+                }
+            }
+            trailer { id site thumbnail }
+            externalLinks { id site url type language color }
+            rankings { rank type allTime context season year }
+            stats { statusDistribution { status amount } }
+            airingSchedule(notYetAired: true, perPage: 4) {
+                nodes { episode airingAt }
+            }
+            recommendations(sort: [RATING_DESC], perPage: 8) {
+                nodes {
+                    mediaRecommendation {
+                        id
+                        format
+                        title { english romaji userPreferred native }
+                        synonyms
+                        coverImage { large medium color }
+                    }
+                }
+            }
+            relations {
+                edges {
+                    relationType(version: 2)
+                    node {
+                        id
+                        type
+                        format
+                        status
+                        seasonYear
+                        startDate { year }
+                        coverImage { large medium }
+                        title { english romaji userPreferred native }
+                        synonyms
+                    }
+                }
+            }
+            characters(sort: [ROLE, RELEVANCE, ID], perPage: 18) {
+                edges {
+                    role
+                    node {
+                        id
+                        name { full userPreferred }
+                        image { large medium }
+                        siteUrl
+                    }
+                    voiceActors(language: JAPANESE, sort: [RELEVANCE, ID]) {
+                        id
+                        name { full userPreferred }
+                        languageV2
+                        image { large medium }
+                        siteUrl
+                    }
+                }
+            }
+            staff(sort: [RELEVANCE, ID], perPage: 12) {
+                edges {
+                    role
+                    node {
+                        id
+                        name { full userPreferred }
+                        image { large medium }
+                        siteUrl
                     }
                 }
             }
@@ -496,6 +1033,17 @@ class AnnouncementsApi(
                 Page(page: ${'$'}page, perPage: ${'$'}perPage) {
                     pageInfo { hasNextPage }
                     media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME) {
+                        $FEED_MEDIA_FIELDS
+                    }
+                }
+            }
+        """
+
+        private const val QUERY_POPULARITY_WITH_MAX_DATE = """
+            query Announcements(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    pageInfo { hasNextPage }
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, startDate_lesser: ${'$'}startDateLesser) {
                         $FEED_MEDIA_FIELDS
                     }
                 }
@@ -513,81 +1061,95 @@ class AnnouncementsApi(
             }
         """
 
+        private const val QUERY_NEWEST_WITH_MAX_DATE = """
+            query AnnouncementsNewest(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    pageInfo { hasNextPage }
+                    media(status: NOT_YET_RELEASED, sort: [ID_DESC], type: ANIME, startDate_lesser: ${'$'}startDateLesser) {
+                        $FEED_MEDIA_FIELDS
+                    }
+                }
+            }
+        """
+
+        private const val QUERY_IDS_AUTO = """
+            query AnnouncementDigests(${'$'}page: Int, ${'$'}perPage: Int) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME) {
+                        id
+                        popularity
+                        episodes
+                        title { english romaji }
+                        startDate { year month day }
+                        nextAiringEpisode { airingAt }
+                    }
+                }
+            }
+        """
+
+        private const val QUERY_IDS_WITH_MAX_DATE = """
+            query AnnouncementDigests(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, startDate_lesser: ${'$'}startDateLesser) {
+                        id
+                        popularity
+                        episodes
+                        title { english romaji }
+                        startDate { year month day }
+                        nextAiringEpisode { airingAt }
+                    }
+                }
+            }
+        """
+
+        private const val QUERY_MEDIA_BY_IDS = """
+            query AnnouncementsByIds(${'$'}ids: [Int]) {
+                Page(page: 1, perPage: 50) {
+                    pageInfo { hasNextPage }
+                    media(id_in: ${'$'}ids, type: ANIME) {
+                        $FEED_MEDIA_FIELDS
+                    }
+                }
+            }
+        """
+
         private const val QUERY_MEDIA_DETAIL = """
             query AnnouncementDetail(${'$'}id: Int) {
                 Media(id: ${'$'}id, type: ANIME) {
-                    id
-                    idMal
-                    siteUrl
-                    title { english romaji userPreferred native }
-                    format
-                    source
-                    status
-                    episodes
-                    duration
-                    season
-                    seasonYear
-                    averageScore
-                    meanScore
-                    popularity
-                    favourites
-                    trending
-                    genres
-                    description(asHtml: false)
-                    bannerImage
-                    coverImage { extraLarge large medium color }
-                    startDate { year month day }
-                    nextAiringEpisode { airingAt episode timeUntilAiring }
-                    tags { name rank isMediaSpoiler category }
-                    studios {
-                        edges {
-                            isMain
-                            node { id name siteUrl }
-                        }
+                    $DETAIL_MEDIA_FIELDS
+                }
+            }
+        """
+
+        private const val QUERY_MEDIA_DETAIL_BATCH = """
+            query AnnouncementDetailBatch(${'$'}ids: [Int]) {
+                Page(page: 1, perPage: 10) {
+                    media(id_in: ${'$'}ids, type: ANIME) {
+                        $DETAIL_MEDIA_FIELDS
                     }
-                    trailer { id site thumbnail }
-                    externalLinks { id site url type language color }
-                    relations {
-                        edges {
-                            relationType(version: 2)
-                            node {
-                                id
-                                type
-                                format
-                                status
-                                seasonYear
-                                startDate { year }
-                                coverImage { large medium }
-                                title { english romaji userPreferred native }
-                            }
-                        }
-                    }
-                    characters(sort: [ROLE, RELEVANCE, ID], perPage: 18) {
-                        edges {
-                            role
-                            node {
-                                id
-                                name { full userPreferred }
-                                image { large medium }
-                                siteUrl
-                            }
-                            voiceActors(language: JAPANESE, sort: [RELEVANCE, ID]) {
-                                id
-                                name { full userPreferred }
-                                languageV2
-                                image { large medium }
-                                siteUrl
-                            }
-                        }
-                    }
-                    staff(sort: [RELEVANCE, ID], perPage: 12) {
-                        edges {
-                            role
-                            node {
-                                id
-                                name { full userPreferred }
-                                image { large medium }
-                                siteUrl
+                }
+            }
+        """
+
+        private const val QUERY_REVERSE_RELATIONS = """
+            query ReverseLibraryRelations(${'$'}ids: [Int]) {
+                Page(page: 1, perPage: 50) {
+                    media(id_in: ${'$'}ids, type: ANIME) {
+                        id
+                        relations {
+                            edges {
+                                relationType(version: 2)
+                                node {
+                                    id
+                                    type
+                                    format
+                                    status
+                                    seasonYear
+                                    startDate { year }
+                                    coverImage { large medium }
+                                    title { english romaji userPreferred native }
+                                    synonyms
+                                }
                             }
                         }
                     }
@@ -598,7 +1160,13 @@ class AnnouncementsApi(
 }
 
 @Serializable
-private data class GraphQlRequest(val query: String, val variables: Map<String, Int>)
+private data class GraphQlIntRequest(val query: String, val variables: Map<String, Int>)
+
+@Serializable
+private data class GraphQlIdListRequest(val query: String, val variables: GraphQlIdListVariables)
+
+@Serializable
+private data class GraphQlIdListVariables(val ids: List<Int>)
 
 @Serializable
 private data class GraphQlResponse(val data: PageDataWrapper? = null)
@@ -618,9 +1186,46 @@ private data class PageData(
 private data class PageInfoDto(val hasNextPage: Boolean = false)
 
 @Serializable
+private data class GraphQlDigestResponse(val data: DigestPageWrapper? = null)
+
+@Serializable
+private data class DigestPageWrapper(@SerialName("Page") val page: DigestPageData? = null)
+
+@Serializable
+private data class DigestPageData(val media: List<DigestMediaDto> = emptyList())
+
+@Serializable
+private data class DigestMediaDto(
+    val id: Int,
+    val popularity: Int? = null,
+    val episodes: Int? = null,
+    val title: TitleDto,
+    val startDate: StartDateDto? = null,
+    val nextAiringEpisode: NextAiringEpisodeDto? = null,
+)
+
+@Serializable
+private data class GraphQlReverseRelResponse(val data: ReverseRelPageWrapper? = null)
+
+@Serializable
+private data class ReverseRelPageWrapper(@SerialName("Page") val page: ReverseRelPageData? = null)
+
+@Serializable
+private data class ReverseRelPageData(val media: List<ReverseRelMediaDto> = emptyList())
+
+@Serializable
+private data class ReverseRelMediaDto(
+    val id: Int,
+    val relations: RelationsDto? = null,
+)
+
+@Serializable
 private data class MediaDto(
     val id: Int,
+    val idMal: Int? = null,
+    val siteUrl: String? = null,
     val title: TitleDto,
+    val synonyms: List<String> = emptyList(),
     val format: String? = null,
     val source: String? = null,
     val status: String? = null,
@@ -631,6 +1236,10 @@ private data class MediaDto(
     val averageScore: Int? = null,
     val popularity: Int? = null,
     val favourites: Int? = null,
+    val trending: Int? = null,
+    val countryOfOrigin: String? = null,
+    val isLicensed: Boolean? = null,
+    val hashtag: String? = null,
     val genres: List<String> = emptyList(),
     val isAdult: Boolean = false,
     val description: String? = null,
@@ -639,6 +1248,10 @@ private data class MediaDto(
     val coverImage: CoverImageDto? = null,
     val bannerImage: String? = null,
     val studios: StudioNodesDto? = null,
+    val tags: List<TagDto> = emptyList(),
+    val trailer: TrailerDto? = null,
+    val externalLinks: List<ExternalLinkDto> = emptyList(),
+    val rankings: List<RankingDto> = emptyList(),
     val relations: RelationsDto? = null,
 )
 
@@ -696,6 +1309,7 @@ private data class RelationEdgeDto(
 private data class RelationNodeDto(
     val id: Int,
     val title: TitleDto,
+    val synonyms: List<String> = emptyList(),
     val startDate: StartDateDto? = null,
     val seasonYear: Int? = null,
     val type: String? = null,
@@ -713,11 +1327,21 @@ private data class DetailDataWrapper(
 )
 
 @Serializable
+private data class GraphQlDetailBatchResponse(val data: DetailBatchPageWrapper? = null)
+
+@Serializable
+private data class DetailBatchPageWrapper(@SerialName("Page") val page: DetailBatchPageData? = null)
+
+@Serializable
+private data class DetailBatchPageData(val media: List<MediaDetailDto> = emptyList())
+
+@Serializable
 private data class MediaDetailDto(
     val id: Int,
     val idMal: Int? = null,
     val siteUrl: String? = null,
     val title: TitleDto,
+    val synonyms: List<String> = emptyList(),
     val format: String? = null,
     val source: String? = null,
     val status: String? = null,
@@ -730,6 +1354,9 @@ private data class MediaDetailDto(
     val popularity: Int? = null,
     val favourites: Int? = null,
     val trending: Int? = null,
+    val countryOfOrigin: String? = null,
+    val isLicensed: Boolean? = null,
+    val hashtag: String? = null,
     val genres: List<String> = emptyList(),
     val description: String? = null,
     val bannerImage: String? = null,
@@ -740,9 +1367,64 @@ private data class MediaDetailDto(
     val studios: StudioEdgesDto? = null,
     val trailer: TrailerDto? = null,
     val externalLinks: List<ExternalLinkDto> = emptyList(),
+    val rankings: List<RankingDto> = emptyList(),
+    val stats: StatsDto? = null,
+    val airingSchedule: AiringScheduleConnectionDto? = null,
+    val recommendations: RecommendationConnectionDto? = null,
     val relations: RelationsDto? = null,
     val characters: CharacterConnectionDto? = null,
     val staff: StaffConnectionDto? = null,
+)
+
+@Serializable
+private data class RankingDto(
+    val rank: Int? = null,
+    val type: String? = null,
+    val allTime: Boolean = false,
+    val context: String? = null,
+    val season: String? = null,
+    val year: Int? = null,
+)
+
+@Serializable
+private data class StatsDto(
+    val statusDistribution: List<StatusStatDto> = emptyList(),
+)
+
+@Serializable
+private data class StatusStatDto(
+    val status: String? = null,
+    val amount: Int? = null,
+)
+
+@Serializable
+private data class AiringScheduleConnectionDto(
+    val nodes: List<AiringScheduleNodeDto> = emptyList(),
+)
+
+@Serializable
+private data class AiringScheduleNodeDto(
+    val episode: Int? = null,
+    val airingAt: Long? = null,
+)
+
+@Serializable
+private data class RecommendationConnectionDto(
+    val nodes: List<RecommendationNodeDto> = emptyList(),
+)
+
+@Serializable
+private data class RecommendationNodeDto(
+    val mediaRecommendation: RecommendationMediaDto? = null,
+)
+
+@Serializable
+private data class RecommendationMediaDto(
+    val id: Int,
+    val format: String? = null,
+    val title: TitleDto,
+    val synonyms: List<String> = emptyList(),
+    val coverImage: CoverImageDto? = null,
 )
 
 @Serializable

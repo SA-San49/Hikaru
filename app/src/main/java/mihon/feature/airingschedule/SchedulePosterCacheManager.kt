@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import tachiyomi.core.common.storage.CompressedJsonCache
 import okhttp3.Call
 import okhttp3.Request
 import tachiyomi.domain.library.model.PosterResolutionPreset
@@ -619,31 +620,24 @@ class SchedulePosterCacheManager private constructor(
     }
 
     private fun loadMetadataFromDisk(): CacheMetadata {
-        return try {
-            if (!metadataFile.isFile) {
-                CacheMetadata()
-            } else {
-                json.decodeFromString(CacheMetadata.serializer(), metadataFile.readText())
+        CompressedJsonCache.readGzip(metadataFile, CacheMetadata.serializer(), json)?.let { return it }
+        val legacyFile = File(rootDir, LEGACY_METADATA_FILE_NAME)
+        val legacy = CompressedJsonCache.readGzip(legacyFile, CacheMetadata.serializer(), json)
+        if (legacy != null) {
+            runCatching {
+                CompressedJsonCache.writeGzip(metadataFile, CacheMetadata.serializer(), legacy, json)
             }
-        } catch (_: Exception) {
-            CacheMetadata()
+            legacyFile.delete()
+            return legacy
         }
+        return CacheMetadata()
     }
 
     private fun saveMetadataLocked() {
         try {
-            rootDir.mkdirs()
-            val seq = writeCounter.incrementAndGet()
-            val tmp = File(rootDir, "$METADATA_FILE_NAME.$seq.tmp")
-            tmp.writeText(json.encodeToString(CacheMetadata.serializer(), metadata))
-            if (metadataFile.exists()) {
-                metadataFile.delete()
-            }
-            if (!tmp.renameTo(metadataFile)) {
-                metadataFile.writeText(json.encodeToString(CacheMetadata.serializer(), metadata))
-                tmp.delete()
-            }
-        } catch (_: IOException) {
+            CompressedJsonCache.writeGzip(metadataFile, CacheMetadata.serializer(), metadata, json)
+            File(rootDir, LEGACY_METADATA_FILE_NAME).delete()
+        } catch (_: Exception) {
             // Best-effort metadata persistence
         }
     }
@@ -720,7 +714,8 @@ class SchedulePosterCacheManager private constructor(
         private const val CACHE_DIR_NAME = "schedule_poster_cache"
         private const val RAW_DIR_NAME = "raw"
         private const val PROCESSED_DIR_NAME = "processed"
-        private const val METADATA_FILE_NAME = "metadata.json"
+        private const val METADATA_FILE_NAME = "metadata.json.gz"
+        private const val LEGACY_METADATA_FILE_NAME = "metadata.json"
         private const val IMAGE_EXT = ".img"
         private const val RAW_PRESET_KEY = "RAW"
 
