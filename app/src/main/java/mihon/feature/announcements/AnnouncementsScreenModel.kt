@@ -303,7 +303,7 @@ class AnnouncementsScreenModel(
             runCatching { commentsRepository.markAnnouncementRead(announcement.id) }
             if (announcement.fullContent.isNullOrBlank()) {
                 val detail = runCatching {
-                    commentsRepository.getPublishedAnnouncementDetail(announcement.id)
+                    commentsRepository.getPublicAnnouncementDetail(announcement.id)
                 }.getOrNull()
                 _appState.update { state ->
                     val updated = if (detail != null) {

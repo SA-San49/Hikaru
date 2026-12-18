@@ -75,7 +75,7 @@ object AnnouncementTextBuilder {
             if (token in ROMAJI_PARTICLES_AND_WORDS) score -= WEIGHT_ROMAJI_PENALTY
             if (token in OTHER_EUROPEAN_MARKERS) score -= WEIGHT_FOREIGN_PENALTY
         }
-        if (candidate.contains(''') && !candidate.contains("''")) score += WEIGHT_APOSTROPHE
+        if (candidate.contains('\'') && !candidate.contains("''")) score += WEIGHT_APOSTROPHE
         if (tokens.size >= 2 && score >= 0) {
             score += WEIGHT_MULTI_WORD
         }
@@ -227,11 +227,10 @@ object AnnouncementTextBuilder {
     fun cleanDescription(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         return raw
-            .replace(BR_REGEX, "
-")
+            .replace(BR_REGEX, "\n")
             .replace(HTML_TAG_REGEX, "")
             .replace("&amp;", "&")
-            .replace("&quot;", """)
+            .replace("&quot;", "\"")
             .replace("&#39;", "'")
             .replace("&apos;", "'")
             .replace("&lt;", "<")
@@ -239,9 +238,7 @@ object AnnouncementTextBuilder {
             .replace("&nbsp;", " ")
             .replace("&mdash;", "—")
             .replace("&ndash;", "–")
-            .replace(MULTI_NEWLINE_REGEX, "
-
-")
+            .replace(MULTI_NEWLINE_REGEX, "\n\n")
             .trim()
     }
 
@@ -273,13 +270,12 @@ object AnnouncementTextBuilder {
 
     private val BR_REGEX = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
     private val HTML_TAG_REGEX = Regex("""</?[a-zA-Z][^>]*>""")
-    private val MULTI_NEWLINE_REGEX = Regex("""
-{3,}""")
+    private val MULTI_NEWLINE_REGEX = Regex("""\n{3,}""")
     private val TOKEN_SPLIT_REGEX = Regex("""[^a-zA-Z0-9']+""")
-    private val SEASON_NUMBER_REGEX = Regex("""(?i)season\s+(\d+)""")
-    private val ORDINAL_SEASON_REGEX = Regex("""(?i)(\d+(?:st|nd|rd|th))\s+season""")
-    private val PART_COUR_REGEX = Regex("""(?i)(part|cour)\s+(\d+)""")
-    private val FINAL_SEASON_REGEX = Regex("""(?i)(?:the\s+)?final\s+season""")
+    private val SEASON_NUMBER_REGEX = Regex("""(?i)\bseason\s+(\d+)\b""")
+    private val ORDINAL_SEASON_REGEX = Regex("""(?i)\b(\d+(?:st|nd|rd|th))\s+season\b""")
+    private val PART_COUR_REGEX = Regex("""(?i)\b(part|cour)\s+(\d+)\b""")
+    private val FINAL_SEASON_REGEX = Regex("""(?i)\b(?:the\s+)?final\s+season\b""")
 
     private val ENGLISH_TITLE_KEYWORDS = setOf(
         "the", "of", "and", "in", "to", "a", "an", "for", "with", "from", "on", "at", "by", "as",

@@ -166,7 +166,7 @@ object HikaruNotificationStyler {
             ),
         )
         val richBase = ColorUtils.blendARGB(darkTone, DEFAULT_BASE_DARK, BACKDROP_DARKEN_FACTOR)
-        val boostedAccent = ColorUtils.blendARGB(vibrant, Color.WHITE, ACCENT_BRIGHTEN_FACTOR)
+        val boostedAccent = ColorUtils.blendARGB(vibrant, Color.WHITE, ACCENT_BRIGHTEN_BLEND)
         return PosterPalette(
             baseColor = richBase,
             accentColor = boostedAccent,

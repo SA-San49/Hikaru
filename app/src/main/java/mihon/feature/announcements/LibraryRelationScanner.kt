@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.data.track.TrackerManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import mihon.feature.airingschedule.util.ScheduleDeepTitleMatcher
@@ -41,7 +42,7 @@ class LibraryRelationScanner(
         val libraryAnime = runCatching { getLibraryAnime.await() }.getOrDefault(emptyList())
         if (libraryAnime.isEmpty()) return@withContext emptyMap()
 
-        val tracksPerAnime = runCatching { getTracksPerAnime.await() }.getOrDefault(emptyMap())
+        val tracksPerAnime = runCatching { getTracksPerAnime.subscribe().first() }.getOrDefault(emptyMap())
         val aniListIdByLibraryTitle = LinkedHashMap<String, Int>()
         val libraryIds = mutableSetOf<Int>()
         val normalizedLibraryTitles = LinkedHashMap<String, String>()
@@ -50,7 +51,7 @@ class LibraryRelationScanner(
             val anime = item.anime
             val cleanTitle = anime.title.trim()
             if (cleanTitle.isEmpty()) continue
-            val norm = ScheduleDeepTitleMatcher.normalizeForDeepMatch(cleanTitle)
+            val norm = ScheduleDeepTitleMatcher.parse(cleanTitle).core
             if (norm.isNotEmpty()) {
                 normalizedLibraryTitles.putIfAbsent(norm, cleanTitle)
             }
@@ -224,7 +225,7 @@ class LibraryRelationScanner(
                 val entryTitles = (listOfNotNull(entry.title, entry.romajiTitle, entry.relatedTitle) + entry.synonyms)
                     .filter { it.isNotBlank() }
                 for (titleCandidate in entryTitles) {
-                    val norm = ScheduleDeepTitleMatcher.normalizeForDeepMatch(titleCandidate)
+                    val norm = ScheduleDeepTitleMatcher.parse(titleCandidate).core
                     val directNormTitle = libraryNormalizedTitleToTitle[norm]
                     if (directNormTitle != null) {
                         return LibraryRelationMatch(

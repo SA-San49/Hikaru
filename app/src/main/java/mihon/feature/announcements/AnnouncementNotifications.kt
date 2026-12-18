@@ -20,6 +20,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 object AnnouncementNotifications {
     private const val CHANNEL_ID = "announcements_release_date"
@@ -83,7 +87,7 @@ object AnnouncementNotifications {
                 HikaruNotificationStyler.loadHighResPoster(context, url)
             }
         }
-        val subtitle = entry.releaseDateText.ifBlank { "Release date confirmed" }
+        val subtitle = formatReleaseSubtitle(entry)
         val detail = entry.description.ifBlank {
             "A watchlisted announcement now has a confirmed release date."
         }
@@ -113,6 +117,18 @@ object AnnouncementNotifications {
                 subText = "Announcements",
             )
         }
+    }
+
+    private fun formatReleaseSubtitle(entry: AnnouncementEntry): String {
+        val epochMs = entry.exactReleaseDate
+        if (epochMs != null && epochMs > 0L) {
+            return runCatching {
+                Instant.ofEpochMilli(epochMs)
+                    .atZone(ZoneId.systemDefault())
+                    .format(DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH))
+            }.getOrDefault("Release date confirmed")
+        }
+        return entry.expectedYear?.let { "Expected $it" } ?: "Release date confirmed"
     }
 
     private fun postPrivacySafeReleaseNotice(context: Context, count: Int) {
