@@ -79,7 +79,7 @@ enum class AnimeCover(val ratio: Float) {
         size: Size = Size.Normal,
         scale: ContentScale = ContentScale.Crop,
         ratio: Float = this.ratio,
-        shouldExtractColor: Boolean = true,
+        shouldExtractColor: Boolean = false,
         shouldUpdateRatio: Boolean = true,
         // KMK <--
     ) {
@@ -90,20 +90,21 @@ enum class AnimeCover(val ratio: Float) {
         var isError by remember(data) { mutableStateOf(false) }
         var pendingSuccess by remember(data) { mutableStateOf<AsyncImagePainter.State.Success?>(null) }
 
-        val needsPostProcess = shouldExtractColor || shouldUpdateRatio || onCoverLoaded != null
-        LaunchedEffect(pendingSuccess, data, shouldExtractColor, shouldUpdateRatio) {
+        val effectiveUpdateRatio = shouldUpdateRatio && LocalPanoramaCover.current
+        val needsPostProcess = shouldExtractColor || effectiveUpdateRatio || onCoverLoaded != null
+        LaunchedEffect(pendingSuccess, data, shouldExtractColor, effectiveUpdateRatio) {
             val currentState = pendingSuccess ?: return@LaunchedEffect
             val cover = when (data) {
                 is Anime -> data.asAnimeCover()
                 is DomainMangaCover -> data
                 else -> null
             }
-            if (cover != null && (shouldExtractColor || shouldUpdateRatio)) {
+            if (cover != null && (shouldExtractColor || effectiveUpdateRatio)) {
                 eu.kanade.tachiyomi.util.system.CoverColorExtractor.extract(
                     cover = cover,
                     state = currentState,
                     extractColor = shouldExtractColor,
-                    updateRatio = shouldUpdateRatio,
+                    updateRatio = effectiveUpdateRatio,
                 )
             }
             if (data is Anime) onCoverLoaded?.invoke(data.asAnimeCover(), currentState)

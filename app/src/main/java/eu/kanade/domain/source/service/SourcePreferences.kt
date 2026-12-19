@@ -85,6 +85,8 @@ class SourcePreferences(
 
     fun autoSearch() = preferenceStore.getBoolean("pref_auto_search", true)
 
+    fun defaultExtensionReposSeeded() = preferenceStore.getBoolean("default_extension_repos_seeded_v1", false)
+
     // SY -->
 
     // fun enableSourceBlacklist() = preferenceStore.getBoolean("eh_enable_source_blacklist", true)

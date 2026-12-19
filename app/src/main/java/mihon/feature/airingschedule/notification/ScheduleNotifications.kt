@@ -7,9 +7,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
+import eu.kanade.tachiyomi.data.notification.Notifications
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import mihon.feature.airingschedule.AiringScheduleEntry
 import mihon.feature.airingschedule.SchedulePreferences
@@ -17,31 +17,19 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
 /**
- * Schedules/cancels the local alarms that back the per-anime "notify me" bell on the
- * Schedule tab. Notifications are delivered by [ScheduleAlarmReceiver].
- *
- * Two kinds of subscription exist (both keyed by media id):
- * - **Once** (tap): one alarm for one episode. Consumed when it fires.
- * - **Series** (long press): an alarm for the next episode, re-armed after every firing and by
- *   [AiringAlertSyncWorker], which looks the next episode up on AniList directly. This is what
- *   keeps a series subscription alive across weekly schedule refreshes, until the show finishes
- *   or the user turns it off.
- *
- * Alarms fire when the Schedule card's local countdown reaches zero (official air time plus the
- * same upload delay the card shows), not at the raw official time.
+ * Manages the notification bells ("notify next episode" and "notify every episode") in the
+ * Schedule tab. Notifications are delivered by [ScheduleAlarmReceiver] and backed up by
+ * [ScheduleBackupAlertWorker] so alerts fire reliably even when the app is closed.
  */
+@Suppress("TooManyFunctions")
 object ScheduleNotifications {
 
     private val schedulePreferences: SchedulePreferences by lazy { Injekt.get() }
-
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
-    // Pending-alarm and subscription preferences are read-modified-written from several
-    // independent callers (UI taps, background workers, the alarm/boot receivers). All
-    // mutating access is serialized on this lock.
     private val lock = Any()
 
     private inline fun <T> locked(crossinline block: () -> T): T = synchronized(lock) { block() }
@@ -56,20 +44,15 @@ object ScheduleNotifications {
 
     fun requestCode(mediaId: Int, episode: Int): Int = alarmKey(mediaId, episode).hashCode()
 
-    /**
-     * Whether the app is currently allowed to schedule *exact* alarms. On Android 12
-     * (API 31) this permission is auto-granted; on Android 13+ it can be revoked by the
-     * user or the system, so callers should check this and, if false, prompt the user via
-     * [requestExactAlarmPermission] so the schedule bell fires at the precise air time
-     * instead of being deferred by battery-optimization/Doze batching windows.
-     */
+    private fun alarmDataUri(mediaId: Int, episode: Int): Uri =
+        Uri.parse("hikaru://schedule-alarm/$mediaId/$episode")
+
     fun canScheduleExactAlarms(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
         return alarmManager.canScheduleExactAlarms()
     }
 
-    /** Opens the system settings screen where the user can grant the exact-alarm permission. */
     fun requestExactAlarmPermission(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         runCatching {
@@ -83,25 +66,22 @@ object ScheduleNotifications {
 
     // region Timing
 
-    /** Upload delay (minutes) currently applied to the Schedule card countdown, or null for none. */
     fun currentDelayMinutes(): Long? =
         AiringAlertPolicy.effectiveDelayMinutes(
             customDelayMinutes = schedulePreferences.effectiveCustomDelayMinutes(),
         )
 
-    /** Epoch second at which the alert for [entry] fires (when its local countdown hits zero). */
     fun notifyAtSeconds(entry: AiringScheduleEntry, delayMinutes: Long? = currentDelayMinutes()): Long =
         AiringAlertPolicy.notifyAtSeconds(entry.airingAt, delayMinutes)
 
-    /** True if [entry]'s countdown has not reached zero yet, so an alert can still be armed. */
     fun isUpcoming(entry: AiringScheduleEntry, delayMinutes: Long? = currentDelayMinutes()): Boolean =
         notifyAtSeconds(entry, delayMinutes) > nowSeconds()
 
-    private fun nowSeconds(): Long = System.currentTimeMillis() / 1000L
+    private fun nowSeconds(): Long = System.currentTimeMillis() / MILLIS_PER_SECOND
 
     // endregion
 
-    // region Subscription state (drives the bell icon)
+    // region Subscription state
 
     fun isOnce(mediaId: Int): Boolean = mediaId.toString() in schedulePreferences.notifyOnceMediaIds().get()
 
@@ -124,7 +104,7 @@ object ScheduleNotifications {
 
     // endregion
 
-    // region Pending alarm store
+    // region Pending alarm & dedup store
 
     private fun readPending(): MutableMap<String, PendingAlarm> = runCatching {
         json.decodeFromString<Map<String, PendingAlarm>>(schedulePreferences.pendingScheduleAlarms().get())
@@ -134,32 +114,50 @@ object ScheduleNotifications {
         schedulePreferences.pendingScheduleAlarms().set(json.encodeToString(map))
     }
 
+    fun markDeliveredIfNew(mediaId: Int, episode: Int): Boolean = locked {
+        val key = alarmKey(mediaId, episode)
+        val pref = schedulePreferences.deliveredScheduleAlarmKeys()
+        val existing = pref.get()
+        if (key in existing) return@locked false
+        val updated = (existing.toList().takeLast(MAX_DELIVERED_KEYS - 1) + key).toSet()
+        pref.set(updated)
+        true
+    }
+
+    private fun clearDeliveredForMediaLocked(mediaId: Int) {
+        val prefix = "$mediaId:"
+        val pref = schedulePreferences.deliveredScheduleAlarmKeys()
+        val filtered = pref.get().filterNot { it.startsWith(prefix) }.toSet()
+        if (filtered.size != pref.get().size) {
+            pref.set(filtered)
+        }
+    }
+
     fun hasPendingAlarm(mediaId: Int): Boolean = locked {
         readPending().values.any { it.entry.mediaId == mediaId } ||
             schedulePreferences.scheduledAlarmKeys().get().any { it.startsWith("$mediaId:") }
     }
 
-    /** The episode a pending alert is armed for, or null if none. */
     fun pendingEpisodeFor(mediaId: Int): Int? = locked {
-        readPending().values.filter { it.entry.mediaId == mediaId }.minByOrNull { it.triggerAtSeconds }?.entry?.episode
+        readPending().values
+            .filter { it.entry.mediaId == mediaId }
+            .minByOrNull { it.triggerAtSeconds }
+            ?.entry
+            ?.episode
     }
 
     // endregion
 
     // region Arming / cancelling
 
-    /**
-     * Ensures an alarm is armed for [entry] at its countdown time. Returns true if an alarm is now
-     * armed (or already was), false if the countdown has already reached zero or the platform
-     * rejected the alarm — callers must not light the bell in that case since nothing backs it.
-     * Re-arms automatically if the trigger time changed (e.g. the upload delay was updated).
-     */
     fun ensureScheduled(context: Context, entry: AiringScheduleEntry): Boolean = locked {
         val triggerAt = notifyAtSeconds(entry)
         if (triggerAt <= nowSeconds()) return@locked false
+
         val key = alarmKey(entry.mediaId, entry.episode)
         val pending = readPending()
         if (pending[key]?.triggerAtSeconds == triggerAt) return@locked true
+
         val armed = setAlarm(context, entry, triggerAt)
         if (armed) {
             pending[key] = PendingAlarm(entry, triggerAt)
@@ -168,22 +166,40 @@ object ScheduleNotifications {
         armed
     }
 
-    private fun setAlarm(context: Context, entry: AiringScheduleEntry, triggerAtSeconds: Long): Boolean {
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+    private fun toPayload(entry: AiringScheduleEntry): ScheduleAlarmReceiver.AlertPayload {
         val titleLanguage = runCatching { schedulePreferences.titleLanguage().get() }
             .getOrDefault(SchedulePreferences.TitleLanguage.USER_PREFERRED)
+        return ScheduleAlarmReceiver.AlertPayload(
+            mediaId = entry.mediaId,
+            episode = entry.episode,
+            title = entry.displayTitle(titleLanguage).ifBlank { entry.titleUserPreferred },
+            titleEnglish = entry.titleEnglish,
+            titleRomaji = entry.titleRomaji,
+            titleNative = entry.titleNative,
+            coverUrl = entry.coverImageUrl,
+            totalEpisodes = entry.totalEpisodes,
+        )
+    }
+
+    private fun setAlarm(context: Context, entry: AiringScheduleEntry, triggerAtSeconds: Long): Boolean {
+        val payload = toPayload(entry)
+        val triggerAtMillis = triggerAtSeconds * MILLIS_PER_SECOND
+        val delayMillis = (triggerAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)
+
+        // Schedule resilient WorkManager mirror even if AlarmManager exact permission was revoked.
+        ScheduleBackupAlertWorker.enqueue(context, payload, delayMillis)
+
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return true
         val intent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
-            putExtra(ScheduleAlarmReceiver.EXTRA_MEDIA_ID, entry.mediaId)
-            putExtra(ScheduleAlarmReceiver.EXTRA_EPISODE, entry.episode)
-            putExtra(
-                ScheduleAlarmReceiver.EXTRA_TITLE,
-                entry.displayTitle(titleLanguage).ifBlank { entry.titleUserPreferred },
-            )
-            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE_ENGLISH, entry.titleEnglish)
-            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE_ROMAJI, entry.titleRomaji)
-            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE_NATIVE, entry.titleNative)
-            putExtra(ScheduleAlarmReceiver.EXTRA_COVER_URL, entry.coverImageUrl)
-            putExtra(ScheduleAlarmReceiver.EXTRA_TOTAL_EPISODES, entry.totalEpisodes ?: -1)
+            data = alarmDataUri(entry.mediaId, entry.episode)
+            putExtra(ScheduleAlarmReceiver.EXTRA_MEDIA_ID, payload.mediaId)
+            putExtra(ScheduleAlarmReceiver.EXTRA_EPISODE, payload.episode)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE, payload.title)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE_ENGLISH, payload.titleEnglish)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE_ROMAJI, payload.titleRomaji)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE_NATIVE, payload.titleNative)
+            putExtra(ScheduleAlarmReceiver.EXTRA_COVER_URL, payload.coverUrl)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TOTAL_EPISODES, payload.totalEpisodes ?: -1)
         }
         val pendingIntent = PendingIntent.getBroadcast(
             context,
@@ -191,25 +207,25 @@ object ScheduleNotifications {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val triggerAtMillis = triggerAtSeconds * 1000L
         return runCatching {
             if (canScheduleExactAlarms(context)) {
-                // Fires at the precise moment even in Doze/App Standby.
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
             } else {
-                // No exact-alarm permission (Android 13+ user/system revoked it) — fall back to an
-                // inexact alarm; timing may drift under Doze.
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
             }
         }.isSuccess
     }
 
     private fun cancelAlarm(context: Context, mediaId: Int, episode: Int) {
+        ScheduleBackupAlertWorker.cancel(context, mediaId, episode)
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val intent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
+            data = alarmDataUri(mediaId, episode)
+        }
         val pendingIntent = PendingIntent.getBroadcast(
             context,
             requestCode(mediaId, episode),
-            Intent(context, ScheduleAlarmReceiver::class.java),
+            intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         runCatching {
@@ -218,13 +234,11 @@ object ScheduleNotifications {
         }
     }
 
-    /** Cancels a single previously-scheduled alarm for [entry], if any. */
     fun cancel(context: Context, entry: AiringScheduleEntry) = locked {
         cancelAlarm(context, entry.mediaId, entry.episode)
         removeKeysLocked(entry.mediaId, entry.episode)
     }
 
-    /** Cancels every pending alarm belonging to [mediaId] (new and legacy). */
     fun cancelAllForMedia(context: Context, mediaId: Int) = locked {
         val pending = readPending()
         val episodes = pending.values.filter { it.entry.mediaId == mediaId }.map { it.entry.episode } +
@@ -235,15 +249,14 @@ object ScheduleNotifications {
             cancelAlarm(context, mediaId, episode)
             removeKeysLocked(mediaId, episode)
         }
+        clearDeliveredForMediaLocked(mediaId)
     }
 
-    /** Kept for source compatibility with older callers. */
     fun cancelAllForMedia(context: Context, mediaId: Int, entries: List<AiringScheduleEntry>) {
         entries.filter { it.mediaId == mediaId }.forEach { cancel(context, it) }
         cancelAllForMedia(context, mediaId)
     }
 
-    /** Removes the persisted key for an already-fired alarm. */
     fun removeAlarmKey(mediaId: Int, episode: Int) = locked { removeKeysLocked(mediaId, episode) }
 
     private fun removeKeysLocked(mediaId: Int, episode: Int) {
@@ -254,26 +267,29 @@ object ScheduleNotifications {
         if (key in legacy) schedulePreferences.scheduledAlarmKeys().set(legacy - key)
     }
 
-    /**
-     * Re-registers every persisted pending alarm. Needed after a reboot, force-stop, app update or
-     * exact-alarm permission change (all of which wipe AlarmManager), and after the upload delay
-     * changes (which moves the countdown). Alarms whose countdown passed while they couldn't fire
-     * are dropped. Single-episode bells left with no alarm behind them are switched off.
-     */
-    fun rearmAll(context: Context) = locked {
+    private fun rearmAndCollectOverdueLocked(context: Context): List<ScheduleAlarmReceiver.AlertPayload> {
         val pending = readPending()
         val delay = currentDelayMinutes()
         val now = nowSeconds()
         val updated = mutableMapOf<String, PendingAlarm>()
+        val overdue = mutableListOf<ScheduleAlarmReceiver.AlertPayload>()
+        val delivered = schedulePreferences.deliveredScheduleAlarmKeys().get()
+
         pending.forEach { (key, alarm) ->
             val triggerAt = AiringAlertPolicy.notifyAtSeconds(alarm.entry.airingAt, delay)
-            if (triggerAt > now && setAlarm(context, alarm.entry, triggerAt)) {
-                updated[key] = PendingAlarm(alarm.entry, triggerAt)
+            when {
+                triggerAt > now -> {
+                    if (setAlarm(context, alarm.entry, triggerAt)) {
+                        updated[key] = PendingAlarm(alarm.entry, triggerAt)
+                    }
+                }
+                AiringAlertPolicy.isWithinMissedGrace(triggerAt, now) && key !in delivered -> {
+                    overdue.add(toPayload(alarm.entry))
+                }
             }
         }
         writePending(updated)
 
-        // Drop stale single-episode bells (nothing left to fire for them).
         val legacy = schedulePreferences.scheduledAlarmKeys().get()
         val armedMedia = updated.values.map { it.entry.mediaId.toString() }.toSet() +
             legacy.map { it.substringBefore(':') }.toSet()
@@ -281,15 +297,32 @@ object ScheduleNotifications {
         val once = oncePref.get()
         val stillArmed = once.filter { it in armedMedia }.toSet()
         if (stillArmed.size != once.size) oncePref.set(stillArmed)
+
+        return overdue
     }
 
-    /**
-     * Restores everything after the system wiped alarms (boot, update, force-stop, permission
-     * change) or on app start: re-arms pending alarms and kicks the series sync so the next
-     * episode of every followed series is armed even if the Schedule tab is never opened.
-     */
+    fun rearmAll(context: Context) {
+        val overdue = locked { rearmAndCollectOverdueLocked(context) }
+        overdue.forEach { payload ->
+            ScheduleBackupAlertWorker.enqueue(context, payload, delayMillis = 0L)
+        }
+    }
+
     fun restore(context: Context) {
         rearmAll(context)
+        if (seriesMediaIds().isNotEmpty()) {
+            AiringAlertSyncWorker.ensurePeriodic(context)
+            AiringAlertSyncWorker.enqueueNow(context)
+        } else {
+            AiringAlertSyncWorker.cancelAll(context)
+        }
+    }
+
+    suspend fun restoreAsync(context: Context) {
+        val overdue = locked { rearmAndCollectOverdueLocked(context) }
+        overdue.forEach { payload ->
+            runCatching { ScheduleAlarmReceiver.deliverScheduleAlert(context.applicationContext, payload) }
+        }
         if (seriesMediaIds().isNotEmpty()) {
             AiringAlertSyncWorker.ensurePeriodic(context)
             AiringAlertSyncWorker.enqueueNow(context)
@@ -302,12 +335,8 @@ object ScheduleNotifications {
 
     // region Lifecycle hooks
 
-    /**
-     * Called by [ScheduleAlarmReceiver] when an alert fires. Consumes a single-episode alert and,
-     * for a followed series, either ends the subscription (final episode) or schedules a sync to
-     * arm the next episode.
-     */
     fun onAlarmFired(context: Context, mediaId: Int, episode: Int, totalEpisodes: Int?) {
+        ScheduleBackupAlertWorker.cancel(context, mediaId, episode)
         removeAlarmKey(mediaId, episode)
         if (isOnce(mediaId) && !hasPendingAlarm(mediaId)) {
             setOnce(mediaId, false)
@@ -316,17 +345,11 @@ object ScheduleNotifications {
             if (AiringAlertPolicy.isFinalEpisode(episode, totalEpisodes)) {
                 endSeries(context, mediaId)
             } else {
-                // Give AniList a few minutes to advance nextAiringEpisode before looking it up;
-                // the periodic sync is the safety net if this run is early.
                 AiringAlertSyncWorker.enqueueNow(context, initialDelayMinutes = NEXT_EPISODE_LOOKUP_DELAY_MIN)
             }
         }
     }
 
-    /**
-     * Called when the episode for [entry] reached the library before its alert fired (library
-     * update). Cancels that alert, consumes a single-episode bell and keeps a series going.
-     */
     fun markHandledEarly(context: Context, entry: AiringScheduleEntry) {
         cancel(context, entry)
         if (isOnce(entry.mediaId) && !hasPendingAlarm(entry.mediaId)) {
@@ -337,7 +360,6 @@ object ScheduleNotifications {
         }
     }
 
-    /** Ends a "notify every episode" subscription and cancels its alarms. */
     fun endSeries(context: Context, mediaId: Int) {
         setSeries(mediaId, false)
         cancelAllForMedia(context, mediaId)
@@ -346,18 +368,18 @@ object ScheduleNotifications {
 
     // endregion
 
-    /** Returns the unique Android notification ID for a schedule alert. */
     fun notificationId(mediaId: Int, episode: Int): Int {
-        return eu.kanade.tachiyomi.data.notification.Notifications.ID_AIRING_SCHEDULE_BASE -
-            ((requestCode(mediaId, episode) and Int.MAX_VALUE) % 10000)
+        return Notifications.ID_AIRING_SCHEDULE_BASE -
+            ((requestCode(mediaId, episode) and Int.MAX_VALUE) % NOTIFICATION_ID_SPAN)
     }
 
-    /** Dismisses a posted airing schedule notification if active. */
     fun dismissNotification(context: Context, mediaId: Int, episode: Int) {
         val notifId = notificationId(mediaId, episode)
-        val notificationManager = androidx.core.app.NotificationManagerCompat.from(context)
-        notificationManager.cancel(notifId)
+        NotificationManagerCompat.from(context).cancel(notifId)
     }
 
     private const val NEXT_EPISODE_LOOKUP_DELAY_MIN = 3L
+    private const val MILLIS_PER_SECOND = 1000L
+    private const val MAX_DELIVERED_KEYS = 200
+    private const val NOTIFICATION_ID_SPAN = 10000
 }

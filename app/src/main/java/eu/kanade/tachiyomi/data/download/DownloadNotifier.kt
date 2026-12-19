@@ -2,11 +2,13 @@ package eu.kanade.tachiyomi.data.download
 
 import android.app.PendingIntent
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.core.app.NotificationCompat
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
 import eu.kanade.tachiyomi.data.download.model.Download
+import eu.kanade.tachiyomi.data.notification.HikaruNotificationStyler
 import eu.kanade.tachiyomi.data.notification.NotificationHandler
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
@@ -17,6 +19,11 @@ import eu.kanade.tachiyomi.util.system.notify
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
 import uy.kohesive.injekt.injectLazy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
 
 /**
@@ -48,6 +55,31 @@ internal class DownloadNotifier(private val context: Context) {
     private var isDownloading = false
     
     private var lastNotificationTime = 0L
+    private val notifierScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coverBitmapCache = ConcurrentHashMap<Long, Bitmap>()
+    private val loadingCoverIds = ConcurrentHashMap.newKeySet<Long>()
+    private val roundedLauncherIcon by lazy {
+        BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+            ?.let { HikaruNotificationStyler.toCrispRoundedPoster(it) }
+    }
+
+    private fun resolveDownloadCover(download: Download): Bitmap? {
+        val animeId = download.anime.id
+        if (animeId <= 0L) return null
+        coverBitmapCache[animeId]?.let { return it }
+        if (loadingCoverIds.add(animeId)) {
+            notifierScope.launch {
+                try {
+                    HikaruNotificationStyler.loadHighResPoster(context, download.anime)?.let { bmp ->
+                        coverBitmapCache[animeId] = bmp
+                    }
+                } finally {
+                    loadingCoverIds.remove(animeId)
+                }
+            }
+        }
+        return null
+    }
 
     /**
      * Shows a notification from this builder.
@@ -99,8 +131,18 @@ internal class DownloadNotifier(private val context: Context) {
 
         val notificationId = getNotificationId(download)
 
+        val hideContent = preferences.hideNotificationContent().get()
+        val animeCover = if (hideContent) null else resolveDownloadCover(download)
+        val accentColor = HikaruNotificationStyler.extractPalette(
+            posterBitmap = animeCover,
+            fallbackAccent = context.getColor(R.color.accent_blue),
+        ).accentColor
+
         with(context.notificationBuilder(Notifications.CHANNEL_DOWNLOADER_PROGRESS)) {
-            setLargeIcon(BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher))
+            setColor(accentColor)
+            setColorized(true)
+            setSubText("Downloader")
+            (animeCover ?: roundedLauncherIcon)?.let { setLargeIcon(it) }
             setAutoCancel(false)
             setOnlyAlertOnce(true)
             setSmallIcon(android.R.drawable.stat_sys_download)
@@ -125,7 +167,11 @@ internal class DownloadNotifier(private val context: Context) {
                 )
             }
 
-            val downloadingProgressText = if (download.progress <= 0 && download.downloadedSize.isEmpty() && download.status == Download.State.DOWNLOADING) {
+            val downloadingProgressText = if (
+                download.progress <= 0 &&
+                download.downloadedSize.isEmpty() &&
+                download.status == Download.State.DOWNLOADING
+            ) {
                 context.stringResource(MR.strings.update_check_notification_download_in_progress)
             } else {
                 // 1DM+ Style Rich Notification
@@ -183,6 +229,8 @@ internal class DownloadNotifier(private val context: Context) {
     private fun showSummaryNotification() {
         val summary = context.notificationBuilder(Notifications.CHANNEL_DOWNLOADER_PROGRESS) {
             setSmallIcon(android.R.drawable.stat_sys_download)
+            setSubText("Downloader")
+            roundedLauncherIcon?.let { setLargeIcon(it) }
             setContentTitle(context.stringResource(MR.strings.download_notifier_downloader_title))
             setContentText(context.stringResource(MR.strings.update_check_notification_download_in_progress))
             setGroup(Notifications.GROUP_DOWNLOADER)
@@ -248,6 +296,8 @@ internal class DownloadNotifier(private val context: Context) {
      */
     fun onWarning(reason: String, timeout: Long? = null, contentIntent: PendingIntent? = null, animeId: Long? = null) {
         with(errorNotificationBuilder) {
+            setColor(COLOR_WARNING_AMBER)
+            setSubText("Download Warning")
             setContentTitle(context.stringResource(MR.strings.download_notifier_downloader_title))
             setStyle(NotificationCompat.BigTextStyle().bigText(reason))
             setSmallIcon(R.drawable.ic_warning_white_24dp)
@@ -283,6 +333,8 @@ internal class DownloadNotifier(private val context: Context) {
     fun onError(error: String? = null, episode: String? = null, animeTitle: String? = null, animeId: Long? = null) {
         // Create notification
         with(errorNotificationBuilder) {
+            setColor(COLOR_ERROR_RED)
+            setSubText("Download Error")
             setContentTitle(
                 animeTitle?.plus(": $episode") ?: context.stringResource(
                     MR.strings.download_notifier_downloader_title,
@@ -308,3 +360,6 @@ internal class DownloadNotifier(private val context: Context) {
         isDownloading = false
     }
 }
+
+private const val COLOR_WARNING_AMBER = 0xFFF57C00.toInt()
+private const val COLOR_ERROR_RED = 0xFFE53935.toInt()

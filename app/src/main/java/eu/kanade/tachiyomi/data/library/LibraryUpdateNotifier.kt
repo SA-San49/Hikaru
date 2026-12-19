@@ -12,12 +12,12 @@ import androidx.core.app.NotificationManagerCompat
 import coil3.asDrawable
 import coil3.imageLoader
 import coil3.request.ImageRequest
-import coil3.request.transformations
-import coil3.transform.CircleCropTransformation
+import coil3.request.allowHardware
 import eu.kanade.presentation.util.formatEpisodeNumber
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
 import eu.kanade.tachiyomi.data.download.Downloader
+import eu.kanade.tachiyomi.data.notification.HikaruNotificationStyler
 import eu.kanade.tachiyomi.data.notification.NotificationHandler
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
@@ -65,6 +65,7 @@ class LibraryUpdateNotifier(
      */
     private val notificationBitmap by lazy {
         BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+            ?.let { HikaruNotificationStyler.toCrispRoundedPoster(it) }
     }
 
     /**
@@ -74,9 +75,16 @@ class LibraryUpdateNotifier(
         context.notificationBuilder(Notifications.CHANNEL_LIBRARY_PROGRESS) {
             setContentTitle(context.stringResource(MR.strings.app_name))
             setSmallIcon(R.drawable.ic_refresh_24dp)
-            setLargeIcon(notificationBitmap)
             setOngoing(true)
+            setColorized(true)
             setOnlyAlertOnce(true)
+            HikaruNotificationStyler.applyAccentStatusStyle(
+                builder = this,
+                accentColor = context.getColor(R.color.accent_blue),
+                subText = "Library Update",
+                colorizeOngoing = true,
+            )
+            notificationBitmap?.let { setLargeIcon(it) }
             addAction(
                 R.drawable.ic_close_24dp,
                 context.stringResource(MR.strings.action_cancel),
@@ -217,7 +225,12 @@ class LibraryUpdateNotifier(
             }
 
             setSmallIcon(R.drawable.ic_splash_logo)
-            setLargeIcon(notificationBitmap)
+            notificationBitmap?.let { setLargeIcon(it) }
+            HikaruNotificationStyler.applyAccentStatusStyle(
+                builder = this,
+                accentColor = context.getColor(R.color.accent_blue),
+                subText = "New Episodes",
+            )
 
             setGroup(Notifications.GROUP_NEW_EPISODES)
             setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
@@ -280,25 +293,26 @@ class LibraryUpdateNotifier(
     }
 
     private suspend fun createNewEpisodesNotification(anime: Anime, episodes: Array<Episode>): Notification {
-        val icon = getAnimeIcon(anime)
-        val appIcon = BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+        val posterBitmap = getAnimePoster(anime)
+        val description = getNewEpisodesDescription(episodes)
+        val detailLine = episodes
+            .sortedBy { it.episodeNumber }
+            .take(NOTIF_MAX_EPISODES)
+            .joinToString(" • ") { ep -> ep.name.ifBlank { "Episode ${formatEpisodeNumber(ep.episodeNumber)}" } }
+        val badgeText = if (episodes.size == 1) "NEW EPISODE" else "${episodes.size} NEW EPISODES"
+
         return context.notificationBuilder(Notifications.CHANNEL_NEW_CHAPTERS_EPISODES) {
-            setContentTitle("🆕 ${anime.title}")
-
-            val description = getNewEpisodesDescription(episodes)
-            setContentText(description)
-            setStyle(
-                NotificationCompat.BigPictureStyle()
-                    .bigPicture(icon)
-                    .bigLargeIcon(appIcon)
-                    .setSummaryText(description),
-            )
-
             setSmallIcon(R.drawable.ic_splash_logo)
-
-            if (icon != null) {
-                setLargeIcon(icon)
-            }
+            HikaruNotificationStyler.applyRichPosterNotification(
+                builder = this,
+                context = context,
+                title = anime.title,
+                subtitle = description,
+                detailText = detailLine.takeIf { it.isNotBlank() && it != description },
+                badgeText = badgeText,
+                posterBitmap = posterBitmap,
+                subText = "Library",
+            )
 
             setGroup(Notifications.GROUP_NEW_EPISODES)
             setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
@@ -342,13 +356,19 @@ class LibraryUpdateNotifier(
         context.cancelNotification(Notifications.ID_LIBRARY_PROGRESS)
     }
 
-    private suspend fun getAnimeIcon(anime: Anime): Bitmap? {
+    private suspend fun getAnimePoster(anime: Anime): Bitmap? {
+        val direct = HikaruNotificationStyler.loadHighResPoster(context, anime)
+        if (direct != null) return direct
         val request = ImageRequest.Builder(context)
             .data(anime)
             .size(NOTIF_ICON_SIZE)
+            .allowHardware(false)
             .build()
-        val drawable = context.imageLoader.execute(request).image?.asDrawable(context.resources)
-        return drawable?.getBitmapOrNull()
+        val raw = context.imageLoader.execute(request).image
+            ?.asDrawable(context.resources)
+            ?.getBitmapOrNull()
+            ?: return null
+        return HikaruNotificationStyler.toCrispRoundedPoster(raw)
     }
 
     private fun getNewEpisodesDescription(episodes: Array<Episode>): String {

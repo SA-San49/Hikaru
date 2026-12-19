@@ -27,6 +27,8 @@ class BasePreferences(
 
     fun shownOnboardingFlow() = preferenceStore.getBoolean(Preference.appStateKey("onboarding_complete"), false)
 
+    fun discordInvitePromptDismissed() = preferenceStore.getBoolean("discord_invite_prompt_dismissed", false)
+
     fun hardwareBitmapThreshold() = preferenceStore.getInt(Preference.appStateKey("hardware_bitmap_threshold"), 2048)
 
     enum class ExtensionInstaller(val titleRes: StringResource, val requiresSystemPermission: Boolean) {

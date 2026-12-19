@@ -8,6 +8,11 @@ import coil3.asDrawable
 import coil3.imageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import coil3.request.allowHardware
+import eu.kanade.tachiyomi.core.security.SecurityPreferences
+import eu.kanade.tachiyomi.data.notification.HikaruNotificationStyler
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.notification.NotificationHandler
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
@@ -36,7 +41,8 @@ class SaveImageNotifier(private val context: Context) {
         val request = ImageRequest.Builder(context)
             .data(uri)
             .memoryCachePolicy(CachePolicy.DISABLED)
-            .size(720, 1280)
+            .allowHardware(false)
+            .size(SAVE_PREVIEW_WIDTH, SAVE_PREVIEW_HEIGHT)
             .target(
                 onSuccess = { showCompleteNotification(uri, it.asDrawable(context.resources).getBitmapOrNull()) },
                 onError = { onError(null) },
@@ -67,11 +73,24 @@ class SaveImageNotifier(private val context: Context) {
     }
 
     private fun showCompleteNotification(uri: Uri, image: Bitmap?) {
+        val hideContent = runCatching {
+            Injekt.get<SecurityPreferences>().hideNotificationContent().get()
+        }.getOrDefault(false)
+        val safeImage = if (hideContent) null else image?.let { HikaruNotificationStyler.toSoftwareBitmap(it) }
+        val roundedThumb = safeImage?.let { HikaruNotificationStyler.toCrispRoundedPoster(it) }
+        val accentColor = HikaruNotificationStyler.extractPalette(
+            posterBitmap = safeImage,
+            fallbackAccent = context.getColor(R.color.accent_blue),
+        ).accentColor
         with(notificationBuilder) {
+            setColor(accentColor)
+            setSubText("Saved Media")
             setContentTitle(context.stringResource(MR.strings.picture_saved))
             setSmallIcon(R.drawable.ic_photo_24dp)
-            image?.let { setStyle(NotificationCompat.BigPictureStyle().bigPicture(it)) }
-            setLargeIcon(image)
+            if (safeImage != null) {
+                setStyle(NotificationCompat.BigPictureStyle().bigPicture(safeImage))
+            }
+            setLargeIcon(roundedThumb)
             setAutoCancel(true)
 
             // Clear old actions if they exist
@@ -94,3 +113,6 @@ class SaveImageNotifier(private val context: Context) {
         context.notify(notificationId, notificationBuilder.build())
     }
 }
+
+private const val SAVE_PREVIEW_WIDTH = 720
+private const val SAVE_PREVIEW_HEIGHT = 1280

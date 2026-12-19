@@ -446,6 +446,12 @@ internal object CommentumApiParser {
     ): CommentAnnouncement {
         val inferredStatus = fallbackStatus?.takeIf { it != "all" }
             ?: if (obj.strField("published_at") != null) "published" else "draft"
+        val rawAuthorRole = obj.strField("author_role")
+            ?: obj.strField("role")
+            ?: obj.strField("staff_role")
+        val resolvedRole = rawAuthorRole
+            ?.let { CommentumRole.fromApi(it) }
+            ?.takeIf { it.isStaff }
         return CommentAnnouncement(
             id = obj.longField("id") ?: 0L,
             appId = obj.strField("app_id") ?: "hikaru",
@@ -458,6 +464,11 @@ internal object CommentumApiParser {
             pinned = obj.boolField("pinned"),
             featured = obj.boolField("featured"),
             authorName = obj.strField("author_name").orEmpty(),
+            authorId = obj.strField("author_id")
+                ?: obj.strField("user_id")
+                ?: obj.strField("created_by"),
+            authorAvatar = obj.strField("author_avatar") ?: obj.strField("avatar_url"),
+            authorRole = resolvedRole,
             viewCount = obj.intField("view_count") ?: 0,
             isRead = obj.boolField("is_read"),
             publishedAt = obj.strField("published_at"),

@@ -1,10 +1,12 @@
 package eu.kanade.tachiyomi.extension.api
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import androidx.core.app.NotificationCompat
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
+import eu.kanade.tachiyomi.data.notification.HikaruNotificationStyler
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.notify
@@ -34,6 +36,10 @@ class ExtensionUpdateNotifier(
                 setStyle(NotificationCompat.BigTextStyle().bigText(extNames))
             }
             setSmallIcon(R.drawable.ic_extension_24dp)
+            setSubText("Extensions")
+            BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+                ?.let { HikaruNotificationStyler.toCrispRoundedPoster(it) }
+                ?.let { setLargeIcon(it) }
             setContentIntent(NotificationReceiver.openAnimeExtensionsPendingActivity(context))
             setAutoCancel(true)
         }

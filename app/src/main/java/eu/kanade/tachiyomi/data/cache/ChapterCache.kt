@@ -29,7 +29,7 @@ class ChapterCache(
         const val PARAMETER_VALUE_COUNT = 1
 
         /** The maximum number of bytes this cache should use to store.  */
-        const val PARAMETER_CACHE_SIZE = 50L * 1024 * 1024
+        const val PARAMETER_CACHE_SIZE = 25L * 1024 * 1024
     }
 
     /** Cache class used for cache management. */

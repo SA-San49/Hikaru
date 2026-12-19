@@ -82,7 +82,7 @@ open /* SY <-- */ class NetworkHelper(
             .cache(
                 Cache(
                     directory = File(context.cacheDir, "network_cache"),
-                    maxSize = 5L * 1024 * 1024, // 5 MiB
+                    maxSize = NETWORK_CACHE_SIZE_BYTES,
                 ),
             )
             .addInterceptor(UncaughtExceptionInterceptor())
@@ -151,5 +151,6 @@ open /* SY <-- */ class NetworkHelper(
     companion object {
         private const val DOWNLOAD_CONNECT_TIMEOUT_SECS = 30L
         private const val DOWNLOAD_READ_TIMEOUT_SECS = 60L
+        private const val NETWORK_CACHE_SIZE_BYTES = 15L * 1024 * 1024
     }
 }

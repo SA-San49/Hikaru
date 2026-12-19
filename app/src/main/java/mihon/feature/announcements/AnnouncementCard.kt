@@ -1,5 +1,6 @@
 package mihon.feature.announcements
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,18 +15,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -34,131 +33,191 @@ import androidx.compose.ui.unit.sp
 
 private val CoverWidth = 92.dp
 private val CoverHeight = 132.dp
-private val HeroPosterWidth = 78.dp
-private val HeroPosterHeight = 112.dp
-private val HeroPosterShape = RoundedCornerShape(14.dp)
+private const val TINT_LIGHT_ALPHA = 0.14f
+private const val TINT_DARK_ALPHA = 0.08f
+private const val BORDER_ALPHA = 0.25f
 
-/** Static scrims shared by every featured card; built once, never re-allocated. */
-private val FeaturedScrim = Brush.verticalGradient(
-    0f to Color.Black.copy(alpha = 0.35f),
-    0.28f to Color.Transparent,
-    0.52f to Color.Black.copy(alpha = 0.18f),
-    1f to Color.Black.copy(alpha = 0.90f),
-)
-private val FeaturedSideScrim = Brush.horizontalGradient(
-    0f to Color.Black.copy(alpha = 0.45f),
-    0.65f to Color.Transparent,
-)
-
-/**
- * Modern list card: tonal surface with a soft wash of the cover's own colour, a larger
- * poster with the countdown sitting on it, and a compact meta row. Still flat (no shadow,
- * no blur), fixed image size and bounded text so scrolling stays cheap.
- */
 @Composable
 fun AnnouncementCard(
     entry: AnnouncementEntry,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    libraryMatch: LibraryRelationMatch? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val release = releaseInfo(entry)
-    val tint = entry.coverTint()
-    val placeholder = tint?.copy(alpha = 0.45f) ?: colors.surfaceContainerHighest
-    val wash = remember(tint) {
-        tint?.let { Brush.horizontalGradient(listOf(it.copy(alpha = 0.20f), Color.Transparent)) }
+    val coverTint = entry.coverTint()
+    val placeholder = coverTint ?: colors.surfaceContainerHighest
+    val container = coverTint?.copy(alpha = TINT_DARK_ALPHA) ?: colors.surfaceContainerLow
+    val border = coverTint?.copy(alpha = TINT_LIGHT_ALPHA) ?: colors.outlineVariant.copy(alpha = BORDER_ALPHA)
+
+    val subtitle = entry.romajiTitle?.takeIf { !it.equals(entry.title, ignoreCase = true) }
+    val descriptionPreview = entry.description.ifBlank {
+        when {
+            entry.adaptationSourceTitle != null && entry.adaptationSourceType != null ->
+                "Adapted from ${entry.adaptationSourceType}: ${entry.adaptationSourceTitle}"
+            entry.adaptationSourceType != null ->
+                "Based on ${entry.adaptationSourceType}"
+            entry.relatedTitle != null ->
+                "Related to ${entry.relatedTitle}"
+            else -> ""
+        }
+    }
+    val relationPillText = if (entry.relationKind == AnnouncementRelationKind.ADAPTATION && entry.adaptationSourceType != null) {
+        entry.adaptationSourceType
+    } else {
+        null
     }
 
     Surface(
         onClick = onClick,
         modifier = modifier.fillMaxWidth(),
         shape = AnnouncementCardShape,
-        color = colors.surfaceContainerLow,
+        color = container,
+        border = BorderStroke(1.dp, border),
     ) {
-        Box {
-            if (wash != null) {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .background(wash),
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Box {
+                AnnouncementCover(
+                    url = entry.coverImageUrl,
+                    contentDescription = entry.title,
+                    placeholder = placeholder,
+                    outlined = true,
+                    modifier = Modifier.size(width = CoverWidth, height = CoverHeight),
                 )
-            }
-            Row(modifier = Modifier.padding(12.dp)) {
-                Box(modifier = Modifier.size(width = CoverWidth, height = CoverHeight)) {
-                    AnnouncementCover(
-                        url = entry.coverImageUrl,
-                        contentDescription = entry.title,
-                        placeholder = placeholder,
-                        modifier = Modifier.fillMaxSize(),
+                if (entry.isEffectiveAdult()) {
+                    AdultBadge(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp),
                     )
-                    if (entry.isAdult) {
-                        AdultBadge(
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(6.dp),
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = CoverHeight)
+                    .padding(start = 14.dp, top = 2.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CategoryPill(category = entry.category)
+                        RelationKindPill(
+                            relationKind = entry.relationKind,
+                            customLabel = relationPillText,
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        val score = entry.score
+                        if (score != null && score > 0) {
+                            ScoreBadge(score = score)
+                        }
+                    }
+                    Text(
+                        text = entry.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 20.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                    if (libraryMatch != null) {
+                        Surface(
+                            shape = CircleShape,
+                            color = colors.primaryContainer,
+                            modifier = Modifier.padding(top = 5.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Bookmarks,
+                                    contentDescription = null,
+                                    tint = colors.onPrimaryContainer,
+                                    modifier = Modifier.size(11.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = libraryMatch.badgeText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    if (subtitle != null) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant.copy(alpha = 0.8f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                    if (descriptionPreview.isNotBlank()) {
+                        Text(
+                            text = descriptionPreview,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 4.dp),
                         )
                     }
                 }
-                Column(
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = CoverHeight)
-                        .padding(start = 14.dp, top = 2.dp),
-                    verticalArrangement = Arrangement.SpaceBetween,
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CategoryPill(category = entry.category)
-                            Spacer(modifier = Modifier.weight(1f))
-                            val score = entry.score
-                            if (score != null && score > 0) {
-                                ScoreBadge(score = score)
-                            }
-                        }
+                    ReleasePill(info = release)
+                    val mainStudio = entry.studios.firstOrNull()
+                    if (!mainStudio.isNullOrBlank()) {
                         Text(
-                            text = entry.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            lineHeight = 20.sp,
-                            maxLines = 2,
+                            text = mainStudio,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 8.dp),
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .padding(horizontal = 8.dp),
                         )
-                        if (entry.description.isNotBlank()) {
-                            Text(
-                                text = entry.description,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ReleasePill(info = release)
+                    } else {
                         Spacer(modifier = Modifier.weight(1f))
-                        val popularity = entry.popularity
-                        if (popularity != null && popularity > 0) {
-                            Icon(
-                                imageVector = Icons.Filled.Favorite,
-                                contentDescription = "Popularity",
-                                tint = colors.onSurfaceVariant.copy(alpha = 0.7f),
-                                modifier = Modifier.size(12.dp),
-                            )
-                            Text(
-                                text = formatCompactNumber(popularity),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant,
-                                maxLines = 1,
-                                modifier = Modifier.padding(start = 3.dp),
-                            )
-                        }
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    val popularity = entry.popularity
+                    if (popularity != null && popularity > 0) {
+                        Icon(
+                            imageVector = Icons.Filled.Favorite,
+                            contentDescription = "Tracking",
+                            tint = colors.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text(
+                            text = formatCompactNumber(popularity),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            modifier = Modifier.padding(start = 3.dp),
+                        )
                     }
                 }
             }
@@ -166,11 +225,6 @@ fun AnnouncementCard(
     }
 }
 
-/**
- * Cinematic "Up next" hero: full-bleed banner, frosted chips, and the poster floating
- * next to the title. One banner + one small poster + two static gradients — looks rich,
- * costs about the same as a regular card.
- */
 @Composable
 fun FeaturedAnnouncementCard(
     entry: AnnouncementEntry,
@@ -182,6 +236,13 @@ fun FeaturedAnnouncementCard(
     val placeholder = entry.coverTint() ?: colors.surfaceContainerHighest
     val date = releaseDateText(entry)
     val showPoster = entry.bannerImageUrl != null && entry.coverImageUrl != null
+    val studioLine = buildString {
+        entry.studios.firstOrNull()?.let { append(it) }
+        if (entry.episodes != null && entry.episodes > 0) {
+            if (isNotEmpty()) append(" · ")
+            append("${entry.episodes} eps")
+        }
+    }
 
     Surface(
         onClick = onClick,
@@ -209,33 +270,35 @@ fun FeaturedAnnouncementCard(
                     .fillMaxSize()
                     .background(FeaturedSideScrim),
             )
-
             Row(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .fillMaxWidth()
-                    .padding(16.dp),
+                    .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = "UP NEXT",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Black,
-                    letterSpacing = 1.4.sp,
+                    letterSpacing = 1.2.sp,
                     color = colors.onPrimary,
                     modifier = Modifier
                         .background(colors.primary, CircleShape)
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                 )
-                Spacer(modifier = Modifier.width(8.dp))
                 CategoryPill(category = entry.category, onImage = true)
+                RelationKindPill(relationKind = entry.relationKind, onImage = true)
+                if (entry.isEffectiveAdult()) {
+                    AdultBadge()
+                }
                 Spacer(modifier = Modifier.weight(1f))
                 val score = entry.score
                 if (score != null && score > 0) {
                     ScoreBadge(score = score, onImage = true)
                 }
             }
-
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -264,6 +327,16 @@ fun FeaturedAnnouncementCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (studioLine.isNotEmpty()) {
+                        Text(
+                            text = studioLine,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
                     if (date != null) {
                         Text(
                             text = date,
@@ -271,13 +344,13 @@ fun FeaturedAnnouncementCard(
                             color = Color.White.copy(alpha = 0.78f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 4.dp),
+                            modifier = Modifier.padding(top = 2.dp),
                         )
                     }
                     ReleasePill(
                         info = release,
                         onImage = true,
-                        modifier = Modifier.padding(top = 10.dp),
+                        modifier = Modifier.padding(top = 8.dp),
                     )
                 }
             }

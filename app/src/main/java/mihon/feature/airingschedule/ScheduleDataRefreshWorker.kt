@@ -20,9 +20,8 @@ import eu.kanade.tachiyomi.util.system.DeviceUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.decodeFromStream
+import tachiyomi.core.common.storage.CompressedJsonCache
 import mihon.feature.airingschedule.notification.ScheduleNotifications
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -230,8 +229,10 @@ class ScheduleDataRefreshWorker(
         private const val NEXT_WEEK_WORK_NAME = "ScheduleDataRefreshWorker.preloadNextWeek"
         private const val INPUT_FORCE_REFRESH = "force_refresh"
         private const val INPUT_ONLY_PRELOAD_NEXT_WEEK = "only_preload_next_week"
-        private const val SCHEDULE_CACHE_FILE = "schedule_cache.json"
-        private const val NEXT_WEEK_CACHE_FILE = "next_week_schedule_cache.json"
+        private const val SCHEDULE_CACHE_FILE = "schedule_cache.json.gz"
+        private const val LEGACY_SCHEDULE_CACHE_FILE = "schedule_cache.json"
+        private const val NEXT_WEEK_CACHE_FILE = "next_week_schedule_cache.json.gz"
+        private const val LEGACY_NEXT_WEEK_CACHE_FILE = "next_week_schedule_cache.json"
         private const val MONTH_CACHE_DIR = "schedule_month_cache"
         private const val IMMEDIATE_DELAY_MS = 300L
         private const val DAYS_PER_WEEK = 7L
@@ -317,18 +318,11 @@ class ScheduleDataRefreshWorker(
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
         }
 
-        @OptIn(ExperimentalSerializationApi::class)
         suspend fun readCache(context: Context): ScheduleCacheData? = withContext(Dispatchers.IO) {
-            try {
-                val file = File(context.filesDir, SCHEDULE_CACHE_FILE)
-                if (!file.exists()) return@withContext null
-                val cache = file.inputStream().buffered().use {
-                    cacheJson.decodeFromStream(ScheduleCacheData.serializer(), it)
-                }
-                cache.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
-            } catch (_: Exception) {
-                null
-            }
+            readScheduleEnvelope(
+                file = File(context.filesDir, SCHEDULE_CACHE_FILE),
+                legacyFile = File(context.filesDir, LEGACY_SCHEDULE_CACHE_FILE),
+            )
         }
 
         suspend fun writeCache(
@@ -350,27 +344,24 @@ class ScheduleDataRefreshWorker(
                     primarySource = primarySource.name,
                     includesAdult = includesAdult,
                 )
-                val file = File(context.filesDir, SCHEDULE_CACHE_FILE)
-                file.parentFile?.mkdirs()
-                file.writeText(cacheJson.encodeToString(ScheduleCacheData.serializer(), cacheData))
+                CompressedJsonCache.writeGzip(
+                    targetFile = File(context.filesDir, SCHEDULE_CACHE_FILE),
+                    serializer = ScheduleCacheData.serializer(),
+                    value = cacheData,
+                    json = cacheJson,
+                )
+                File(context.filesDir, LEGACY_SCHEDULE_CACHE_FILE).delete()
                 syncLibraryNextUpdate(entries)
             } catch (_: Exception) {
                 // Best-effort cache write
             }
         }
 
-        @OptIn(ExperimentalSerializationApi::class)
         suspend fun readNextWeekCache(context: Context): ScheduleCacheData? = withContext(Dispatchers.IO) {
-            try {
-                val file = File(context.filesDir, NEXT_WEEK_CACHE_FILE)
-                if (!file.exists()) return@withContext null
-                val cache = file.inputStream().buffered().use {
-                    cacheJson.decodeFromStream(ScheduleCacheData.serializer(), it)
-                }
-                cache.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
-            } catch (_: Exception) {
-                null
-            }
+            readScheduleEnvelope(
+                file = File(context.filesDir, NEXT_WEEK_CACHE_FILE),
+                legacyFile = File(context.filesDir, LEGACY_NEXT_WEEK_CACHE_FILE),
+            )
         }
 
         suspend fun writeNextWeekCache(
@@ -392,12 +383,35 @@ class ScheduleDataRefreshWorker(
                     primarySource = primarySource.name,
                     includesAdult = includesAdult,
                 )
-                val file = File(context.filesDir, NEXT_WEEK_CACHE_FILE)
-                file.parentFile?.mkdirs()
-                file.writeText(cacheJson.encodeToString(ScheduleCacheData.serializer(), cacheData))
+                CompressedJsonCache.writeGzip(
+                    targetFile = File(context.filesDir, NEXT_WEEK_CACHE_FILE),
+                    serializer = ScheduleCacheData.serializer(),
+                    value = cacheData,
+                    json = cacheJson,
+                )
+                File(context.filesDir, LEGACY_NEXT_WEEK_CACHE_FILE).delete()
             } catch (_: Exception) {
                 // Best-effort next-week cache write
             }
+        }
+
+        private fun readScheduleEnvelope(file: File, legacyFile: File): ScheduleCacheData? {
+            val gz = CompressedJsonCache.readGzip(file, ScheduleCacheData.serializer(), cacheJson)
+            if (gz != null) {
+                return gz.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
+            }
+            val legacy = CompressedJsonCache.readGzip(legacyFile, ScheduleCacheData.serializer(), cacheJson)
+            if (legacy != null) {
+                val valid = legacy.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
+                if (valid != null) {
+                    runCatching {
+                        CompressedJsonCache.writeGzip(file, ScheduleCacheData.serializer(), valid, cacheJson)
+                    }
+                }
+                legacyFile.delete()
+                return valid
+            }
+            return null
         }
 
         suspend fun promoteNextWeekCacheIfMatching(
@@ -410,6 +424,7 @@ class ScheduleDataRefreshWorker(
             val nextCache = readNextWeekCache(context) ?: return@withContext null
             if (nextCache.weekStartEpoch < currentWeekStartEpoch) {
                 File(context.filesDir, NEXT_WEEK_CACHE_FILE).delete()
+                File(context.filesDir, LEGACY_NEXT_WEEK_CACHE_FILE).delete()
                 return@withContext null
             }
             if (nextCache.weekStartEpoch != currentWeekStartEpoch) {
@@ -421,6 +436,7 @@ class ScheduleDataRefreshWorker(
             val matchesPrefs = nextCache.entries.isNotEmpty() && matchesMeta && adultOk
             if (!matchesPrefs) {
                 File(context.filesDir, NEXT_WEEK_CACHE_FILE).delete()
+                File(context.filesDir, LEGACY_NEXT_WEEK_CACHE_FILE).delete()
                 return@withContext null
             }
             writeCache(
@@ -454,6 +470,7 @@ class ScheduleDataRefreshWorker(
         fun clearNextWeekCache(context: Context, imageLoader: ImageLoader? = null) {
             WorkManager.getInstance(context).cancelUniqueWork(NEXT_WEEK_WORK_NAME)
             File(context.filesDir, NEXT_WEEK_CACHE_FILE).delete()
+            File(context.filesDir, LEGACY_NEXT_WEEK_CACHE_FILE).delete()
             val zone = ZoneId.systemDefault()
             val weekStart = ZonedDateTime.now(zone)
                 .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
@@ -468,25 +485,35 @@ class ScheduleDataRefreshWorker(
 
         fun clearAllScheduleDataCaches(context: Context) {
             File(context.filesDir, SCHEDULE_CACHE_FILE).delete()
+            File(context.filesDir, LEGACY_SCHEDULE_CACHE_FILE).delete()
             File(context.filesDir, NEXT_WEEK_CACHE_FILE).delete()
+            File(context.filesDir, LEGACY_NEXT_WEEK_CACHE_FILE).delete()
             File(context.filesDir, MONTH_CACHE_DIR).deleteRecursively()
         }
 
-        @OptIn(ExperimentalSerializationApi::class)
         suspend fun readMonthCache(
             context: Context,
             yearMonth: YearMonth,
         ): ScheduleMonthCacheData? = withContext(Dispatchers.IO) {
-            try {
-                val file = File(File(context.filesDir, MONTH_CACHE_DIR), "$yearMonth.json")
-                if (!file.exists()) return@withContext null
-                val cache = file.inputStream().buffered().use {
-                    cacheJson.decodeFromStream(ScheduleMonthCacheData.serializer(), it)
-                }
-                cache.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
-            } catch (_: Exception) {
-                null
+            val dir = File(context.filesDir, MONTH_CACHE_DIR)
+            val gzFile = File(dir, "$yearMonth.json.gz")
+            val gz = CompressedJsonCache.readGzip(gzFile, ScheduleMonthCacheData.serializer(), cacheJson)
+            if (gz != null) {
+                return@withContext gz.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
             }
+            val legacyFile = File(dir, "$yearMonth.json")
+            val legacy = CompressedJsonCache.readGzip(legacyFile, ScheduleMonthCacheData.serializer(), cacheJson)
+            if (legacy != null) {
+                val valid = legacy.takeIf { it.cacheVersion == ScheduleCacheData.CURRENT_VERSION }
+                if (valid != null) {
+                    runCatching {
+                        CompressedJsonCache.writeGzip(gzFile, ScheduleMonthCacheData.serializer(), valid, cacheJson)
+                    }
+                }
+                legacyFile.delete()
+                return@withContext valid
+            }
+            null
         }
 
         suspend fun writeMonthCache(
@@ -508,9 +535,15 @@ class ScheduleDataRefreshWorker(
                     primarySource = primarySource.name,
                     includesAdult = includesAdult,
                 )
-                val file = File(File(context.filesDir, MONTH_CACHE_DIR), "$yearMonth.json")
-                file.parentFile?.mkdirs()
-                file.writeText(cacheJson.encodeToString(ScheduleMonthCacheData.serializer(), cacheData))
+                val dir = File(context.filesDir, MONTH_CACHE_DIR)
+                val file = File(dir, "$yearMonth.json.gz")
+                CompressedJsonCache.writeGzip(
+                    targetFile = file,
+                    serializer = ScheduleMonthCacheData.serializer(),
+                    value = cacheData,
+                    json = cacheJson,
+                )
+                File(dir, "$yearMonth.json").delete()
                 pruneOldMonthCaches(file.parentFile)
             } catch (_: Exception) {
                 // Best-effort monthly cache write
@@ -518,7 +551,9 @@ class ScheduleDataRefreshWorker(
         }
 
         private fun pruneOldMonthCaches(dir: File?) {
-            val files = dir?.listFiles()?.filter { it.name.endsWith(".json") } ?: return
+            val files = dir?.listFiles()?.filter {
+                it.name.endsWith(".json.gz") || it.name.endsWith(".json")
+            } ?: return
             if (files.size <= MAX_CACHED_MONTHS) return
             files.sortedByDescending { it.lastModified() }
                 .drop(MAX_CACHED_MONTHS)
