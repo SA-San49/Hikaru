@@ -48,7 +48,6 @@ class AnnouncementsScreenModel(
             libraryMatches = persistentMapOf(),
             sort = preferences.sort().get(),
             sequelOnly = preferences.sequelOnly().get(),
-            sequelOnly = preferences.sequelOnly().get(),
             includeAdult = preferences.includeAdult().get(),
             lockBanner = preferences.lockBanner().get(),
             showCatalog = preferences.showCatalog().get(),

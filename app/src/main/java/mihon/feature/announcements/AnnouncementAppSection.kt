@@ -299,9 +299,7 @@ private fun AppAnnouncementCard(
         isHighlighted -> colors.secondary.copy(alpha = 0.35f)
         else -> colors.outlineVariant.copy(alpha = BorderStrokeAlpha)
     }
-    val publishedLabel = CommentTimestampFormatter.formatLocalDate(
-        announcement.publishedAt ?: announcement.createdAt,
-    )
+    val publishedLabel = CommentTimestampFormatter.formatLocalDate(announcement.publishedAt)
 
     Surface(
         onClick = onClick,

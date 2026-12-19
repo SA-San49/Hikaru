@@ -499,5 +499,9 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             sourcePrefs.defaultExtensionReposSeeded().set(true)
         }
     }
-
 }
+
+private const val ACTION_DISABLE_INCOGNITO_MODE = "tachi.action.DISABLE_INCOGNITO_MODE"
+private const val COIL_CROSSFADE_MS = 120
+private const val COIL_LOW_RAM_DISK_BYTES = 32L * 1024L * 1024L
+private const val COIL_DEFAULT_DISK_BYTES = 64L * 1024L * 1024L
