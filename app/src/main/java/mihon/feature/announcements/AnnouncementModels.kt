@@ -341,3 +341,8 @@ data class AnnouncementDetail(
     val characters: List<AnnouncementCredit> = emptyList(),
     val staff: List<AnnouncementCredit> = emptyList(),
 )
+
+
+fun AnnouncementEntry.isSequelEntry(): Boolean =
+    relationKind == AnnouncementRelationKind.SEQUEL ||
+        relations.any { it.relationType.equals("PREQUEL", ignoreCase = true) }

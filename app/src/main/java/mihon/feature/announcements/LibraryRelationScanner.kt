@@ -29,6 +29,15 @@ class LibraryRelationScanner(
     data class ReverseRelationEnvelope(
         val fetchedAt: Long,
         val relationsByLibraryMediaId: Map<Int, List<AnnouncementRelation>>,
+        val malToAniListCache: Map<Int, Int> = emptyMap(),
+        val fetchedAtByMediaId: Map<Int, Long> = emptyMap(),
+    )
+
+    data class ScanProgress(
+        val checkedCount: Int,
+        val totalCount: Int,
+        val matchesFound: Int,
+        val isComplete: Boolean,
     )
 
     @Volatile
@@ -38,6 +47,7 @@ class LibraryRelationScanner(
     suspend fun scanAndMatch(
         entries: List<AnnouncementEntry>,
         forceRefreshRelations: Boolean = false,
+        onProgress: ((ScanProgress, Map<Int, LibraryRelationMatch>) -> Unit)? = null,
     ): Map<Int, LibraryRelationMatch> = withContext(Dispatchers.IO) {
         if (entries.isEmpty()) return@withContext emptyMap()
         val libraryAnime = runCatching { getLibraryAnime.await() }.getOrDefault(emptyList())
@@ -84,81 +94,157 @@ class LibraryRelationScanner(
             }
         }
 
-        if (malPendingByTitle.isNotEmpty()) {
+        val existingEnv = loadEnvelope()
+        val cachedMalMap = LinkedHashMap(existingEnv?.malToAniListCache.orEmpty())
+        val cachedRelations = LinkedHashMap(existingEnv?.relationsByLibraryMediaId.orEmpty())
+        val cachedTimestamps = LinkedHashMap(existingEnv?.fetchedAtByMediaId.orEmpty())
+        val now = System.currentTimeMillis()
+
+        // Apply cached MAL -> AniList mappings immediately with zero network wait.
+        val uncachedMalIds = mutableListOf<Int>()
+        for ((malId, title) in malPendingByTitle) {
+            val cachedAl = cachedMalMap[malId]
+            if (cachedAl != null) {
+                if (cachedAl > 0) {
+                    libraryIds += cachedAl
+                    aniListIdByLibraryTitle.putIfAbsent(title, cachedAl)
+                }
+            } else {
+                uncachedMalIds += malId
+            }
+        }
+
+        // Instant Phase 1: match right away using cached relations + franchise stems!
+        val initialTitleMap = aniListIdByLibraryTitle.entries.associate { (title, id) -> id to title }
+        var currentMatches = matchEntries(
+            entries = entries,
+            libraryMediaIdToTitle = initialTitleMap,
+            libraryNormalizedTitleToTitle = normalizedLibraryTitles,
+            reverseRelationsByLibraryMediaId = cachedRelations,
+            libraryFranchiseKeysToTitle = franchiseKeysToTitle,
+        )
+        val cachedCount = libraryIds.count { id ->
+            val ts = cachedTimestamps[id] ?: existingEnv?.fetchedAt ?: 0L
+            cachedRelations.containsKey(id) && (now - ts) < REVERSE_CACHE_TTL_MS
+        }
+        onProgress?.invoke(
+            ScanProgress(
+                checkedCount = cachedCount,
+                totalCount = libraryIds.size + uncachedMalIds.size,
+                matchesFound = currentMatches.size,
+                isComplete = uncachedMalIds.isEmpty() && cachedCount >= libraryIds.size && !forceRefreshRelations,
+            ),
+            currentMatches,
+        )
+
+        var cacheDirty = false
+        if (uncachedMalIds.isNotEmpty()) {
             val resolvedFromMal = runCatching {
-                api.fetchAniListIdsByMal(malPendingByTitle.keys)
+                api.fetchAniListIdsByMal(uncachedMalIds)
             }.getOrDefault(emptyMap())
-            for ((malId, alId) in resolvedFromMal) {
-                val title = malPendingByTitle[malId] ?: continue
+            for (malId in uncachedMalIds) {
+                val alId = resolvedFromMal[malId] ?: 0
+                cachedMalMap[malId] = alId
+                cacheDirty = true
                 if (alId > 0) {
+                    val title = malPendingByTitle[malId] ?: continue
                     libraryIds += alId
                     aniListIdByLibraryTitle.putIfAbsent(title, alId)
                 }
             }
         }
 
-        val reverseRelations = if (libraryIds.isNotEmpty()) {
-            loadOrFetchReverseRelations(libraryIds, forceRefreshRelations)
-        } else {
-            emptyMap()
+        // Per-title-ID incremental caching: only fetch titles not already cached & fresh.
+        val missingIds = libraryIds.filter { id ->
+            if (forceRefreshRelations) return@filter true
+            if (!cachedRelations.containsKey(id)) return@filter true
+            val ts = cachedTimestamps[id] ?: existingEnv?.fetchedAt ?: 0L
+            (now - ts) >= REVERSE_CACHE_TTL_MS
         }
 
-        matchEntries(
-            entries = entries,
-            libraryMediaIdToTitle = aniListIdByLibraryTitle.entries.associate { (title, id) -> id to title },
-            libraryNormalizedTitleToTitle = normalizedLibraryTitles,
-            reverseRelationsByLibraryMediaId = reverseRelations,
-            libraryFranchiseKeysToTitle = franchiseKeysToTitle,
+        val totalWork = libraryIds.size.coerceAtLeast(1)
+        val alreadyCached = (libraryIds.size - missingIds.size).coerceAtLeast(0)
+        var doneCount = alreadyCached
+        if (missingIds.isNotEmpty()) {
+            val chunks = missingIds.chunked(BATCH_SIZE)
+            for (chunk in chunks) {
+                val fetched = runCatching { api.fetchReverseRelationsBatch(chunk) }.getOrDefault(emptyMap())
+                val batchNow = System.currentTimeMillis()
+                chunk.forEach { id ->
+                    cachedRelations[id] = fetched[id].orEmpty()
+                    cachedTimestamps[id] = batchNow
+                }
+                cacheDirty = true
+                doneCount += chunk.size
+                val updatedTitleMap = aniListIdByLibraryTitle.entries.associate { (title, id) -> id to title }
+                currentMatches = matchEntries(
+                    entries = entries,
+                    libraryMediaIdToTitle = updatedTitleMap,
+                    libraryNormalizedTitleToTitle = normalizedLibraryTitles,
+                    reverseRelationsByLibraryMediaId = cachedRelations,
+                    libraryFranchiseKeysToTitle = franchiseKeysToTitle,
+                )
+                onProgress?.invoke(
+                    ScanProgress(
+                        checkedCount = doneCount.coerceAtMost(totalWork),
+                        totalCount = totalWork,
+                        matchesFound = currentMatches.size,
+                        isComplete = doneCount >= totalWork,
+                    ),
+                    currentMatches,
+                )
+            }
+        }
+
+        if (cacheDirty) {
+            saveEnvelope(
+                ReverseRelationEnvelope(
+                    fetchedAt = System.currentTimeMillis(),
+                    relationsByLibraryMediaId = cachedRelations,
+                    malToAniListCache = cachedMalMap,
+                    fetchedAtByMediaId = cachedTimestamps,
+                ),
+            )
+        }
+
+        onProgress?.invoke(
+            ScanProgress(
+                checkedCount = if (libraryIds.isEmpty()) 0 else totalWork,
+                totalCount = libraryIds.size,
+                matchesFound = currentMatches.size,
+                isComplete = true,
+            ),
+            currentMatches,
         )
+        currentMatches
     }
 
-    private suspend fun loadOrFetchReverseRelations(
-        libraryMediaIds: Set<Int>,
-        forceRefresh: Boolean,
-    ): Map<Int, List<AnnouncementRelation>> = mutex.withLock {
+    private suspend fun loadEnvelope(): ReverseRelationEnvelope? = mutex.withLock {
         val cacheFile = File(File(context.filesDir, CACHE_DIR_NAME), REVERSE_CACHE_FILE)
-        val now = System.currentTimeMillis()
-
-        val existing = memoryReverseRelations ?: CompressedJsonCache.readGzip(
+        memoryReverseRelations ?: CompressedJsonCache.readGzip(
             file = cacheFile,
             serializer = ReverseRelationEnvelope.serializer(),
         )?.also { memoryReverseRelations = it }
+    }
 
-        val cachedMap = existing?.relationsByLibraryMediaId.orEmpty()
-        val cacheFresh = existing != null && (now - existing.fetchedAt) < REVERSE_CACHE_TTL_MS
-        val missingIds = if (forceRefresh || !cacheFresh) {
-            libraryMediaIds.toList()
-        } else {
-            libraryMediaIds.filter { !cachedMap.containsKey(it) }
-        }
-
-        if (missingIds.isEmpty()) {
-            return@withLock cachedMap
-        }
-
-        val fetched = runCatching { api.fetchReverseRelationsBatch(missingIds) }.getOrDefault(emptyMap())
-        val merged = LinkedHashMap(if (cacheFresh && !forceRefresh) cachedMap else emptyMap())
-        merged.putAll(fetched)
-        val updatedEnvelope = ReverseRelationEnvelope(
-            fetchedAt = now,
-            relationsByLibraryMediaId = merged,
-        )
-        memoryReverseRelations = updatedEnvelope
+    private suspend fun saveEnvelope(envelope: ReverseRelationEnvelope) = mutex.withLock {
+        memoryReverseRelations = envelope
+        val cacheFile = File(File(context.filesDir, CACHE_DIR_NAME), REVERSE_CACHE_FILE)
         runCatching {
             CompressedJsonCache.writeGzip(
                 targetFile = cacheFile,
                 serializer = ReverseRelationEnvelope.serializer(),
-                value = updatedEnvelope,
+                value = envelope,
             )
         }
-        merged
     }
 
     companion object {
         private const val MY_ANIME_LIST_ID = 1L
         private const val CACHE_DIR_NAME = "announcements_cache_v5"
         private const val REVERSE_CACHE_FILE = "library_relations.json.gz"
-        private const val REVERSE_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
+        private const val REVERSE_CACHE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+        private const val BATCH_SIZE = 50
         private const val MIN_FRANCHISE_KEY_LENGTH = 4
         private const val MIN_SUBTITLE_STEM_LENGTH = 7
         private const val MIN_SUBTITLE_STEM_LENGTH_MULTIWORD = 5

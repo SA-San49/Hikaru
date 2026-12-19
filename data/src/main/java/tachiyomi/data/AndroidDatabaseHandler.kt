@@ -13,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 
+private const val VACUUM_FREELIST_THRESHOLD_PAGES = 128L
+
 class AndroidDatabaseHandler(
     val db: Database,
     private val driver: SqlDriver,
@@ -99,6 +101,21 @@ class AndroidDatabaseHandler(
         withContext(transactionDispatcher) {
             runCatching {
                 driver.execute(identifier = null, sql = "PRAGMA wal_checkpoint(TRUNCATE)", parameters = 0)
+            }
+        }
+    }
+
+    override suspend fun vacuumIfFragmented() {
+        withContext(transactionDispatcher) {
+            runCatching {
+                val db = driver.executeQuery(null, "PRAGMA freelist_count", { cursor ->
+                    app.cash.sqldelight.db.QueryResult.Value(
+                        if (cursor.next().value) cursor.getLong(0) ?: 0L else 0L,
+                    )
+                }, 0).value
+                if (db > VACUUM_FREELIST_THRESHOLD_PAGES) {
+                    driver.execute(null, "VACUUM", 0)
+                }
             }
         }
     }

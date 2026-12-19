@@ -205,13 +205,13 @@ android {
 
     packaging {
         jniLibs {
-            // Store native libs uncompressed & page-aligned so Android memory-maps them directly
-            // from the APK instead of extracting ~80 MB into /data/app/.../lib/arm64/.
-            useLegacyPackaging = false
+            // Deflate-compress native libs inside the APK so the downloadable file stays ~50-56 MB.
+            useLegacyPackaging = true
             pickFirsts += listOf("**/libc++_shared.so")
         }
         dex {
-            useLegacyPackaging = false
+            // Deflate-compress dex inside the APK to minimize pre-install APK size.
+            useLegacyPackaging = true
         }
         resources {
             excludes += setOf(

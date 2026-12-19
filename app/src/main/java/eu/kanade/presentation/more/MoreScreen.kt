@@ -46,6 +46,10 @@ import eu.kanade.presentation.more.components.MoreItem
 import eu.kanade.presentation.more.components.MoreSection
 import eu.kanade.presentation.more.components.MoreSwitchItem
 import eu.kanade.presentation.more.settings.screen.NavigationSettingsScreen
+import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.Source
+import eu.kanade.presentation.more.settings.screen.SettingsExtensionsScreen
+import eu.kanade.presentation.more.settings.screen.browse.ExtensionReposScreen
 import eu.kanade.presentation.more.settings.screen.ai.AiAssistantScreen
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.ui.home.HomeScreen
@@ -224,6 +228,28 @@ fun MoreScreen(
                             onClick = onClickCommunityManagement,
                         )
                     }
+                }
+            }
+            item(key = "more-extensions") {
+                MoreSection(
+                    title = "Extensions",
+                    accentColor = accentColor,
+                ) {
+                    MoreItem(
+                        title = "Extension Settings",
+                        subtitle = "Installer, sources, NSFW & related anime",
+                        icon = Icons.Outlined.Extension,
+                        iconTint = accentColor,
+                        onClick = { navigator.push(SettingsExtensionsScreen) },
+                        showDivider = true,
+                    )
+                    MoreItem(
+                        title = "Extension Repositories",
+                        subtitle = "Manage, add, or remove extension repos",
+                        icon = Icons.Outlined.Source,
+                        iconTint = accentColor,
+                        onClick = { navigator.push(ExtensionReposScreen()) },
+                    )
                 }
             }
             item(key = "more-system") {

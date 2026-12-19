@@ -8,6 +8,10 @@ import cafe.adriel.voyager.core.model.StateScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
 import eu.kanade.tachiyomi.data.comments.CommentsRepository
 import eu.kanade.tachiyomi.data.comments.model.CommentAnnouncement
+import eu.kanade.tachiyomi.data.comments.model.CommentItem
+import eu.kanade.tachiyomi.data.comments.model.CommentSort
+import eu.kanade.tachiyomi.data.comments.model.CommentumIdentity
+import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentListOf
@@ -43,6 +47,8 @@ class AnnouncementsScreenModel(
             libraryRadarOnly = preferences.libraryRadarOnly().get(),
             libraryMatches = persistentMapOf(),
             sort = preferences.sort().get(),
+            sequelOnly = preferences.sequelOnly().get(),
+            sequelOnly = preferences.sequelOnly().get(),
             includeAdult = preferences.includeAdult().get(),
             lockBanner = preferences.lockBanner().get(),
             showCatalog = preferences.showCatalog().get(),
@@ -116,6 +122,10 @@ class AnnouncementsScreenModel(
         val error: String? = null,
         val expandedId: Long? = null,
         val loadingDetailId: Long? = null,
+        val repliesExpandedId: Long? = null,
+        val engagementById: ImmutableMap<Long, AnnouncementEngagementState> = persistentMapOf(),
+        val currentIdentity: CommentumIdentity? = null,
+        val isSignedInForComments: Boolean = false,
         val seenIds: Set<String> = emptySet(),
         val readIds: Set<String> = emptySet(),
     ) {
@@ -135,6 +145,9 @@ class AnnouncementsScreenModel(
             val fetchScope: AnnouncementFetchScope,
             val libraryRadarOnly: Boolean,
             val libraryMatches: ImmutableMap<Int, LibraryRelationMatch>,
+            val isScanningLibrary: Boolean = false,
+            val libraryScanStatus: String? = null,
+            val sequelOnly: Boolean = false,
             val sort: AnnouncementSort,
             val includeAdult: Boolean,
             val lockBanner: Boolean,
@@ -151,6 +164,7 @@ class AnnouncementsScreenModel(
                 allEntries
                     .asSequence()
                     .filter { selectedCategory == null || it.category == selectedCategory }
+                    .filter { !sequelOnly || it.isSequelEntry() }
                     .filter { !libraryRadarOnly || libraryMatches.containsKey(it.mediaId) }
                     .filter { includeAdult || !it.isEffectiveAdult() }
                     .let { entries ->
@@ -184,9 +198,18 @@ class AnnouncementsScreenModel(
                 }
             }
 
+            val sequelCount: Int by lazy {
+                allEntries.count { entry ->
+                    (includeAdult || !entry.isEffectiveAdult()) &&
+                        (!libraryRadarOnly || libraryMatches.containsKey(entry.mediaId)) &&
+                        entry.isSequelEntry()
+                }
+            }
+
             val categoryCounts: Map<AnnouncementCategory, Int> by lazy {
                 allEntries
                     .asSequence()
+                    .filter { !sequelOnly || it.isSequelEntry() }
                     .filter { !libraryRadarOnly || libraryMatches.containsKey(it.mediaId) }
                     .filter { includeAdult || !it.isEffectiveAdult() }
                     .groupingBy { it.category }
@@ -194,7 +217,7 @@ class AnnouncementsScreenModel(
             }
 
             val hasContentFilters: Boolean
-                get() = selectedCategory != null || libraryRadarOnly
+                get() = selectedCategory != null || libraryRadarOnly || sequelOnly
         }
 
         data class Error(val cachedEntries: ImmutableList<AnnouncementEntry>) : State
@@ -206,6 +229,9 @@ class AnnouncementsScreenModel(
     fun ensureLoaded() {
         if (!hasTriggeredInitialLoad) {
             hasTriggeredInitialLoad = true
+            (mutableState.value as? State.Success)?.let { cached ->
+                refreshLibraryMatches(cached.allEntries, forceRefresh = false)
+            }
             load()
         }
         ensureAppAnnouncementsLoaded()
@@ -262,14 +288,51 @@ class AnnouncementsScreenModel(
         }
     }
 
+    private var libraryScanInFlight = false
+
     private fun refreshLibraryMatches(entries: List<AnnouncementEntry>, forceRefresh: Boolean) {
-        if (entries.isEmpty()) return
+        if (entries.isEmpty() || (libraryScanInFlight && !forceRefresh)) return
+        libraryScanInFlight = true
+        (mutableState.value as? State.Success)?.let { current ->
+            mutableState.value = current.copy(
+                isScanningLibrary = true,
+                libraryScanStatus = "Checking cached library matches…",
+            )
+        }
         screenModelScope.launch {
-            val matches = runCatching {
-                repository.getLibraryMatches(entries, forceRefresh = forceRefresh)
-            }.getOrDefault(emptyMap())
-            val current = mutableState.value as? State.Success ?: return@launch
-            mutableState.value = current.copy(libraryMatches = matches.toImmutableMap())
+            try {
+                val matches = runCatching {
+                    repository.getLibraryMatches(
+                        entries = entries,
+                        forceRefresh = forceRefresh,
+                        onProgress = { progress, partialMatches ->
+                            val latest = mutableState.value as? State.Success ?: return@getLibraryMatches
+                            val statusText = if (progress.isComplete) {
+                                if (progress.totalCount == 0) {
+                                    "Your library is empty"
+                                } else {
+                                    "Ready · ${progress.totalCount} titles checked · ${progress.matchesFound} matched"
+                                }
+                            } else {
+                                "Scanning library (${progress.checkedCount}/${progress.totalCount}) · ${progress.matchesFound} found"
+                            }
+                            mutableState.value = latest.copy(
+                                libraryMatches = partialMatches.toImmutableMap(),
+                                isScanningLibrary = !progress.isComplete,
+                                libraryScanStatus = statusText,
+                            )
+                        },
+                    )
+                }.getOrDefault(emptyMap())
+                val current = mutableState.value as? State.Success ?: return@launch
+                mutableState.value = current.copy(
+                    libraryMatches = matches.toImmutableMap(),
+                    isScanningLibrary = false,
+                    libraryScanStatus = current.libraryScanStatus ?: "${matches.size} related titles found",
+                )
+            } finally {
+                libraryScanInFlight = false
+            }
         }
     }
 
@@ -291,15 +354,27 @@ class AnnouncementsScreenModel(
                 val sorted = sortAppAnnouncements(fetched)
                 val seen = preferences.seenAppAnnouncementIds().get()
                 val read = preferences.readAppAnnouncementIds().get()
+                val signedIn = commentsRepository.hasAnyLoggedInProvider()
+                val identity = if (signedIn) {
+                    runCatching { commentsRepository.refreshRole(force = false) }
+                    commentsRepository.currentIdentity
+                } else {
+                    null
+                }
                 _appState.update { state ->
                     state.copy(
                         items = sorted.toImmutableList(),
                         isLoading = false,
                         isRefreshing = false,
                         error = null,
+                        currentIdentity = identity,
+                        isSignedInForComments = signedIn,
                         seenIds = seen,
                         readIds = read,
                     )
+                }
+                sorted.take(MAX_PRELOAD_ENGAGEMENT_POSTS).forEach { post ->
+                    loadEngagement(post)
                 }
                 if (notifyUser) {
                     _snackbarMessages.tryEmit("App announcements refreshed (${sorted.size})")
@@ -316,6 +391,180 @@ class AnnouncementsScreenModel(
                     _snackbarMessages.tryEmit("Couldn't refresh app announcements")
                 }
             }
+        }
+    }
+
+    fun toggleAppReplies(announcement: CommentAnnouncement) {
+        val expanding = _appState.value.repliesExpandedId != announcement.id
+        _appState.update { state ->
+            state.copy(repliesExpandedId = if (expanding) announcement.id else null)
+        }
+        if (expanding) {
+            loadEngagement(announcement)
+        }
+    }
+
+    fun requestCommentLoginNotice() {
+        _snackbarMessages.tryEmit("Log in with AniList in Settings → Tracking to react or reply")
+    }
+
+    fun loadEngagement(announcement: CommentAnnouncement) {
+        screenModelScope.launch {
+            updateEngagement(announcement.id) { it.copy(isLoading = true) }
+            val threadId = AppAnnouncementEngagement.threadMediaId(announcement.id)
+            val page = runCatching {
+                commentsRepository.getMediaComments(
+                    mediaId = threadId,
+                    page = 1,
+                    limit = 50,
+                    sort = CommentSort.OLDEST,
+                )
+            }.getOrNull()
+            val identity = commentsRepository.currentIdentity
+            val snapshot = page?.let {
+                AppAnnouncementEngagement.aggregateThread(it.comments, identity)
+            } ?: _appState.value.engagementById[announcement.id]?.snapshot ?: AnnouncementThreadSnapshot()
+            _appState.update { state ->
+                val map = state.engagementById.toMutableMap()
+                map[announcement.id] = AnnouncementEngagementState(
+                    isLoading = false,
+                    isSubmitting = false,
+                    snapshot = snapshot,
+                )
+                state.copy(
+                    engagementById = map.toImmutableMap(),
+                    currentIdentity = identity ?: state.currentIdentity,
+                    isSignedInForComments = commentsRepository.hasAnyLoggedInProvider(),
+                )
+            }
+        }
+    }
+
+    fun toggleAppReaction(announcement: CommentAnnouncement, emoji: String) {
+        if (!commentsRepository.hasAnyLoggedInProvider()) {
+            requestCommentLoginNotice()
+            return
+        }
+        if (!AppAnnouncementEngagement.isValidEmojiInput(emoji)) {
+            _snackbarMessages.tryEmit("Please choose a valid emoji")
+            return
+        }
+        screenModelScope.launch {
+            val existing = _appState.value.engagementById[announcement.id]
+                ?.snapshot?.reactions
+                ?.firstOrNull { it.emoji == emoji }
+            val result = runCatching {
+                if (existing?.reactedByMe == true && existing.myCommentId != null) {
+                    commentsRepository.deleteComment(existing.myCommentId, asModerator = false)
+                } else {
+                    commentsRepository.createComment(
+                        media = ResolvedCommentMedia(
+                            mediaId = AppAnnouncementEngagement.threadMediaId(announcement.id),
+                            title = "[App] ${announcement.title}",
+                        ),
+                        content = AppAnnouncementEngagement.encodeReaction(emoji),
+                    )
+                }
+            }
+            if (result.isFailure) {
+                _snackbarMessages.tryEmit("Couldn't update reaction — check your AniList login")
+            }
+            loadEngagement(announcement)
+        }
+    }
+
+    fun submitAppReply(announcement: CommentAnnouncement, content: String, parentId: Long?) {
+        if (!commentsRepository.hasAnyLoggedInProvider()) {
+            requestCommentLoginNotice()
+            return
+        }
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) return
+        screenModelScope.launch {
+            updateEngagement(announcement.id) { it.copy(isSubmitting = true) }
+            val result = runCatching {
+                commentsRepository.createComment(
+                    media = ResolvedCommentMedia(
+                        mediaId = AppAnnouncementEngagement.threadMediaId(announcement.id),
+                        title = "[App] ${announcement.title}",
+                    ),
+                    content = trimmed,
+                    parentId = parentId,
+                )
+            }
+            if (result.isSuccess) {
+                _snackbarMessages.tryEmit("Reply posted")
+            } else {
+                _snackbarMessages.tryEmit("Couldn't post reply: ${result.exceptionOrNull()?.message ?: "Error"}")
+            }
+            loadEngagement(announcement)
+        }
+    }
+
+    fun deleteAppReply(announcement: CommentAnnouncement, comment: CommentItem, asModerator: Boolean) {
+        screenModelScope.launch {
+            val result = runCatching {
+                commentsRepository.deleteComment(comment.commentId, asModerator = asModerator)
+            }
+            if (result.isSuccess) {
+                _snackbarMessages.tryEmit("Reply deleted")
+            } else {
+                _snackbarMessages.tryEmit("Couldn't delete reply")
+            }
+            loadEngagement(announcement)
+        }
+    }
+
+    fun moderateAppReplyUser(
+        announcement: CommentAnnouncement,
+        comment: CommentItem,
+        action: StaffModAction,
+        reason: String,
+        durationHours: Int?,
+    ) {
+        screenModelScope.launch {
+            val result = runCatching {
+                when (action) {
+                    StaffModAction.WARN -> commentsRepository.warnUser(
+                        targetUserId = comment.userId,
+                        targetClientType = comment.clientType,
+                        reason = reason,
+                        deleteCommentId = comment.commentId,
+                    )
+                    StaffModAction.MUTE -> commentsRepository.muteUser(
+                        targetUserId = comment.userId,
+                        targetClientType = comment.clientType,
+                        reason = reason,
+                        durationHours = durationHours,
+                        deleteCommentId = comment.commentId,
+                    )
+                    StaffModAction.BAN -> commentsRepository.banUser(
+                        targetUserId = comment.userId,
+                        targetClientType = comment.clientType,
+                        reason = reason,
+                        durationHours = durationHours,
+                        deleteCommentId = comment.commentId,
+                    )
+                }
+            }
+            if (result.isSuccess) {
+                _snackbarMessages.tryEmit("${action.label} applied to ${comment.resolvedUsername}")
+            } else {
+                _snackbarMessages.tryEmit("Moderation failed: ${result.exceptionOrNull()?.message ?: "Error"}")
+            }
+            loadEngagement(announcement)
+        }
+    }
+
+    private fun updateEngagement(
+        announcementId: Long,
+        transform: (AnnouncementEngagementState) -> AnnouncementEngagementState,
+    ) {
+        _appState.update { state ->
+            val current = state.engagementById[announcementId] ?: AnnouncementEngagementState()
+            val updated = state.engagementById.toMutableMap()
+            updated[announcementId] = transform(current)
+            state.copy(engagementById = updated.toImmutableMap())
         }
     }
 
@@ -428,6 +677,9 @@ class AnnouncementsScreenModel(
                     libraryRadarOnly = latest?.libraryRadarOnly ?: preferences.libraryRadarOnly().get(),
                     libraryMatches = latest?.libraryMatches ?: persistentMapOf(),
                     sort = latest?.sort ?: preferences.sort().get(),
+                    isScanningLibrary = latest?.isScanningLibrary ?: false,
+                    libraryScanStatus = latest?.libraryScanStatus,
+                    sequelOnly = latest?.sequelOnly ?: preferences.sequelOnly().get(),
                     includeAdult = latest?.includeAdult ?: preferences.includeAdult().get(),
                     lockBanner = latest?.lockBanner ?: preferences.lockBanner().get(),
                     showCatalog = latest?.showCatalog ?: preferences.showCatalog().get(),
@@ -496,6 +748,12 @@ class AnnouncementsScreenModel(
         mutableState.value = current.copy(sort = sort)
     }
 
+    fun setSequelOnly(enabled: Boolean) {
+        val current = mutableState.value as? State.Success ?: return
+        preferences.sequelOnly().set(enabled)
+        mutableState.value = current.copy(sequelOnly = enabled)
+    }
+
     fun setIncludeAdult(include: Boolean) {
         val current = mutableState.value as? State.Success ?: return
         preferences.includeAdult().set(include)
@@ -536,14 +794,16 @@ class AnnouncementsScreenModel(
     fun clearFilters() {
         val current = mutableState.value as? State.Success ?: return
         preferences.categoryFilter().set("")
+        preferences.sequelOnly().set(false)
         preferences.libraryRadarOnly().set(false)
-        mutableState.value = current.copy(selectedCategory = null, libraryRadarOnly = false)
+        mutableState.value = current.copy(selectedCategory = null, sequelOnly = false, libraryRadarOnly = false)
     }
 
     fun resetFilters() {
         val current = mutableState.value as? State.Success ?: return
         val scopeChanged = current.fetchScope != AnnouncementFetchScope.AUTO
         preferences.categoryFilter().set("")
+        preferences.sequelOnly().set(false)
         preferences.libraryRadarOnly().set(false)
         preferences.fetchScope().set(AnnouncementFetchScope.AUTO)
         preferences.sort().set(AnnouncementSort.AIRING_SOON)
@@ -561,6 +821,7 @@ class AnnouncementsScreenModel(
         }
         mutableState.value = current.copy(
             selectedCategory = null,
+            sequelOnly = false,
             libraryRadarOnly = false,
             fetchScope = AnnouncementFetchScope.AUTO,
             sort = AnnouncementSort.AIRING_SOON,
@@ -578,6 +839,7 @@ class AnnouncementsScreenModel(
     companion object {
         const val SECTION_ANIME = 0
         const val SECTION_APP = 1
+        private const val MAX_PRELOAD_ENGAGEMENT_POSTS = 10
 
         private fun parseSavedCategory(raw: String): AnnouncementCategory? {
             if (raw.isEmpty()) return null

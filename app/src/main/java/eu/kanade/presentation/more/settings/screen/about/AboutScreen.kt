@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.NewReleases
@@ -256,6 +257,14 @@ object AboutScreen : Screen() {
                         title = "Community",
                         accentColor = accentColor,
                     ) {
+                        MoreItem(
+                            title = "App Guide",
+                            subtitle = "Full guide to every feature & setting",
+                            icon = Icons.AutoMirrored.Outlined.MenuBook,
+                            iconTint = accentColor,
+                            showDivider = true,
+                            onClick = { navigator.push(AppGuideScreen) },
+                        )
                         MoreItem(
                             title = stringResource(MR.strings.help_translate),
                             icon = Icons.Outlined.Translate,

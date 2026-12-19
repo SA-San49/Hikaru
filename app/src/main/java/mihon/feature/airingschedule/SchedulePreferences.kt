@@ -95,7 +95,7 @@ class SchedulePreferences(
 
     fun scheduleAutoRefreshEnabled() = preferenceStore.getBoolean(
         "schedule_auto_refresh_enabled",
-        false,
+        true,
     )
 
     fun scheduleAutoRefreshFrequency() = preferenceStore.getEnum(

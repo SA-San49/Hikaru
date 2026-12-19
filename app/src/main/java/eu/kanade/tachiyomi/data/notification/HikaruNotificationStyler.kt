@@ -288,7 +288,15 @@ object HikaruNotificationStyler {
     internal fun buildCollapsedEyebrow(badgeText: String?, subtitle: String?): String? {
         val cleanBadge = badgeText?.trim().orEmpty()
         val cleanSub = subtitle?.trim().orEmpty()
+        val badgeLower = cleanBadge.lowercase()
+        val subLower = cleanSub.lowercase()
+        val isRedundant = cleanBadge.isNotEmpty() && cleanSub.isNotEmpty() && (
+            subLower.contains(badgeLower) ||
+                badgeLower.contains(subLower) ||
+                (badgeLower.startsWith("episode ") && subLower.startsWith("episode "))
+            )
         return when {
+            isRedundant -> cleanBadge
             cleanBadge.isNotEmpty() && cleanSub.isNotEmpty() -> "$cleanBadge · $cleanSub"
             cleanBadge.isNotEmpty() -> cleanBadge
             cleanSub.isNotEmpty() -> cleanSub

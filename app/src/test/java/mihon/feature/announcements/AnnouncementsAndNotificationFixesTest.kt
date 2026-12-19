@@ -102,4 +102,100 @@ class AnnouncementsAndNotificationFixesTest {
         )
         assertNull(HikaruNotificationStyler.buildCollapsedEyebrow("", ""))
     }
+
+    @Test
+    fun `isSequelEntry identifies sequels via relationKind or PREQUEL edge`() {
+        val byKind = AnnouncementEntry(
+            mediaId = 10,
+            title = "Test S2",
+            category = AnnouncementCategory.TV,
+            relationKind = AnnouncementRelationKind.SEQUEL,
+        )
+        val byEdge = AnnouncementEntry(
+            mediaId = 11,
+            title = "Test Part 2",
+            category = AnnouncementCategory.TV,
+            relationKind = AnnouncementRelationKind.RELATED,
+            relations = listOf(
+                AnnouncementRelation(
+                    mediaId = 1,
+                    title = "Test",
+                    relationType = "PREQUEL",
+                ),
+            ),
+        )
+        val original = AnnouncementEntry(
+            mediaId = 12,
+            title = "Brand New Anime",
+            category = AnnouncementCategory.TV,
+            relationKind = AnnouncementRelationKind.ORIGINAL,
+        )
+        assertTrue(byKind.isSequelEntry())
+        assertTrue(byEdge.isSequelEntry())
+        assertFalse(original.isSequelEntry())
+    }
+
+    @Test
+    fun `buildCollapsedEyebrow removes redundant episode repetition`() {
+        val result = eu.kanade.tachiyomi.data.notification.HikaruNotificationStyler.buildCollapsedEyebrow(
+            badgeText = "EPISODE 13 AIRED",
+            subtitle = "Episode 13 has aired!",
+        )
+        assertEquals("EPISODE 13 AIRED", result)
+    }
+
+    @Test
+    fun `AppAnnouncementEngagement validates keyboard emoji and aggregates reactions`() {
+        assertTrue(AppAnnouncementEngagement.isValidEmojiInput("🔥"))
+        assertTrue(AppAnnouncementEngagement.isValidEmojiInput("❤️"))
+        assertFalse(AppAnnouncementEngagement.isValidEmojiInput("hello"))
+        assertFalse(AppAnnouncementEngagement.isValidEmojiInput("   "))
+
+        val me = eu.kanade.tachiyomi.data.comments.model.CommentumIdentity(
+            provider = eu.kanade.tachiyomi.data.comments.model.CommentumProvider.ANILIST,
+            userId = "42",
+            username = "HikaruFan",
+        )
+        val raw = listOf(
+            eu.kanade.tachiyomi.data.comments.model.CommentItem(
+                commentId = 1L,
+                clientType = "anilist",
+                userId = "42",
+                content = AppAnnouncementEngagement.encodeReaction("🔥"),
+            ),
+            eu.kanade.tachiyomi.data.comments.model.CommentItem(
+                commentId = 2L,
+                clientType = "anilist",
+                userId = "99",
+                content = AppAnnouncementEngagement.encodeReaction("🔥"),
+            ),
+            eu.kanade.tachiyomi.data.comments.model.CommentItem(
+                commentId = 3L,
+                clientType = "anilist",
+                userId = "99",
+                content = "Awesome update!",
+            ),
+        )
+        val snap = AppAnnouncementEngagement.aggregateThread(raw, me)
+        assertEquals(1, snap.reactions.size)
+        assertEquals("🔥", snap.reactions.first().emoji)
+        assertEquals(2, snap.reactions.first().count)
+        assertTrue(snap.reactions.first().reactedByMe)
+        assertEquals(1, snap.totalReplyCount)
+        assertEquals("Awesome update!", snap.replies.first().content)
+    }
+
+    @Test
+    fun `LosslessCacheOptimizer compresses repetitive payloads losslessly without inflating small blobs`() {
+        val repetitive = "Hikaru lossless cache entry! ".repeat(80).toByteArray(Charsets.UTF_8)
+        val compressed = eu.kanade.tachiyomi.util.storage.LosslessCacheOptimizer.compressBytesIfSmaller(repetitive)
+        assertTrue(eu.kanade.tachiyomi.util.storage.LosslessCacheOptimizer.isCompressedBlob(compressed))
+        assertTrue(compressed.size < repetitive.size)
+        val restored = eu.kanade.tachiyomi.util.storage.LosslessCacheOptimizer.decompressBytesIfNeeded(compressed)
+        assertEquals(repetitive.decodeToString(), restored.decodeToString())
+
+        val tiny = "abc".toByteArray(Charsets.UTF_8)
+        assertEquals(tiny.decodeToString(), eu.kanade.tachiyomi.util.storage.LosslessCacheOptimizer.compressBytesIfSmaller(tiny).decodeToString())
+    }
+
 }

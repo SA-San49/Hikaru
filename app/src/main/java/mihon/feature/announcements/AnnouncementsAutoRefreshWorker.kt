@@ -32,7 +32,7 @@ class AnnouncementsAutoRefreshWorker(
             }
             val repository = AnnouncementsRepository(context = applicationContext)
             val outcome = repository.performBackgroundAutoRefresh()
-            if (outcome.succeeded) Result.success() else Result.retry()
+            if (outcome.succeeded || runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.success() else Result.retry()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -43,6 +43,7 @@ class AnnouncementsAutoRefreshWorker(
 
     companion object {
         private const val WORK_NAME = "AnnouncementsAutoRefreshWorker"
+        private const val MAX_RETRY_ATTEMPTS = 4
 
         fun schedule(
             context: Context,

@@ -44,6 +44,8 @@ class AnnouncementsPreferences(private val preferenceStore: PreferenceStore) {
         AnnouncementSort.AIRING_SOON,
     )
 
+    fun sequelOnly() = preferenceStore.getBoolean("announcements_sequel_only", false)
+
     fun includeAdult() = preferenceStore.getBoolean("announcements_include_adult", false)
 
     fun lockBanner() = preferenceStore.getBoolean("announcements_lock_banner", false)

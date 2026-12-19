@@ -165,6 +165,7 @@ object AnnouncementsTab {
                             onRefresh = { screenModel.load(forceRefresh = true) },
                             onCardClick = { entry -> navigator.push(AnnouncementDetailScreen(entry)) },
                             onSelectCategory = screenModel::selectCategory,
+                            onToggleSequel = { screenModel.setSequelOnly(!current.sequelOnly) },
                             onToggleLibraryRadar = { screenModel.setLibraryRadarOnly(!current.libraryRadarOnly) },
                             onOpenFilters = screenModel::openFilters,
                             onClearFilters = screenModel::clearFilters,
@@ -177,6 +178,12 @@ object AnnouncementsTab {
                         onRefresh = { screenModel.loadAppAnnouncements(forceRefresh = true) },
                         onToggleAnnouncement = screenModel::toggleAppAnnouncement,
                         onMarkAllRead = screenModel::markAllAppAnnouncementsRead,
+                        onToggleReaction = screenModel::toggleAppReaction,
+                        onToggleReplies = screenModel::toggleAppReplies,
+                        onSubmitReply = screenModel::submitAppReply,
+                        onDeleteReply = screenModel::deleteAppReply,
+                        onModerateUser = screenModel::moderateAppReplyUser,
+                        onRequestLogin = screenModel::requestCommentLoginNotice,
                     )
                 }
             }
@@ -189,6 +196,7 @@ object AnnouncementsTab {
                 onSelectCategory = screenModel::selectCategory,
                 onSelectSort = screenModel::setSort,
                 onSelectScope = screenModel::setFetchScope,
+                onSetSequelOnly = screenModel::setSequelOnly,
                 onSetLibraryRadarOnly = screenModel::setLibraryRadarOnly,
                 onSetIncludeAdult = screenModel::setIncludeAdult,
                 onSetLockBanner = screenModel::setLockBanner,
@@ -304,6 +312,7 @@ object AnnouncementsTab {
         onRefresh: () -> Unit,
         onCardClick: (AnnouncementEntry) -> Unit,
         onSelectCategory: (AnnouncementCategory?) -> Unit,
+        onToggleSequel: () -> Unit,
         onToggleLibraryRadar: () -> Unit,
         onOpenFilters: () -> Unit,
         onClearFilters: () -> Unit,
@@ -350,8 +359,12 @@ object AnnouncementsTab {
                     QuickCategoryRow(
                         selected = state.selectedCategory,
                         counts = categoryCounts,
+                        sequelSelected = state.sequelOnly,
+                        sequelCount = state.sequelCount,
                         libraryRadarSelected = state.libraryRadarOnly,
                         libraryRadarCount = state.libraryMatchCount,
+                        isScanningLibrary = state.isScanningLibrary,
+                        onToggleSequel = onToggleSequel,
                         onToggleLibraryRadar = onToggleLibraryRadar,
                         onSelect = onSelectCategory,
                     )
@@ -415,8 +428,12 @@ object AnnouncementsTab {
     private fun QuickCategoryRow(
         selected: AnnouncementCategory?,
         counts: ImmutableMap<AnnouncementCategory, Int>,
+        sequelSelected: Boolean,
+        sequelCount: Int,
         libraryRadarSelected: Boolean,
         libraryRadarCount: Int,
+        isScanningLibrary: Boolean,
+        onToggleSequel: () -> Unit,
         onToggleLibraryRadar: () -> Unit,
         onSelect: (AnnouncementCategory?) -> Unit,
     ) {
@@ -425,6 +442,7 @@ object AnnouncementsTab {
         }
         val total = remember(counts) { counts.values.sum() }
         val radarAccent = MaterialTheme.colorScheme.tertiary
+        val sequelAccent = Color(0xFFFFB300)
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
@@ -436,15 +454,25 @@ object AnnouncementsTab {
                 CategoryChip(
                     label = "All",
                     count = total,
-                    selected = selected == null && !libraryRadarSelected,
+                    selected = selected == null && !sequelSelected && !libraryRadarSelected,
                     accent = null,
                     onClick = {
+                        if (sequelSelected) onToggleSequel()
                         if (libraryRadarSelected) onToggleLibraryRadar()
                         onSelect(null)
                     },
                 )
             }
-            if (libraryRadarCount > 0 || libraryRadarSelected) {
+            item(key = "sequel") {
+                CategoryChip(
+                    label = "Sequel",
+                    count = sequelCount,
+                    selected = sequelSelected,
+                    accent = sequelAccent,
+                    onClick = onToggleSequel,
+                )
+            }
+            if (libraryRadarCount > 0 || libraryRadarSelected || isScanningLibrary) {
                 item(key = "library_radar") {
                     CategoryChip(
                         label = "Library Radar",
@@ -758,6 +786,7 @@ object AnnouncementsTab {
         onSelectCategory: (AnnouncementCategory?) -> Unit,
         onSelectSort: (AnnouncementSort) -> Unit,
         onSelectScope: (AnnouncementFetchScope) -> Unit,
+        onSetSequelOnly: (Boolean) -> Unit,
         onSetLibraryRadarOnly: (Boolean) -> Unit,
         onSetIncludeAdult: (Boolean) -> Unit,
         onSetLockBanner: (Boolean) -> Unit,
@@ -827,11 +856,38 @@ object AnnouncementsTab {
                     }
                 }
                 FilterSwitchRow(
+                    title = "Sequel only",
+                    description = "Show only upcoming sequels (${state.sequelCount})",
+                    checked = state.sequelOnly,
+                    onCheckedChange = onSetSequelOnly,
+                )
+                FilterSwitchRow(
                     title = "Library Radar",
                     description = "Show only upcoming anime related to your library (${state.libraryMatchCount})",
                     checked = state.libraryRadarOnly,
                     onCheckedChange = onSetLibraryRadarOnly,
                 )
+                if (state.isScanningLibrary || !state.libraryScanStatus.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (state.isScanningLibrary) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        }
+                        Text(
+                            text = state.libraryScanStatus.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 FilterSwitchRow(
                     title = "Include 18+ content",
                     description = "Show adult and NSFW announcements",

@@ -634,24 +634,16 @@ class SchedulePosterCacheManager private constructor(
     }
 
     private fun enforceCacheBudgetLocked() {
-        runCatching {
-            val legacyFilesDir = File(appContext.filesDir, CACHE_DIR_NAME)
-            if (legacyFilesDir.exists() && legacyFilesDir.canonicalPath != rootDir.canonicalPath) {
-                legacyFilesDir.deleteRecursively()
-            }
+        val legacyDir = File(appContext.filesDir, CACHE_DIR_NAME)
+        if (legacyDir.exists()) {
+            legacyDir.deleteRecursively()
         }
-        val candidates = buildList {
-            rawDir.listFiles()?.filter { it.isFile && it.name.endsWith(IMAGE_EXT) }?.let(::addAll)
-            processedDir.listFiles()?.filter { it.isFile && it.name.endsWith(IMAGE_EXT) }?.let(::addAll)
-        }
-        var totalBytes = candidates.sumOf { it.length() }
-        if (totalBytes <= MAX_TOTAL_CACHE_BYTES) return
-        val ordered = candidates.sortedBy { it.lastModified() }
-        for (file in ordered) {
-            if (totalBytes <= MAX_TOTAL_CACHE_TARGET_BYTES) break
-            val size = file.length()
-            if (file.delete()) {
-                totalBytes -= size
+        // Keep active posters without arbitrary deletion caps; losslessly optimize PNGs instead.
+        listOf(rawDir, processedDir).filter { it.isDirectory }.forEach { dir ->
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile) {
+                    eu.kanade.tachiyomi.util.storage.LosslessCacheOptimizer.optimizeImageFileLosslessly(file)
+                }
             }
         }
     }

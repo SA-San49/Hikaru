@@ -158,11 +158,13 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             // series syncing their next episode even if the Schedule tab is never opened.
             runCatching { mihon.feature.airingschedule.notification.ScheduleNotifications.restore(this@App) }
             runCatching { mihon.feature.airingschedule.ScheduleDataRefreshWorker.ensureScheduled(this@App) }
+            runCatching { mihon.feature.airingschedule.notification.AiringAlertSyncWorker.ensurePeriodic(this@App) }
             runCatching { mihon.feature.announcements.AnnouncementsAutoRefreshWorker.ensureScheduled(this@App) }
             runCatching { eu.kanade.tachiyomi.util.storage.StorageBudgetManager.enforce(this@App) }
 
             // Eagerly initialize expensive singletons on background thread
             Injekt.get<Database>()
+            runCatching { seedDefaultExtensionRepos() }
             val uiPreferences = Injekt.get<UiPreferences>()
             uiPreferences.migrateNavStyle()
             eu.kanade.tachiyomi.util.system.AppIconManager.ensureValidLauncherIcon(this@App)
@@ -473,9 +475,29 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             }
         }
     }
-}
 
-private const val ACTION_DISABLE_INCOGNITO_MODE = "tachi.action.DISABLE_INCOGNITO_MODE"
-private const val COIL_CROSSFADE_MS = 120
-private const val COIL_LOW_RAM_DISK_BYTES = 6L * 1024L * 1024L
-private const val COIL_DEFAULT_DISK_BYTES = 10L * 1024L * 1024L
+    private suspend fun seedDefaultExtensionRepos() {
+        val sourcePrefs = Injekt.get<eu.kanade.domain.source.service.SourcePreferences>()
+        if (sourcePrefs.defaultExtensionReposSeeded().get()) return
+        val createRepo = Injekt.get<mihon.domain.extensionrepo.interactor.CreateExtensionRepo>()
+        val defaults = listOf(
+            "https://raw.githubusercontent.com/salmanbappi/extensions-repo/main/index.min.json",
+            "https://raw.githubusercontent.com/yuzono/anime-repo/repo/index.min.json",
+        )
+        var anySucceededOrExists = false
+        for (repoUrl in defaults) {
+            val result = runCatching { createRepo.await(repoUrl) }.getOrNull()
+            if (result is mihon.domain.extensionrepo.interactor.CreateExtensionRepo.Result.Success ||
+                result is mihon.domain.extensionrepo.interactor.CreateExtensionRepo.Result.RepoAlreadyExists
+            ) {
+                anySucceededOrExists = true
+            }
+        }
+        // Only mark seeded when we successfully reached at least one repo (or it already existed),
+        // so offline first installs retry automatically on the next launch.
+        if (anySucceededOrExists) {
+            sourcePrefs.defaultExtensionReposSeeded().set(true)
+        }
+    }
+
+}

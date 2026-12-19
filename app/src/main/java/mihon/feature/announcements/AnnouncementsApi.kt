@@ -101,7 +101,26 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                 }
             }
 
-            byId.values.mapNotNull { it.toAnnouncementEntry() }
+            val adultQuery = if (maxFuzzyDate != null) {
+                QUERY_POPULARITY_ADULT_WITH_MAX_DATE
+            } else {
+                QUERY_POPULARITY_ADULT
+            }
+            val adultPage = runCatching {
+                fetchPage(
+                    query = adultQuery,
+                    page = 1,
+                    perPage = ADULT_PER_PAGE,
+                    startDateLesser = maxFuzzyDate,
+                )
+            }.getOrNull()
+            val sfwEntries = byId.values.mapNotNull { it.toAnnouncementEntry() }
+            val resultById = LinkedHashMap<Int, AnnouncementEntry>(sfwEntries.size + (adultPage?.media?.size ?: 0))
+            sfwEntries.forEach { resultById[it.mediaId] = it }
+            adultPage?.media.orEmpty().mapNotNull { it.toAnnouncementEntry() }.forEach { adultEntry ->
+                resultById[adultEntry.mediaId] = adultEntry.copy(isAdult = true)
+            }
+            resultById.values.toList()
         }
 
     suspend fun fetchUpcomingDigests(scope: AnnouncementFetchScope): List<MediaDigest> = withContext(Dispatchers.IO) {
@@ -123,11 +142,23 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                 }
             }.awaitAll()
         }
-        val byId = LinkedHashMap<Int, MediaDigest>(targetCount)
+        val adultDigestQuery = if (maxFuzzyDate != null) QUERY_IDS_ADULT_WITH_MAX_DATE else QUERY_IDS_ADULT
+        val adultDigests = runCatching {
+            fetchDigestPage(
+                query = adultDigestQuery,
+                page = 1,
+                perPage = ADULT_PER_PAGE,
+                startDateLesser = maxFuzzyDate,
+            )
+        }.getOrDefault(emptyList())
+        val byId = LinkedHashMap<Int, MediaDigest>(targetCount + adultDigests.size)
         pages.flatten().forEach { item ->
             if (byId.size < targetCount && !byId.containsKey(item.id)) {
                 byId[item.id] = item
             }
+        }
+        adultDigests.forEach { item ->
+            byId.putIfAbsent(item.id, item)
         }
         byId.values.toList()
     }
@@ -1096,11 +1127,60 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             }
         """
 
+        private const val ADULT_PER_PAGE = 50
+        private const val QUERY_POPULARITY_ADULT = """
+            query AnnouncementsAdult(${'$'}page: Int, ${'$'}perPage: Int) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    pageInfo { hasNextPage }
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: true) {
+                        $FEED_MEDIA_FIELDS
+                    }
+                }
+            }
+        """
+        private const val QUERY_POPULARITY_ADULT_WITH_MAX_DATE = """
+            query AnnouncementsAdult(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    pageInfo { hasNextPage }
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: true, startDate_lesser: ${'$'}startDateLesser) {
+                        $FEED_MEDIA_FIELDS
+                    }
+                }
+            }
+        """
+        private const val QUERY_IDS_ADULT = """
+            query AnnouncementDigestsAdult(${'$'}page: Int, ${'$'}perPage: Int) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: true) {
+                        id
+                        popularity
+                        episodes
+                        title { english romaji }
+                        startDate { year month day }
+                        nextAiringEpisode { airingAt }
+                    }
+                }
+            }
+        """
+        private const val QUERY_IDS_ADULT_WITH_MAX_DATE = """
+            query AnnouncementDigestsAdult(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: true, startDate_lesser: ${'$'}startDateLesser) {
+                        id
+                        popularity
+                        episodes
+                        title { english romaji }
+                        startDate { year month day }
+                        nextAiringEpisode { airingAt }
+                    }
+                }
+            }
+        """
         private const val QUERY_POPULARITY = """
             query Announcements(${'$'}page: Int, ${'$'}perPage: Int) {
                 Page(page: ${'$'}page, perPage: ${'$'}perPage) {
                     pageInfo { hasNextPage }
-                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME) {
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: false) {
                         $FEED_MEDIA_FIELDS
                     }
                 }
@@ -1111,7 +1191,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             query Announcements(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
                 Page(page: ${'$'}page, perPage: ${'$'}perPage) {
                     pageInfo { hasNextPage }
-                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, startDate_lesser: ${'$'}startDateLesser) {
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: false, startDate_lesser: ${'$'}startDateLesser) {
                         $FEED_MEDIA_FIELDS
                     }
                 }
@@ -1122,7 +1202,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             query AnnouncementsNewest(${'$'}page: Int, ${'$'}perPage: Int) {
                 Page(page: ${'$'}page, perPage: ${'$'}perPage) {
                     pageInfo { hasNextPage }
-                    media(status: NOT_YET_RELEASED, sort: [ID_DESC], type: ANIME) {
+                    media(status: NOT_YET_RELEASED, sort: [ID_DESC], type: ANIME, isAdult: false) {
                         $FEED_MEDIA_FIELDS
                     }
                 }
@@ -1133,7 +1213,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             query AnnouncementsNewest(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
                 Page(page: ${'$'}page, perPage: ${'$'}perPage) {
                     pageInfo { hasNextPage }
-                    media(status: NOT_YET_RELEASED, sort: [ID_DESC], type: ANIME, startDate_lesser: ${'$'}startDateLesser) {
+                    media(status: NOT_YET_RELEASED, sort: [ID_DESC], type: ANIME, isAdult: false, startDate_lesser: ${'$'}startDateLesser) {
                         $FEED_MEDIA_FIELDS
                     }
                 }
@@ -1143,7 +1223,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
         private const val QUERY_IDS_AUTO = """
             query AnnouncementDigests(${'$'}page: Int, ${'$'}perPage: Int) {
                 Page(page: ${'$'}page, perPage: ${'$'}perPage) {
-                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME) {
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: false) {
                         id
                         popularity
                         episodes
@@ -1158,7 +1238,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
         private const val QUERY_IDS_WITH_MAX_DATE = """
             query AnnouncementDigests(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
                 Page(page: ${'$'}page, perPage: ${'$'}perPage) {
-                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, startDate_lesser: ${'$'}startDateLesser) {
+                    media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: false, startDate_lesser: ${'$'}startDateLesser) {
                         id
                         popularity
                         episodes

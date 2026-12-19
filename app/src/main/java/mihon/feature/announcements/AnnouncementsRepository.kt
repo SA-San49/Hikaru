@@ -282,8 +282,13 @@ class AnnouncementsRepository(
     suspend fun getLibraryMatches(
         entries: List<AnnouncementEntry>,
         forceRefresh: Boolean = false,
+        onProgress: ((LibraryRelationScanner.ScanProgress, Map<Int, LibraryRelationMatch>) -> Unit)? = null,
     ): Map<Int, LibraryRelationMatch> = withIOContext {
-        libraryScanner.scanAndMatch(entries, forceRefreshRelations = forceRefresh)
+        libraryScanner.scanAndMatch(
+            entries = entries,
+            forceRefreshRelations = forceRefresh,
+            onProgress = onProgress,
+        )
     }
 
     fun observeMediaDetail(entry: AnnouncementEntry): Flow<AnnouncementDetail> = flow {
@@ -683,7 +688,7 @@ class AnnouncementsRepository(
         private const val EXTERNAL_TIMEOUT_MS = 2_500L
         private const val SPOTLIGHT_PREFETCH_COUNT = 8
         private const val ANIZIP_BATCH_COUNT = 25
-        private const val MAX_CACHED_DETAILS = 45
-        private const val DETAIL_RETENTION_DAYS = 5L
+        private const val MAX_CACHED_DETAILS = 500
+        private const val DETAIL_RETENTION_DAYS = 90L
     }
 }
