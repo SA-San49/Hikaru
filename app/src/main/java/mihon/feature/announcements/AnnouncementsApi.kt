@@ -1204,7 +1204,6 @@ class AnnouncementsApi(private val client: OkHttpClient) {
         private const val HTTP_TOO_MANY_REQUESTS = 429
         private const val MAX_RETRY_WAIT_MS = 8_000L
         private const val BASE_RETRY_WAIT_MS = 1_200L
-        private const val MILLIS_PER_SECOND = 1_000L
         private const val BATCH_QUERY_SIZE = 50
         private val HTTP_SERVER_ERROR_RANGE = 500..599
         private val GRAPHQL_SEMAPHORE = Semaphore(GRAPHQL_CONCURRENCY)

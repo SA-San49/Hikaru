@@ -300,9 +300,9 @@ internal fun CommunityHypeCard(
     }
 }
 
-@Composable
 private const val COLLAPSED_EPISODE_LIMIT = 6
 
+@Composable
 internal fun UpcomingAiringScheduleCard(
     nodes: ImmutableList<AnnouncementAiringNode>,
     modifier: Modifier = Modifier,

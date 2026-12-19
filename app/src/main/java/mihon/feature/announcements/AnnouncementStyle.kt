@@ -302,11 +302,11 @@ internal fun ReleasePill(
     }
 }
 
-@Composable
 private const val ANNOUNCEMENT_CROSSFADE_MS = 120
 private const val MIN_DECODE_PX = 96
 private const val MAX_DECODE_PX = 1080
 
+@Composable
 internal fun AnnouncementCover(
     url: String?,
     contentDescription: String?,

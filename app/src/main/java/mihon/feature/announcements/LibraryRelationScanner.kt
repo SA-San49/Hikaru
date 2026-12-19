@@ -51,7 +51,7 @@ class LibraryRelationScanner(
         val franchiseKeysToTitle = LinkedHashMap<String, String>()
 
         val aniListTrackerId = runCatching { trackerManager.aniList.id }.getOrDefault(TrackerManager.ANILIST)
-        val malTrackerId = runCatching { trackerManager.myAnimeList.id }.getOrDefault(TrackerManager.MYANIMELIST)
+        val malTrackerId = runCatching { trackerManager.myAnimeList.id }.getOrDefault(MY_ANIME_LIST_ID)
 
         for (item in libraryAnime) {
             val anime = item.anime
@@ -75,7 +75,7 @@ class LibraryRelationScanner(
                 aniListIdByLibraryTitle[cleanTitle] = alId
             } else {
                 val malTrack = tracks.firstOrNull {
-                    it.trackerId == TrackerManager.MYANIMELIST || it.trackerId == malTrackerId
+                    it.trackerId == malTrackerId
                 }
                 val malId = malTrack?.remoteId?.toInt()
                 if (malId != null && malId > 0) {
@@ -155,6 +155,7 @@ class LibraryRelationScanner(
     }
 
     companion object {
+        private const val MY_ANIME_LIST_ID = 1L
         private const val CACHE_DIR_NAME = "announcements_cache_v5"
         private const val REVERSE_CACHE_FILE = "library_relations.json.gz"
         private const val REVERSE_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
