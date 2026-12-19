@@ -47,7 +47,7 @@ import kotlin.math.roundToInt
 class SchedulePosterCacheManager private constructor(
     private val appContext: Context,
 ) {
-    private val rootDir = File(appContext.filesDir, CACHE_DIR_NAME)
+    private val rootDir = File(appContext.cacheDir, CACHE_DIR_NAME)
     private val rawDir = File(rootDir, RAW_DIR_NAME)
     private val processedDir = File(rootDir, PROCESSED_DIR_NAME)
     private val metadataFile = File(rootDir, METADATA_FILE_NAME)
@@ -633,7 +633,31 @@ class SchedulePosterCacheManager private constructor(
         return CacheMetadata()
     }
 
+    private fun enforceCacheBudgetLocked() {
+        runCatching {
+            val legacyFilesDir = File(appContext.filesDir, CACHE_DIR_NAME)
+            if (legacyFilesDir.exists() && legacyFilesDir.canonicalPath != rootDir.canonicalPath) {
+                legacyFilesDir.deleteRecursively()
+            }
+        }
+        val candidates = buildList {
+            rawDir.listFiles()?.filter { it.isFile && it.name.endsWith(IMAGE_EXT) }?.let(::addAll)
+            processedDir.listFiles()?.filter { it.isFile && it.name.endsWith(IMAGE_EXT) }?.let(::addAll)
+        }
+        var totalBytes = candidates.sumOf { it.length() }
+        if (totalBytes <= MAX_TOTAL_CACHE_BYTES) return
+        val ordered = candidates.sortedBy { it.lastModified() }
+        for (file in ordered) {
+            if (totalBytes <= MAX_TOTAL_CACHE_TARGET_BYTES) break
+            val size = file.length()
+            if (file.delete()) {
+                totalBytes -= size
+            }
+        }
+    }
+
     private fun saveMetadataLocked() {
+        enforceCacheBudgetLocked()
         try {
             CompressedJsonCache.writeGzip(metadataFile, CacheMetadata.serializer(), metadata, json)
             File(rootDir, LEGACY_METADATA_FILE_NAME).delete()
@@ -718,6 +742,8 @@ class SchedulePosterCacheManager private constructor(
         private const val LEGACY_METADATA_FILE_NAME = "metadata.json"
         private const val IMAGE_EXT = ".img"
         private const val RAW_PRESET_KEY = "RAW"
+        private const val MAX_TOTAL_CACHE_BYTES = 4L * 1024L * 1024L
+        private const val MAX_TOTAL_CACHE_TARGET_BYTES = 3L * 1024L * 1024L
 
         private const val BASE_POSTER_WIDTH_DP = 56f
         private const val BASE_POSTER_HEIGHT_DP = 80f

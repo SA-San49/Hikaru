@@ -205,13 +205,13 @@ android {
 
     packaging {
         jniLibs {
-            // Compress native libraries inside the APK so downloadable APK size stays ~55-65 MB
-            // (instead of ~125-145 MB uncompressed).
-            useLegacyPackaging = true
+            // Store native libs uncompressed & page-aligned so Android memory-maps them directly
+            // from the APK instead of extracting ~80 MB into /data/app/.../lib/arm64/.
+            useLegacyPackaging = false
             pickFirsts += listOf("**/libc++_shared.so")
         }
         dex {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
         resources {
             excludes += setOf(
@@ -356,7 +356,6 @@ dependencies {
     // Networking
     implementation(libs.bundles.okhttp)
     implementation(libs.okio)
-    implementation(libs.conscrypt.android) // TLS 1.3 support for Android < 10
 
     // Data serialization (JSON, protobuf, xml)
     implementation(kotlinx.bundles.serialization)
@@ -380,7 +379,6 @@ dependencies {
     implementation(libs.subsamplingscaleimageview) {
         exclude(module = "image-decoder")
     }
-    implementation(libs.image.decoder)
 
     // UI libraries
     implementation(libs.material)

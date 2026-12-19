@@ -95,6 +95,14 @@ class AndroidDatabaseHandler(
         )
     }
 
+    override suspend fun checkpointWal() {
+        withContext(transactionDispatcher) {
+            runCatching {
+                driver.execute(identifier = null, sql = "PRAGMA wal_checkpoint(TRUNCATE)", parameters = 0)
+            }
+        }
+    }
+
     private suspend fun <T> dispatch(inTransaction: Boolean, block: suspend Database.() -> T): T {
         // Create a transaction if needed and run the calling block inside it.
         if (inTransaction) {

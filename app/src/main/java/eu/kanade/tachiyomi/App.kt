@@ -88,7 +88,6 @@ import logcat.LogcatLogger
 import mihon.core.migration.Migrator
 import mihon.core.migration.migrations.migrations
 import mihon.telemetry.TelemetryConfig
-import org.conscrypt.Conscrypt
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
@@ -106,7 +105,6 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import java.io.File
-import java.security.Security
 import java.text.SimpleDateFormat
 import java.util.Locale
 import okio.Path.Companion.toPath
@@ -160,6 +158,8 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             // series syncing their next episode even if the Schedule tab is never opened.
             runCatching { mihon.feature.airingschedule.notification.ScheduleNotifications.restore(this@App) }
             runCatching { mihon.feature.airingschedule.ScheduleDataRefreshWorker.ensureScheduled(this@App) }
+            runCatching { mihon.feature.announcements.AnnouncementsAutoRefreshWorker.ensureScheduled(this@App) }
+            runCatching { eu.kanade.tachiyomi.util.storage.StorageBudgetManager.enforce(this@App) }
 
             // Eagerly initialize expensive singletons on background thread
             Injekt.get<Database>()
@@ -201,11 +201,6 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         if (isDebugBuildType) Timber.plant(Timber.DebugTree())
 
         GlobalExceptionHandler.initialize(applicationContext, CrashActivity::class.java)
-
-        // TLS 1.3 support for Android < 10
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            Security.insertProviderAt(Conscrypt.newProvider(), 1)
-        }
 
         // Defer WebView initialization to background for low-end stability
         ProcessLifecycleOwner.get().lifecycleScope.launch(Dispatchers.IO) {
@@ -323,7 +318,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
                 processorCount <= 4 -> 3
                 else -> processorCount.coerceIn(4, 6)
             }
-            crossfade((300 * this@App.animatorDurationScale).toInt())
+            crossfade((COIL_CROSSFADE_MS * this@App.animatorDurationScale).toInt())
             allowRgb565(isLowRamDevice)
             if (networkPreferences.verboseLogging().get()) logger(DebugLogger())
 
@@ -335,7 +330,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             diskCache {
                 DiskCache.Builder()
                     .directory(this@App.cacheDir.resolve("image_cache").absolutePath.toPath())
-                    .maxSizeBytes(if (isLowRamDevice) 100L * 1024 * 1024 else 200L * 1024 * 1024)
+                    .maxSizeBytes(if (isLowRamDevice) COIL_LOW_RAM_DISK_BYTES else COIL_DEFAULT_DISK_BYTES)
                     .build()
             }
 
@@ -481,3 +476,6 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
 }
 
 private const val ACTION_DISABLE_INCOGNITO_MODE = "tachi.action.DISABLE_INCOGNITO_MODE"
+private const val COIL_CROSSFADE_MS = 120
+private const val COIL_LOW_RAM_DISK_BYTES = 6L * 1024L * 1024L
+private const val COIL_DEFAULT_DISK_BYTES = 10L * 1024L * 1024L

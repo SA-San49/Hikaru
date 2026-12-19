@@ -38,6 +38,7 @@ class ScheduleBootReceiver : BroadcastReceiver() {
             try {
                 runCatching { ScheduleNotifications.restoreAsync(appContext) }
                 runCatching { ScheduleDataRefreshWorker.ensureScheduled(appContext) }
+                runCatching { mihon.feature.announcements.AnnouncementsAutoRefreshWorker.ensureScheduled(appContext) }
             } finally {
                 pendingResult.finish()
             }

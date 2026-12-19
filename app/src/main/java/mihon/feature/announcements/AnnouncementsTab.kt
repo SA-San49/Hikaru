@@ -38,6 +38,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -68,6 +70,9 @@ import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.PullRefresh
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.plus
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 private const val SECTION_VIEW_MARK_DELAY_MS = 500L
 private val SECTION_SWITCHER_CORNER = 16.dp
@@ -82,6 +87,7 @@ object AnnouncementsTab {
     fun Content(
         contentPadding: PaddingValues,
         screenModel: AnnouncementsScreenModel,
+        snackbarHostState: SnackbarHostState? = null,
     ) {
         LaunchedEffect(screenModel) {
             screenModel.ensureLoaded()
@@ -89,6 +95,14 @@ object AnnouncementsTab {
 
         LaunchedEffect(Unit) {
             screenModel.refreshIfAutoDue()
+        }
+
+        LaunchedEffect(screenModel, snackbarHostState) {
+            if (snackbarHostState != null) {
+                screenModel.snackbarMessages.collect { message ->
+                    snackbarHostState.showSnackbar(message)
+                }
+            }
         }
 
         val state by screenModel.state.collectAsState()
@@ -119,6 +133,15 @@ object AnnouncementsTab {
                     scope.launch { pagerState.animateScrollToPage(target) }
                 },
             )
+
+            val showRefreshBar = if (pagerState.currentPage == AnnouncementsScreenModel.SECTION_APP) {
+                appState.isRefreshing
+            } else {
+                screenModel.isRefreshing
+            }
+            if (showRefreshBar) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
 
             HorizontalPager(
                 state = pagerState,
@@ -171,6 +194,7 @@ object AnnouncementsTab {
                 onSetLockBanner = screenModel::setLockBanner,
                 onSetShowCatalog = screenModel::setShowCatalog,
                 onSetAutoRefresh = screenModel::setAutoRefresh,
+                onSetNotifyReleaseDates = screenModel::setNotifyReleaseDates,
                 onReset = screenModel::resetFilters,
             )
         }
@@ -285,12 +309,13 @@ object AnnouncementsTab {
         onClearFilters: () -> Unit,
     ) {
         val entries = state.filteredEntries
-        val carouselSource = remember(state.allEntries, state.includeAdult) {
-            carouselSourceEntries(state.allEntries, includeAdult = state.includeAdult)
+        val carouselSource = remember(state.allEntries, entries, state.includeAdult, state.hasContentFilters) {
+            val base = if (state.hasContentFilters) entries else state.allEntries
+            carouselSourceEntries(base, includeAdult = state.includeAdult)
         }
         val carousel = rememberCarouselEntries(carouselSource, enabled = true)
-        val rest = remember(entries, carousel) {
-            if (carousel.isEmpty()) {
+        val rest = remember(entries, carousel, state.libraryRadarOnly) {
+            if (carousel.isEmpty() || state.libraryRadarOnly || entries.size <= CAROUSEL_MAX_ITEMS) {
                 entries
             } else {
                 val shown = carousel.mapTo(HashSet(carousel.size * 2)) { it.mediaId }
@@ -738,6 +763,7 @@ object AnnouncementsTab {
         onSetLockBanner: (Boolean) -> Unit,
         onSetShowCatalog: (Boolean) -> Unit,
         onSetAutoRefresh: (AnnouncementAutoRefresh) -> Unit,
+        onSetNotifyReleaseDates: (Boolean) -> Unit,
         onReset: () -> Unit,
     ) {
         AdaptiveSheet(onDismissRequest = onDismissRequest) {
@@ -824,6 +850,12 @@ object AnnouncementsTab {
                     checked = state.showCatalog,
                     onCheckedChange = onSetShowCatalog,
                 )
+                FilterSwitchRow(
+                    title = "Release date notifications",
+                    description = "Notify when an upcoming anime confirms a release date during auto-refresh",
+                    checked = state.notifyReleaseDates,
+                    onCheckedChange = onSetNotifyReleaseDates,
+                )
                 SheetSection(title = "Auto refresh") {
                     AnnouncementAutoRefresh.entries.forEach { refresh ->
                         FilterChip(
@@ -833,6 +865,12 @@ object AnnouncementsTab {
                         )
                     }
                 }
+                AutoRefreshStatusCard(
+                    autoRefresh = state.autoRefresh,
+                    lastAutoRefreshAt = state.lastAutoRefreshAt,
+                    lastAutoRefreshNewCount = state.lastAutoRefreshNewCount,
+                    lastAutoRefreshSucceeded = state.lastAutoRefreshSucceeded,
+                )
                 val resultCount = state.filteredEntries.size
                 Button(
                     onClick = onDismissRequest,
@@ -916,6 +954,49 @@ object AnnouncementsTab {
         AnnouncementSort.POPULARITY -> "Popularity"
         AnnouncementSort.SCORE -> "Score"
         AnnouncementSort.TITLE -> "Title"
+    }
+
+    @Composable
+    private fun AutoRefreshStatusCard(
+        autoRefresh: AnnouncementAutoRefresh,
+        lastAutoRefreshAt: Long,
+        lastAutoRefreshNewCount: Int,
+        lastAutoRefreshSucceeded: Boolean,
+    ) {
+        val lastText = remember(lastAutoRefreshAt) { formatAutoRefreshTime(lastAutoRefreshAt) }
+        val statusText = when {
+            autoRefresh == AnnouncementAutoRefresh.OFF ->
+                "Background auto-refresh: Off • Last auto-refresh: $lastText"
+            lastAutoRefreshAt <= 0L ->
+                "Background auto-refresh: Scheduled (${autoRefresh.displayName()}) • Not run yet"
+            !lastAutoRefreshSucceeded ->
+                "Background auto-refresh: Last attempt failed • $lastText"
+            lastAutoRefreshNewCount > 0 ->
+                "Last auto-refresh: $lastText • Found $lastAutoRefreshNewCount new"
+            else ->
+                "Last auto-refresh: $lastText • Up to date (no new titles)"
+        }
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp),
+        ) {
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+        }
+    }
+
+    private fun formatAutoRefreshTime(epochMillis: Long): String {
+        if (epochMillis <= 0L) return "never"
+        return Instant.ofEpochMilli(epochMillis)
+            .atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
     }
 
     private fun AnnouncementAutoRefresh.displayName(): String = when (this) {

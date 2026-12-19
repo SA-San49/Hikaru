@@ -320,8 +320,8 @@ class LocalVideoThumbnailFetcher(
         private const val FFMPEG_QUALITY = 5
         private const val DEFAULT_DECODE_CONCURRENCY = 2
         private const val BYTES_PER_MB = 1024L * 1024L
-        private const val LOW_RAM_CACHE_BYTES = 20L * BYTES_PER_MB
-        private const val DEFAULT_CACHE_BYTES = 40L * BYTES_PER_MB
+        private const val LOW_RAM_CACHE_BYTES = 2L * BYTES_PER_MB
+        private const val DEFAULT_CACHE_BYTES = 3L * BYTES_PER_MB
         private const val EVICT_CHECK_INTERVAL = 24
         private const val EVICT_TARGET_RATIO = 0.8
         private const val NEGATIVE_CACHE_SIZE = 256

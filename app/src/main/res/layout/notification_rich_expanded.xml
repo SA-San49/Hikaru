@@ -8,7 +8,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:contentDescription="@null"
-        android:scaleType="centerCrop" />
+        android:scaleType="fitXY" />
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -28,9 +28,10 @@
 
             <TextView
                 android:id="@+id/notif_badge"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
+                android:includeFontPadding="false"
                 android:letterSpacing="0.06"
                 android:maxLines="1"
                 android:textAllCaps="true"
@@ -42,8 +43,9 @@
                 android:id="@+id/notif_title"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
+                android:layout_marginTop="3dp"
                 android:ellipsize="end"
+                android:includeFontPadding="false"
                 android:maxLines="2"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -52,8 +54,9 @@
                 android:id="@+id/notif_subtitle"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="3dp"
+                android:layout_marginTop="4dp"
                 android:ellipsize="end"
+                android:includeFontPadding="false"
                 android:maxLines="1"
                 android:textSize="13sp"
                 android:visibility="gone" />
@@ -62,8 +65,9 @@
                 android:id="@+id/notif_detail"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_marginTop="5dp"
                 android:ellipsize="end"
+                android:includeFontPadding="false"
                 android:maxLines="3"
                 android:textSize="12sp"
                 android:visibility="gone" />
@@ -74,8 +78,9 @@
             android:layout_width="68dp"
             android:layout_height="96dp"
             android:layout_marginStart="12dp"
+            android:adjustViewBounds="true"
             android:contentDescription="@null"
-            android:scaleType="centerCrop"
+            android:scaleType="fitCenter"
             android:visibility="gone" />
     </LinearLayout>
 </FrameLayout>

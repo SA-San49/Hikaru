@@ -90,7 +90,7 @@ fun AnnouncementCard(
                     outlined = true,
                     modifier = Modifier.size(width = CoverWidth, height = CoverHeight),
                 )
-                if (entry.isAdult) {
+                if (entry.isEffectiveAdult()) {
                     AdultBadge(
                         modifier = Modifier
                             .align(Alignment.TopStart)
@@ -290,6 +290,9 @@ fun FeaturedAnnouncementCard(
                 )
                 CategoryPill(category = entry.category, onImage = true)
                 RelationKindPill(relationKind = entry.relationKind, onImage = true)
+                if (entry.isEffectiveAdult()) {
+                    AdultBadge()
+                }
                 Spacer(modifier = Modifier.weight(1f))
                 val score = entry.score
                 if (score != null && score > 0) {

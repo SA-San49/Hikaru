@@ -6,6 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -345,7 +348,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                     romajiTitle = relNode.title.romaji,
                     mediaType = relNode.type,
                     format = relNode.format,
-                    coverImageUrl = relNode.coverImage?.large ?: relNode.coverImage?.medium,
+                    coverImageUrl = relNode.coverImage?.extraLarge ?: relNode.coverImage?.large ?: relNode.coverImage?.medium,
                     expectedYear = relNode.seasonYear ?: relNode.startDate?.year,
                     status = relNode.status,
                 )
@@ -356,16 +359,67 @@ class AnnouncementsApi(private val client: OkHttpClient) {
 
     private suspend inline fun <reified T> executeGraphQl(request: T): String? {
         val payload = apiJson.encodeToString(kotlinx.serialization.serializer<T>(), request)
-        val httpReq = Request.Builder()
-            .url(ANILIST_GRAPHQL_URL)
-            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-        return client.newCall(httpReq).await().use { response ->
-            if (!response.isSuccessful) {
-                throw IllegalStateException("AniList HTTP ${response.code}")
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        var lastError: Throwable? = null
+        for (attempt in 0 until GRAPHQL_MAX_ATTEMPTS) {
+            val result = GRAPHQL_SEMAPHORE.withPermit {
+                val httpReq = Request.Builder()
+                    .url(ANILIST_GRAPHQL_URL)
+                    .post(payload.toRequestBody(mediaType))
+                    .build()
+                client.newCall(httpReq).await().use { response ->
+                    val code = response.code
+                    if (response.isSuccessful) {
+                        Result.success(response.body.string())
+                    } else if (code == HTTP_TOO_MANY_REQUESTS || code in HTTP_SERVER_ERROR_RANGE) {
+                        val retryAfterSec = response.header("Retry-After")?.toLongOrNull() ?: 0L
+                        val waitMs = if (retryAfterSec > 0L) {
+                            (retryAfterSec * MILLIS_PER_SECOND).coerceAtMost(MAX_RETRY_WAIT_MS)
+                        } else {
+                            BASE_RETRY_WAIT_MS * (attempt + 1)
+                        }
+                        Result.failure(RetryableHttpException(code, waitMs))
+                    } else {
+                        throw IllegalStateException("AniList HTTP $code")
+                    }
+                }
             }
-            response.body.string()
+            if (result.isSuccess) return result.getOrNull()
+            val err = result.exceptionOrNull()
+            if (err is RetryableHttpException && attempt < GRAPHQL_MAX_ATTEMPTS - 1) {
+                lastError = err
+                delay(err.waitMs)
+            } else {
+                throw err ?: IllegalStateException("AniList request failed")
+            }
         }
+        throw lastError ?: IllegalStateException("AniList request failed")
+    }
+
+    suspend fun fetchAniListIdsByMal(malIds: Collection<Int>): Map<Int, Int> = withContext(Dispatchers.IO) {
+        val distinct = malIds.filter { it > 0 }.distinct()
+        if (distinct.isEmpty()) return@withContext emptyMap()
+        val result = LinkedHashMap<Int, Int>(distinct.size)
+        for (chunk in distinct.chunked(BATCH_QUERY_SIZE)) {
+            val raw = runCatching {
+                executeGraphQl(
+                    GraphQlIdListRequest(
+                        query = QUERY_IDS_BY_MAL,
+                        variables = GraphQlIdListVariables(chunk),
+                    ),
+                )
+            }.getOrNull() ?: continue
+            val parsed = runCatching {
+                apiJson.decodeFromString(GraphQlMalMappingResponse.serializer(), raw)
+            }.getOrNull() ?: continue
+            parsed.data?.page?.media.orEmpty().forEach { item ->
+                val malId = item.idMal
+                if (malId != null && malId > 0 && item.id > 0) {
+                    result[malId] = item.id
+                }
+            }
+        }
+        result
     }
 
     private fun parseAniZipEnglishTitle(raw: String): String? {
@@ -452,7 +506,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                 romajiTitle = node.title.romaji?.trim()?.takeIf { !it.equals(relTitle, ignoreCase = true) },
                 mediaType = node.type,
                 format = node.format,
-                coverImageUrl = node.coverImage?.large ?: node.coverImage?.medium,
+                coverImageUrl = node.coverImage?.extraLarge ?: node.coverImage?.large ?: node.coverImage?.medium,
                 expectedYear = node.seasonYear ?: node.startDate?.year,
                 status = node.status,
             )
@@ -529,7 +583,13 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             hashtag = hashtag?.trim()?.takeIf { it.isNotEmpty() },
             genres = genres.filter { it.isNotBlank() },
             studios = studios?.nodes.orEmpty().mapNotNull { it.name?.trim()?.takeIf(String::isNotEmpty) },
-            isAdult = isAdult,
+            isAdult = AnnouncementAdultClassifier.isAdult(
+                isAdultFlag = isAdult,
+                genres = genres,
+                tags = mappedTags,
+                studios = studios?.nodes.orEmpty().mapNotNull { it.name?.trim()?.takeIf(String::isNotEmpty) },
+                durationMinutes = duration,
+            ),
             coverColor = coverImage?.color,
             tags = mappedTags,
             trailers = trailers,
@@ -600,7 +660,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                 romajiTitle = node.title.romaji?.trim()?.takeIf { !it.equals(relTitle, ignoreCase = true) },
                 mediaType = node.type,
                 format = node.format,
-                coverImageUrl = node.coverImage?.large ?: node.coverImage?.medium,
+                coverImageUrl = node.coverImage?.extraLarge ?: node.coverImage?.large ?: node.coverImage?.medium,
                 expectedYear = node.seasonYear ?: node.startDate?.year,
                 status = node.status,
             )
@@ -714,7 +774,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                 mediaId = rec.id,
                 title = recTitle,
                 format = rec.format,
-                coverImageUrl = rec.coverImage?.large ?: rec.coverImage?.medium,
+                coverImageUrl = rec.coverImage?.extraLarge ?: rec.coverImage?.large ?: rec.coverImage?.medium,
                 coverColor = rec.coverImage?.color,
             )
         }
@@ -758,6 +818,13 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             coverColor = coverImage?.color,
             exactReleaseDate = resolveExactReleaseMillis(nextAiringEpisode, startDate),
             nextAiringEpisodeNumber = nextAiringEpisode?.episode,
+            isAdult = AnnouncementAdultClassifier.isAdult(
+                isAdultFlag = isAdult,
+                genres = genres,
+                tags = mappedTags,
+                studios = mappedStudios.map { it.name },
+                durationMinutes = duration,
+            ),
             genres = genres.filter { it.isNotBlank() },
             tags = mappedTags,
             studios = mappedStudios,
@@ -922,7 +989,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                         format
                         status
                         seasonYear
-                        coverImage { large medium }
+                        coverImage { extraLarge large medium }
                         title { english romaji userPreferred native }
                         synonyms
                         startDate { year }
@@ -951,6 +1018,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             isLicensed
             hashtag
             genres
+            isAdult
             description(asHtml: false)
             bannerImage
             coverImage { extraLarge large medium color }
@@ -967,7 +1035,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             externalLinks { id site url type language color }
             rankings { rank type allTime context season year }
             stats { statusDistribution { status amount } }
-            airingSchedule(notYetAired: true, perPage: 4) {
+            airingSchedule(notYetAired: true, perPage: 50) {
                 nodes { episode airingAt }
             }
             recommendations(sort: [RATING_DESC], perPage: 8) {
@@ -977,7 +1045,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                         format
                         title { english romaji userPreferred native }
                         synonyms
-                        coverImage { large medium color }
+                        coverImage { extraLarge large medium color }
                     }
                 }
             }
@@ -991,7 +1059,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                         status
                         seasonYear
                         startDate { year }
-                        coverImage { large medium }
+                        coverImage { extraLarge large medium }
                         title { english romaji userPreferred native }
                         synonyms
                     }
@@ -1131,6 +1199,27 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             }
         """
 
+        private const val GRAPHQL_CONCURRENCY = 2
+        private const val GRAPHQL_MAX_ATTEMPTS = 3
+        private const val HTTP_TOO_MANY_REQUESTS = 429
+        private const val MAX_RETRY_WAIT_MS = 8_000L
+        private const val BASE_RETRY_WAIT_MS = 1_200L
+        private const val MILLIS_PER_SECOND = 1_000L
+        private const val BATCH_QUERY_SIZE = 50
+        private val HTTP_SERVER_ERROR_RANGE = 500..599
+        private val GRAPHQL_SEMAPHORE = Semaphore(GRAPHQL_CONCURRENCY)
+
+        private const val QUERY_IDS_BY_MAL = """
+            query ResolveIdsByMal(${'$'}ids: [Int]) {
+                Page(page: 1, perPage: 50) {
+                    media(idMal_in: ${'$'}ids, type: ANIME) {
+                        id
+                        idMal
+                    }
+                }
+            }
+        """
+
         private const val QUERY_REVERSE_RELATIONS = """
             query ReverseLibraryRelations(${'$'}ids: [Int]) {
                 Page(page: 1, perPage: 50) {
@@ -1146,7 +1235,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                                     status
                                     seasonYear
                                     startDate { year }
-                                    coverImage { large medium }
+                                    coverImage { extraLarge large medium }
                                     title { english romaji userPreferred native }
                                     synonyms
                                 }
@@ -1358,6 +1447,7 @@ private data class MediaDetailDto(
     val isLicensed: Boolean? = null,
     val hashtag: String? = null,
     val genres: List<String> = emptyList(),
+    val isAdult: Boolean = false,
     val description: String? = null,
     val bannerImage: String? = null,
     val coverImage: CoverImageDto? = null,
@@ -1534,3 +1624,19 @@ private data class JikanTrailerImagesDto(
     @SerialName("large_image_url") val largeImageUrl: String? = null,
     @SerialName("maximum_image_url") val maximumImageUrl: String? = null,
 )
+
+
+private class RetryableHttpException(val code: Int, val waitMs: Long) :
+    IllegalStateException("AniList HTTP $code")
+
+@Serializable
+private data class GraphQlMalMappingResponse(val data: GraphQlMalMappingData? = null)
+
+@Serializable
+private data class GraphQlMalMappingData(@SerialName("Page") val page: MalMappingPageData? = null)
+
+@Serializable
+private data class MalMappingPageData(val media: List<MalMappingNode> = emptyList())
+
+@Serializable
+private data class MalMappingNode(val id: Int, val idMal: Int? = null)

@@ -23,19 +23,19 @@ import soup.compose.material.motion.animation.materialFadeThroughIn
 import soup.compose.material.motion.animation.materialFadeThroughOut
 
 private const val DEFAULT_FADE_MS = 200
-private const val DURATION_GLASS_IN = 280
-private const val DURATION_GLASS_OUT = 210
-private const val DURATION_CAPSULE_IN = 220
-private const val DURATION_CAPSULE_OUT = 180
-private const val DURATION_BUBBLE_FADE = 220
-private const val DURATION_ARC_IN = 290
-private const val DURATION_ARC_OUT = 210
-private const val DURATION_WAVE_IN = 330
-private const val DURATION_WAVE_OUT = 240
-private const val DURATION_PILL_IN = 260
-private const val DURATION_PILL_OUT = 190
-private const val DURATION_HORIZON_IN = 250
-private const val DURATION_HORIZON_OUT = 200
+private const val DURATION_GLASS_IN = 180
+private const val DURATION_GLASS_OUT = 130
+private const val DURATION_CAPSULE_IN = 160
+private const val DURATION_CAPSULE_OUT = 120
+private const val DURATION_BUBBLE_FADE = 150
+private const val DURATION_ARC_IN = 180
+private const val DURATION_ARC_OUT = 130
+private const val DURATION_WAVE_IN = 190
+private const val DURATION_WAVE_OUT = 140
+private const val DURATION_PILL_IN = 170
+private const val DURATION_PILL_OUT = 120
+private const val DURATION_HORIZON_IN = 170
+private const val DURATION_HORIZON_OUT = 130
 
 private const val DIVISOR_THREE = 3
 private const val DIVISOR_FOUR = 4

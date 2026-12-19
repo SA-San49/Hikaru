@@ -3,9 +3,9 @@ package mihon.feature.announcements
 import android.content.Context
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import mihon.feature.airingschedule.util.ScheduleDeepTitleMatcher
@@ -15,6 +15,7 @@ import tachiyomi.domain.track.interactor.GetTracksPerAnime
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.File
+import java.util.Locale
 
 class LibraryRelationScanner(
     private val context: Context = Injekt.get(),
@@ -44,8 +45,13 @@ class LibraryRelationScanner(
 
         val tracksPerAnime = runCatching { getTracksPerAnime.subscribe().first() }.getOrDefault(emptyMap())
         val aniListIdByLibraryTitle = LinkedHashMap<String, Int>()
-        val libraryIds = mutableSetOf<Int>()
+        val malPendingByTitle = LinkedHashMap<Int, String>()
+        val libraryIds = LinkedHashSet<Int>()
         val normalizedLibraryTitles = LinkedHashMap<String, String>()
+        val franchiseKeysToTitle = LinkedHashMap<String, String>()
+
+        val aniListTrackerId = runCatching { trackerManager.aniList.id }.getOrDefault(TrackerManager.ANILIST)
+        val malTrackerId = runCatching { trackerManager.myAnimeList.id }.getOrDefault(TrackerManager.MYANIMELIST)
 
         for (item in libraryAnime) {
             val anime = item.anime
@@ -55,12 +61,39 @@ class LibraryRelationScanner(
             if (norm.isNotEmpty()) {
                 normalizedLibraryTitles.putIfAbsent(norm, cleanTitle)
             }
-            val aniListTrack = tracksPerAnime[anime.id]
-                ?.firstOrNull { it.trackerId == TrackerManager.ANILIST || it.trackerId == trackerManager.aniList.id }
+            for (key in extractFranchiseKeys(cleanTitle)) {
+                franchiseKeysToTitle.putIfAbsent(key, cleanTitle)
+            }
+
+            val tracks = tracksPerAnime[anime.id].orEmpty()
+            val aniListTrack = tracks.firstOrNull {
+                it.trackerId == TrackerManager.ANILIST || it.trackerId == aniListTrackerId
+            }
             val alId = aniListTrack?.remoteId?.toInt()
             if (alId != null && alId > 0) {
                 libraryIds += alId
                 aniListIdByLibraryTitle[cleanTitle] = alId
+            } else {
+                val malTrack = tracks.firstOrNull {
+                    it.trackerId == TrackerManager.MYANIMELIST || it.trackerId == malTrackerId
+                }
+                val malId = malTrack?.remoteId?.toInt()
+                if (malId != null && malId > 0) {
+                    malPendingByTitle.putIfAbsent(malId, cleanTitle)
+                }
+            }
+        }
+
+        if (malPendingByTitle.isNotEmpty()) {
+            val resolvedFromMal = runCatching {
+                api.fetchAniListIdsByMal(malPendingByTitle.keys)
+            }.getOrDefault(emptyMap())
+            for ((malId, alId) in resolvedFromMal) {
+                val title = malPendingByTitle[malId] ?: continue
+                if (alId > 0) {
+                    libraryIds += alId
+                    aniListIdByLibraryTitle.putIfAbsent(title, alId)
+                }
             }
         }
 
@@ -72,9 +105,10 @@ class LibraryRelationScanner(
 
         matchEntries(
             entries = entries,
-            libraryMediaIdToTitle = aniListIdByLibraryTitle.entries.associate { (t, id) -> id to t },
+            libraryMediaIdToTitle = aniListIdByLibraryTitle.entries.associate { (title, id) -> id to title },
             libraryNormalizedTitleToTitle = normalizedLibraryTitles,
             reverseRelationsByLibraryMediaId = reverseRelations,
+            libraryFranchiseKeysToTitle = franchiseKeysToTitle,
         )
     }
 
@@ -124,6 +158,44 @@ class LibraryRelationScanner(
         private const val CACHE_DIR_NAME = "announcements_cache_v5"
         private const val REVERSE_CACHE_FILE = "library_relations.json.gz"
         private const val REVERSE_CACHE_TTL_MS = 12L * 60L * 60L * 1000L
+        private const val MIN_FRANCHISE_KEY_LENGTH = 4
+        private const val MIN_SUBTITLE_STEM_LENGTH = 7
+        private const val MIN_SUBTITLE_STEM_LENGTH_MULTIWORD = 5
+        private const val MIN_WORDS_MULTI = 2
+
+        private val BRACKET_CONTENT_REGEX = Regex("\\[[^\\]]*]|\\([^)]*\\)|【[^】]*】")
+        private val SEASON_PART_SUFFIX_REGEX = Regex(
+            "(?i)(?:\\s*[:\\-–—~]\\s*)?\\b(?:" +
+                "the\\s+final\\s+season|" +
+                "final\\s+season|" +
+                "season\\s+\\d+|" +
+                "\\d+(?:st|nd|rd|th)\\s+season|" +
+                "part\\s+\\d+|" +
+                "cour\\s+\\d+|" +
+                "s\\d+|" +
+                "the\\s+movie|" +
+                "movie\\s*\\d*|" +
+                "ova|" +
+                "ona|" +
+                "specials?" +
+                ")\\b.*$",
+        )
+        private val TRAILING_ROMAN_OR_NUM_REGEX = Regex("(?i)(?:\\s+(?:ii|iii|iv|v|vi|vii|viii|\\d{1,2}))\\s*$")
+        private val SUBTITLE_SPLIT_REGEX = Regex("\\s*(?::| - | – | — | ~ )\\s*")
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+        private val STEM_STOPWORDS = setOf(
+            "anime",
+            "season",
+            "part",
+            "movie",
+            "special",
+            "edition",
+            "series",
+            "story",
+            "the",
+            "one",
+            "love",
+        )
 
         /**
          * Matches [entries] against user library items dynamically using ALL AniList relation edges
@@ -135,9 +207,16 @@ class LibraryRelationScanner(
             libraryMediaIdToTitle: Map<Int, String>,
             libraryNormalizedTitleToTitle: Map<String, String>,
             reverseRelationsByLibraryMediaId: Map<Int, List<AnnouncementRelation>>,
+            libraryFranchiseKeysToTitle: Map<String, String> = buildFranchiseMapFromNormalized(libraryNormalizedTitleToTitle),
         ): Map<Int, LibraryRelationMatch> {
             if (entries.isEmpty()) return emptyMap()
-            if (libraryMediaIdToTitle.isEmpty() && libraryNormalizedTitleToTitle.isEmpty()) return emptyMap()
+            if (
+                libraryMediaIdToTitle.isEmpty() &&
+                libraryNormalizedTitleToTitle.isEmpty() &&
+                libraryFranchiseKeysToTitle.isEmpty()
+            ) {
+                return emptyMap()
+            }
 
             val reverseIndex = HashMap<Int, Pair<String, String>>()
             for ((libMediaId, rels) in reverseRelationsByLibraryMediaId) {
@@ -163,6 +242,7 @@ class LibraryRelationScanner(
                     entry = entry,
                     libraryMediaIdToTitle = libraryMediaIdToTitle,
                     libraryNormalizedTitleToTitle = libraryNormalizedTitleToTitle,
+                    libraryFranchiseKeysToTitle = libraryFranchiseKeysToTitle,
                     reverseIndex = reverseIndex,
                     deepIndex = deepIndex,
                 )?.let { matches[entry.mediaId] = it }
@@ -174,6 +254,7 @@ class LibraryRelationScanner(
             entry: AnnouncementEntry,
             libraryMediaIdToTitle: Map<Int, String>,
             libraryNormalizedTitleToTitle: Map<String, String>,
+            libraryFranchiseKeysToTitle: Map<String, String>,
             reverseIndex: Map<Int, Pair<String, String>>,
             deepIndex: ScheduleDeepTitleMatcher.Index<String>?,
         ): LibraryRelationMatch? {
@@ -208,43 +289,137 @@ class LibraryRelationScanner(
                 )
             }
 
-            if (deepIndex != null) {
-                for (rel in entry.relations) {
-                    if (rel.mediaType != null && rel.mediaType != "ANIME") continue
-                    val candidates = listOfNotNull(rel.title, rel.romajiTitle)
-                    val hit = deepIndex.find(candidates)?.items?.firstOrNull()
-                    if (hit != null) {
-                        val label = formatPerspectiveLabel(rel.relationType)
-                        return LibraryRelationMatch(
-                            libraryTitle = hit,
-                            relationLabel = label,
-                            badgeText = "$label · $hit",
-                        )
-                    }
-                }
-                val entryTitles = (listOfNotNull(entry.title, entry.romajiTitle, entry.relatedTitle) + entry.synonyms)
-                    .filter { it.isNotBlank() }
-                for (titleCandidate in entryTitles) {
-                    val norm = ScheduleDeepTitleMatcher.parse(titleCandidate).core
-                    val directNormTitle = libraryNormalizedTitleToTitle[norm]
-                    if (directNormTitle != null) {
-                        return LibraryRelationMatch(
-                            libraryTitle = directNormTitle,
-                            relationLabel = "Related",
-                            badgeText = "Related · $directNormTitle",
-                        )
-                    }
-                }
-                deepIndex.find(entryTitles)?.items?.firstOrNull()?.let { matchedTitle ->
-                    val label = if (entry.relationKind == AnnouncementRelationKind.SEQUEL) "Sequel" else "Related"
+            for (rel in entry.relations) {
+                if (rel.mediaType != null && rel.mediaType != "ANIME") continue
+                val candidates = listOfNotNull(rel.title, rel.romajiTitle).filter { it.isNotBlank() }
+                val hit = deepIndex?.find(candidates)?.items?.firstOrNull()
+                    ?: findByFranchiseKeys(candidates, libraryFranchiseKeysToTitle)
+                if (hit != null) {
+                    val label = formatPerspectiveLabel(rel.relationType)
                     return LibraryRelationMatch(
-                        libraryTitle = matchedTitle,
+                        libraryTitle = hit,
                         relationLabel = label,
-                        badgeText = "$label · $matchedTitle",
+                        badgeText = "$label · $hit",
                     )
                 }
             }
+
+            val entryTitles = (
+                listOfNotNull(
+                    entry.title,
+                    entry.romajiTitle,
+                    entry.relatedTitle,
+                    entry.adaptationSourceTitle,
+                ) + entry.synonyms
+                ).filter { it.isNotBlank() }
+
+            for (titleCandidate in entryTitles) {
+                val norm = ScheduleDeepTitleMatcher.parse(titleCandidate).core
+                val directNormTitle = libraryNormalizedTitleToTitle[norm]
+                if (directNormTitle != null) {
+                    return LibraryRelationMatch(
+                        libraryTitle = directNormTitle,
+                        relationLabel = "Related",
+                        badgeText = "Related · $directNormTitle",
+                    )
+                }
+            }
+
+            deepIndex?.find(entryTitles)?.items?.firstOrNull()?.let { matchedTitle ->
+                val label = if (entry.relationKind == AnnouncementRelationKind.SEQUEL) "Sequel" else "Related"
+                return LibraryRelationMatch(
+                    libraryTitle = matchedTitle,
+                    relationLabel = label,
+                    badgeText = "$label · $matchedTitle",
+                )
+            }
+
+            findByFranchiseKeys(entryTitles, libraryFranchiseKeysToTitle)?.let { franchiseTitle ->
+                val label = if (entry.relationKind == AnnouncementRelationKind.SEQUEL) "Sequel" else "Related"
+                return LibraryRelationMatch(
+                    libraryTitle = franchiseTitle,
+                    relationLabel = label,
+                    badgeText = "$label · $franchiseTitle",
+                )
+            }
+
             return null
+        }
+
+        private fun findByFranchiseKeys(
+            candidates: List<String>,
+            franchiseKeysToTitle: Map<String, String>,
+        ): String? {
+            if (franchiseKeysToTitle.isEmpty()) return null
+            for (candidate in candidates) {
+                for (key in extractFranchiseKeys(candidate)) {
+                    franchiseKeysToTitle[key]?.let { return it }
+                }
+            }
+            return null
+        }
+
+        internal fun extractFranchiseKeys(rawTitle: String): List<String> {
+            val trimmed = rawTitle.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val result = LinkedHashSet<String>()
+
+            val withoutBrackets = trimmed.replace(BRACKET_CONTENT_REGEX, " ").trim()
+            val core = ScheduleDeepTitleMatcher.parse(trimmed).core
+            if (core.length >= MIN_FRANCHISE_KEY_LENGTH) {
+                result += core
+            }
+
+            val stem = stripFranchiseSuffixes(withoutBrackets)
+            val normalizedStem = normalizeKey(stem)
+            if (normalizedStem.length >= MIN_FRANCHISE_KEY_LENGTH && normalizedStem !in STEM_STOPWORDS) {
+                result += normalizedStem
+            }
+
+            val prefixRaw = SUBTITLE_SPLIT_REGEX.split(withoutBrackets, limit = MIN_WORDS_MULTI)
+                .firstOrNull()
+                ?.let(::stripFranchiseSuffixes)
+                .orEmpty()
+            val normalizedPrefix = normalizeKey(prefixRaw)
+            val wordCount = normalizedPrefix.split(' ').count { it.isNotEmpty() }
+            val prefixQualified = normalizedPrefix.length >= MIN_SUBTITLE_STEM_LENGTH ||
+                (wordCount >= MIN_WORDS_MULTI && normalizedPrefix.length >= MIN_SUBTITLE_STEM_LENGTH_MULTIWORD)
+            if (prefixQualified && normalizedPrefix !in STEM_STOPWORDS) {
+                result += normalizedPrefix
+            }
+
+            return result.toList()
+        }
+
+        private fun stripFranchiseSuffixes(input: String): String {
+            var current = input.trim()
+            var previous: String
+            do {
+                previous = current
+                current = current
+                    .replace(SEASON_PART_SUFFIX_REGEX, "")
+                    .replace(TRAILING_ROMAN_OR_NUM_REGEX, "")
+                    .trim()
+            } while (current != previous && current.isNotEmpty())
+            return current
+        }
+
+        private fun normalizeKey(text: String): String =
+            text.lowercase(Locale.ENGLISH)
+                .replace(NON_ALNUM_REGEX, " ")
+                .trim()
+
+        private fun buildFranchiseMapFromNormalized(
+            normalizedMap: Map<String, String>,
+        ): Map<String, String> {
+            if (normalizedMap.isEmpty()) return emptyMap()
+            val map = LinkedHashMap<String, String>(normalizedMap.size * MIN_WORDS_MULTI)
+            for ((_, title) in normalizedMap) {
+                for (key in extractFranchiseKeys(title)) {
+                    map.putIfAbsent(key, title)
+                }
+            }
+            return map
         }
 
         internal fun formatPerspectiveLabel(edgeFromAnnouncementToLibrary: String?): String =

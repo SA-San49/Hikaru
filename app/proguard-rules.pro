@@ -1,5 +1,7 @@
-# Keep class and method names readable in app diagnostics while retaining shrinking and optimization.
--dontobfuscate
+# Optimize and shrink aggressively while keeping stack-trace line numbers via SourceFile,LineNumberTable.
+-optimizationpasses 5
+-allowaccessmodification
+-repackageclasses ''
 
 # Protect extension compatibility classes
 # ANZ -->
@@ -12,8 +14,6 @@
 -keep,allowoptimization class mihon.**
 
 # R8 full-mode compatibility and readable diagnostic stack traces.
--keep class androidx.compose.material3.** { *; }
--dontwarn androidx.compose.material3.**
 -keepclassmembers class eu.kanade.tachiyomi.animesource.model.Hoster { public <init>(...); public *** copy(...); }
 -keepclassmembers class eu.kanade.tachiyomi.animesource.model.Video  { public <init>(...); public *** copy(...); }
 -keep class eu.kanade.tachiyomi.network.HttpException { public protected *; }
@@ -148,14 +148,7 @@
 -keep class com.google.firebase.installations.** { *; }
 -keep interface com.google.firebase.installations.** { *; }
 
-# Design library
 -dontwarn com.google.android.material.**
--keep class com.google.android.material.** { *; }
--keep interface com.google.android.material.** { *; }
--keep public class com.google.android.material.R$* { *; }
-
--keep class com.hippo.image.** { *; }
--keep interface com.hippo.image.** { *; }
 
 # === Injekt
 ## From original config: "Attempt to fix: java.lang.NoClassDefFoundError: uy.kohesive.injekt.registry.default.DefaultRegistrar$NOKEY$1"
@@ -307,5 +300,8 @@
 -dontwarn org.drinkless.tdlib.**
 
 # ZXing QR Code generation (Telegram QR login)
--keep class com.google.zxing.** { *; }
+-keep class com.google.zxing.BarcodeFormat { *; }
+-keep class com.google.zxing.EncodeHintType { *; }
+-keep class com.google.zxing.common.BitMatrix { *; }
+-keep class com.google.zxing.qrcode.** { *; }
 -dontwarn com.google.zxing.**

@@ -14,7 +14,11 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
+import android.content.Context
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -26,6 +30,7 @@ import uy.kohesive.injekt.api.get
 
 @Suppress("TooManyFunctions")
 class AnnouncementsScreenModel(
+    private val context: Context = Injekt.get(),
     private val repository: AnnouncementsRepository = AnnouncementsRepository(),
     private val preferences: AnnouncementsPreferences = Injekt.get(),
     private val commentsRepository: CommentsRepository = Injekt.get(),
@@ -42,6 +47,10 @@ class AnnouncementsScreenModel(
             lockBanner = preferences.lockBanner().get(),
             showCatalog = preferences.showCatalog().get(),
             autoRefresh = preferences.autoRefresh().get(),
+            notifyReleaseDates = preferences.notifyReleaseDates().get(),
+            lastAutoRefreshAt = preferences.lastAutoRefreshAt().get(),
+            lastAutoRefreshNewCount = preferences.lastAutoRefreshNewCount().get(),
+            lastAutoRefreshSucceeded = preferences.lastAutoRefreshSucceeded().get(),
             fromCache = true,
         )
     } ?: State.Loading,
@@ -58,6 +67,9 @@ class AnnouncementsScreenModel(
 
     private val _appState = MutableStateFlow(AppAnnouncementsState())
     val appState: StateFlow<AppAnnouncementsState> = _appState.asStateFlow()
+
+    private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
     init {
         screenModelScope.launch {
@@ -80,7 +92,17 @@ class AnnouncementsScreenModel(
     }
 
     fun openFilters() {
+        refreshAutoRefreshStatus()
         showFiltersDialog = true
+    }
+
+    fun refreshAutoRefreshStatus() {
+        val current = mutableState.value as? State.Success ?: return
+        mutableState.value = current.copy(
+            lastAutoRefreshAt = preferences.lastAutoRefreshAt().get(),
+            lastAutoRefreshNewCount = preferences.lastAutoRefreshNewCount().get(),
+            lastAutoRefreshSucceeded = preferences.lastAutoRefreshSucceeded().get(),
+        )
     }
 
     fun closeFilters() {
@@ -118,6 +140,10 @@ class AnnouncementsScreenModel(
             val lockBanner: Boolean,
             val showCatalog: Boolean,
             val autoRefresh: AnnouncementAutoRefresh,
+            val notifyReleaseDates: Boolean = true,
+            val lastAutoRefreshAt: Long = 0L,
+            val lastAutoRefreshNewCount: Int = 0,
+            val lastAutoRefreshSucceeded: Boolean = true,
             val fromCache: Boolean,
         ) : State {
 
@@ -126,7 +152,7 @@ class AnnouncementsScreenModel(
                     .asSequence()
                     .filter { selectedCategory == null || it.category == selectedCategory }
                     .filter { !libraryRadarOnly || libraryMatches.containsKey(it.mediaId) }
-                    .filter { includeAdult || !it.isAdult }
+                    .filter { includeAdult || !it.isEffectiveAdult() }
                     .let { entries ->
                         when (sort) {
                             AnnouncementSort.AIRING_SOON -> entries.sortedWith(
@@ -154,7 +180,7 @@ class AnnouncementsScreenModel(
 
             val libraryMatchCount: Int by lazy {
                 allEntries.count { entry ->
-                    (includeAdult || !entry.isAdult) && libraryMatches.containsKey(entry.mediaId)
+                    (includeAdult || !entry.isEffectiveAdult()) && libraryMatches.containsKey(entry.mediaId)
                 }
             }
 
@@ -162,7 +188,7 @@ class AnnouncementsScreenModel(
                 allEntries
                     .asSequence()
                     .filter { !libraryRadarOnly || libraryMatches.containsKey(it.mediaId) }
-                    .filter { includeAdult || !it.isAdult }
+                    .filter { includeAdult || !it.isEffectiveAdult() }
                     .groupingBy { it.category }
                     .eachCount()
             }
@@ -201,13 +227,13 @@ class AnnouncementsScreenModel(
 
     fun refreshActiveSection() {
         if (selectedSectionIndex == SECTION_APP) {
-            loadAppAnnouncements(forceRefresh = true)
+            loadAppAnnouncements(forceRefresh = true, notifyUser = true)
         } else {
-            load(forceRefresh = true)
+            load(forceRefresh = true, notifyUser = true)
         }
     }
 
-    fun load(forceRefresh: Boolean = false) {
+    fun load(forceRefresh: Boolean = false, notifyUser: Boolean = false) {
         if (forceRefresh && isRefreshing) return
         screenModelScope.launch {
             val previous = mutableState.value as? State.Success
@@ -217,9 +243,18 @@ class AnnouncementsScreenModel(
                 isRefreshing = true
             }
             try {
-                applyResult(previous, repository.getAnnouncements(forceRefresh))
+                val result = repository.getAnnouncements(forceRefresh)
+                applyResult(previous, result)
                 (mutableState.value as? State.Success)?.let { latest ->
                     refreshLibraryMatches(latest.allEntries, forceRefresh = forceRefresh)
+                }
+                if (notifyUser) {
+                    when (result) {
+                        is AnnouncementsRepository.Result.Success ->
+                            _snackbarMessages.tryEmit("Announcements refreshed (${result.entries.size} titles)")
+                        is AnnouncementsRepository.Result.Failure ->
+                            _snackbarMessages.tryEmit("Couldn't refresh announcements — showing saved data")
+                    }
                 }
             } finally {
                 isRefreshing = false
@@ -238,7 +273,7 @@ class AnnouncementsScreenModel(
         }
     }
 
-    fun loadAppAnnouncements(forceRefresh: Boolean = false) {
+    fun loadAppAnnouncements(forceRefresh: Boolean = false, notifyUser: Boolean = false) {
         val current = _appState.value
         if (current.isLoading || (forceRefresh && current.isRefreshing)) return
         screenModelScope.launch {
@@ -266,6 +301,9 @@ class AnnouncementsScreenModel(
                         readIds = read,
                     )
                 }
+                if (notifyUser) {
+                    _snackbarMessages.tryEmit("App announcements refreshed (${sorted.size})")
+                }
             }.onFailure { err ->
                 _appState.update { state ->
                     state.copy(
@@ -273,6 +311,9 @@ class AnnouncementsScreenModel(
                         isRefreshing = false,
                         error = err.message ?: "Failed to load app announcements",
                     )
+                }
+                if (notifyUser) {
+                    _snackbarMessages.tryEmit("Couldn't refresh app announcements")
                 }
             }
         }
@@ -391,6 +432,10 @@ class AnnouncementsScreenModel(
                     lockBanner = latest?.lockBanner ?: preferences.lockBanner().get(),
                     showCatalog = latest?.showCatalog ?: preferences.showCatalog().get(),
                     autoRefresh = latest?.autoRefresh ?: preferences.autoRefresh().get(),
+                    notifyReleaseDates = latest?.notifyReleaseDates ?: preferences.notifyReleaseDates().get(),
+                    lastAutoRefreshAt = preferences.lastAutoRefreshAt().get(),
+                    lastAutoRefreshNewCount = preferences.lastAutoRefreshNewCount().get(),
+                    lastAutoRefreshSucceeded = preferences.lastAutoRefreshSucceeded().get(),
                     fromCache = result.fromCache,
                 )
             }
@@ -413,6 +458,10 @@ class AnnouncementsScreenModel(
             lockBanner = preferences.lockBanner().get(),
             showCatalog = preferences.showCatalog().get(),
             autoRefresh = preferences.autoRefresh().get(),
+            notifyReleaseDates = preferences.notifyReleaseDates().get(),
+            lastAutoRefreshAt = preferences.lastAutoRefreshAt().get(),
+            lastAutoRefreshNewCount = preferences.lastAutoRefreshNewCount().get(),
+            lastAutoRefreshSucceeded = preferences.lastAutoRefreshSucceeded().get(),
             fromCache = true,
         )
         refreshLibraryMatches(cached, forceRefresh = false)
@@ -436,6 +485,9 @@ class AnnouncementsScreenModel(
         val current = mutableState.value as? State.Success ?: return
         preferences.libraryRadarOnly().set(enabled)
         mutableState.value = current.copy(libraryRadarOnly = enabled)
+        if (enabled && current.libraryMatches.isEmpty()) {
+            refreshLibraryMatches(current.allEntries, forceRefresh = false)
+        }
     }
 
     fun setSort(sort: AnnouncementSort) {
@@ -466,6 +518,19 @@ class AnnouncementsScreenModel(
         val current = mutableState.value as? State.Success ?: return
         preferences.autoRefresh().set(autoRefresh)
         mutableState.value = current.copy(autoRefresh = autoRefresh)
+        runCatching {
+            AnnouncementsAutoRefreshWorker.schedule(
+                context = context,
+                frequency = autoRefresh,
+                replaceExisting = true,
+            )
+        }
+    }
+
+    fun setNotifyReleaseDates(enabled: Boolean) {
+        val current = mutableState.value as? State.Success ?: return
+        preferences.notifyReleaseDates().set(enabled)
+        mutableState.value = current.copy(notifyReleaseDates = enabled)
     }
 
     fun clearFilters() {
@@ -486,6 +551,14 @@ class AnnouncementsScreenModel(
         preferences.lockBanner().set(false)
         preferences.showCatalog().set(true)
         preferences.autoRefresh().set(AnnouncementAutoRefresh.ONE_DAY)
+        preferences.notifyReleaseDates().set(true)
+        runCatching {
+            AnnouncementsAutoRefreshWorker.schedule(
+                context = context,
+                frequency = AnnouncementAutoRefresh.ONE_DAY,
+                replaceExisting = true,
+            )
+        }
         mutableState.value = current.copy(
             selectedCategory = null,
             libraryRadarOnly = false,
@@ -495,6 +568,7 @@ class AnnouncementsScreenModel(
             lockBanner = false,
             showCatalog = true,
             autoRefresh = AnnouncementAutoRefresh.ONE_DAY,
+            notifyReleaseDates = true,
         )
         if (scopeChanged) {
             load(forceRefresh = true)

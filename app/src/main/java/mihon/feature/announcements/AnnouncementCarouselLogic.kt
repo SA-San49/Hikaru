@@ -33,7 +33,7 @@ internal fun AnnouncementEntry.isCarouselEligible(now: Long): Boolean =
 internal fun carouselSourceEntries(
     entries: List<AnnouncementEntry>,
     includeAdult: Boolean,
-): List<AnnouncementEntry> = entries.filter { includeAdult || !it.isAdult }
+): List<AnnouncementEntry> = entries.filter { includeAdult || !it.isEffectiveAdult() }
 
 /**
  * Up to [maxItems] nearest eligible entries, earliest release first.

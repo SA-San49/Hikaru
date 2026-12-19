@@ -28,33 +28,38 @@ import eu.kanade.tachiyomi.util.system.getBitmapOrNull
 import java.io.File
 
 /**
- * Shared notification styling helper delivering crisp high-resolution rounded posters,
- * [Palette]-extracted card colors, contrast-safe rich templates, and unified accent tints
- * across every Hikaru notification channel.
+ * Shared notification styling helper that extracts an adaptive palette from anime posters and
+ * renders rounded, non-duplicated collapsed and expanded RemoteViews templates.
  */
 object HikaruNotificationStyler {
 
     private const val POSTER_TARGET_WIDTH_PX = 280
     private const val POSTER_TARGET_HEIGHT_PX = 400
-    private const val POSTER_CORNER_RADIUS_PX = 24f
-    private const val BACKDROP_WIDTH_PX = 640
-    private const val BACKDROP_HEIGHT_PX = 240
-    private const val BACKDROP_CORNER_RADIUS_PX = 28f
-    private const val BACKDROP_DARKEN_FACTOR = 0.48f
-    private const val BACKDROP_SECONDARY_BLEND = 0.62f
-    private const val ACCENT_BRIGHTEN_BLEND = 0.25f
-    private const val BADGE_LIGHT_BLEND = 0.52f
-    private const val SUBTITLE_ALPHA = 225
-    private const val DETAIL_ALPHA = 195
-    private const val BORDER_ALPHA = 56
-    private const val LUMINANCE_THRESHOLD = 0.52
-    private const val STROKE_WIDTH_PX = 2f
+    private const val POSTER_CORNER_RADIUS_PX = 32f
+    private const val COLLAPSED_POSTER_WIDTH_PX = 140
+    private const val COLLAPSED_POSTER_HEIGHT_PX = 196
+    private const val COLLAPSED_POSTER_CORNER_RADIUS_PX = 20f
+    private const val COLLAPSED_BACKDROP_WIDTH_PX = 720
+    private const val COLLAPSED_BACKDROP_HEIGHT_PX = 136
+    private const val COLLAPSED_BACKDROP_CORNER_RADIUS_PX = 38f
+    private const val EXPANDED_BACKDROP_WIDTH_PX = 720
+    private const val EXPANDED_BACKDROP_HEIGHT_PX = 320
+    private const val EXPANDED_BACKDROP_CORNER_RADIUS_PX = 48f
+    private const val STROKE_WIDTH_PX = 3f
+    private const val BORDER_INSET_PX = 1.5f
+    private const val BORDER_ALPHA = 110
+    private const val SUBTITLE_ALPHA = 215
+    private const val DETAIL_ALPHA = 185
+    private const val LUMINANCE_THRESHOLD = 0.45
+    private const val BACKDROP_DARKEN_FACTOR = 0.72f
+    private const val BACKDROP_SECONDARY_BLEND = 0.80f
+    private const val ACCENT_BRIGHTEN_BLEND = 0.16f
+    private const val BADGE_LIGHT_BLEND = 0.35f
     private const val CENTER_HALF = 2f
-
-    private const val DEFAULT_ACCENT_COLOR = 0xFF4F8DF5.toInt()
-    private const val DEFAULT_BASE_DARK = 0xFF141824.toInt()
-    private const val DEFAULT_DEEP_TINT = 0xFF1E2942.toInt()
-    private const val LIGHT_TEXT_PRIMARY = 0xFFF7F9FC.toInt()
+    private const val DEFAULT_ACCENT_COLOR = 0xFF4C8DF6.toInt()
+    private const val DEFAULT_BASE_DARK = 0xFF10131C.toInt()
+    private const val DEFAULT_DEEP_TINT = 0xFF182235.toInt()
+    private const val LIGHT_TEXT_PRIMARY = 0xFFF7F8FC.toInt()
     private const val DARK_TEXT_PRIMARY = 0xFF11131A.toInt()
 
     data class PosterPalette(
@@ -194,26 +199,55 @@ object HikaruNotificationStyler {
             Color.WHITE,
             BADGE_LIGHT_BLEND,
         )
-        val backdrop = createGradientBackdrop(palette.baseColor, palette.accentColor)
-
-        val styleSpec = RichTemplateStyle(
-            backdrop = backdrop,
-            posterBitmap = posterBitmap,
-            primaryTextColor = primaryTextColor,
-            secondaryTextColor = secondaryTextColor,
-            detailTextColor = detailTextColor,
-            badgeTextColor = badgeTextColor,
+        val collapsedBackdrop = createGradientBackdrop(
+            baseColor = palette.baseColor,
+            accentColor = palette.accentColor,
+            widthPx = COLLAPSED_BACKDROP_WIDTH_PX,
+            heightPx = COLLAPSED_BACKDROP_HEIGHT_PX,
+            cornerRadiusPx = COLLAPSED_BACKDROP_CORNER_RADIUS_PX,
         )
+        val expandedBackdrop = createGradientBackdrop(
+            baseColor = palette.baseColor,
+            accentColor = palette.accentColor,
+            widthPx = EXPANDED_BACKDROP_WIDTH_PX,
+            heightPx = EXPANDED_BACKDROP_HEIGHT_PX,
+            cornerRadiusPx = EXPANDED_BACKDROP_CORNER_RADIUS_PX,
+        )
+        val collapsedPoster = posterBitmap?.let {
+            toCrispRoundedPoster(
+                source = it,
+                targetWidth = COLLAPSED_POSTER_WIDTH_PX,
+                targetHeight = COLLAPSED_POSTER_HEIGHT_PX,
+                cornerRadiusPx = COLLAPSED_POSTER_CORNER_RADIUS_PX,
+            )
+        }
+        val expandedPoster = posterBitmap?.let {
+            toCrispRoundedPoster(
+                source = it,
+                targetWidth = POSTER_TARGET_WIDTH_PX,
+                targetHeight = POSTER_TARGET_HEIGHT_PX,
+                cornerRadiusPx = POSTER_CORNER_RADIUS_PX,
+            )
+        }
+        val collapsedEyebrow = buildCollapsedEyebrow(badgeText, subtitle)
+
         val collapsed = RemoteViews(context.packageName, R.layout.notification_rich_collapsed).apply {
             bindRichViews(
                 content = RichTemplateContent(
                     title = title,
-                    subtitle = subtitle,
+                    subtitle = "",
                     detailText = null,
-                    badgeText = badgeText,
+                    badgeText = collapsedEyebrow,
                     includeDetail = false,
                 ),
-                style = styleSpec,
+                style = RichTemplateStyle(
+                    backdrop = collapsedBackdrop,
+                    posterBitmap = collapsedPoster,
+                    primaryTextColor = primaryTextColor,
+                    secondaryTextColor = secondaryTextColor,
+                    detailTextColor = detailTextColor,
+                    badgeTextColor = badgeTextColor,
+                ),
             )
         }
         val expanded = RemoteViews(context.packageName, R.layout.notification_rich_expanded).apply {
@@ -225,7 +259,14 @@ object HikaruNotificationStyler {
                     badgeText = badgeText,
                     includeDetail = true,
                 ),
-                style = styleSpec,
+                style = RichTemplateStyle(
+                    backdrop = expandedBackdrop,
+                    posterBitmap = expandedPoster,
+                    primaryTextColor = primaryTextColor,
+                    secondaryTextColor = secondaryTextColor,
+                    detailTextColor = detailTextColor,
+                    badgeTextColor = badgeTextColor,
+                ),
             )
         }
 
@@ -233,6 +274,7 @@ object HikaruNotificationStyler {
             .setColor(palette.accentColor)
             .setContentTitle(title)
             .setContentText(subtitle)
+            .setLargeIcon(null as Bitmap?)
             .setCustomContentView(collapsed)
             .setCustomBigContentView(expanded)
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
@@ -240,10 +282,18 @@ object HikaruNotificationStyler {
         if (!subText.isNullOrBlank()) {
             builder.setSubText(subText)
         }
-        if (posterBitmap != null) {
-            builder.setLargeIcon(posterBitmap)
-        }
         return builder
+    }
+
+    internal fun buildCollapsedEyebrow(badgeText: String?, subtitle: String?): String? {
+        val cleanBadge = badgeText?.trim().orEmpty()
+        val cleanSub = subtitle?.trim().orEmpty()
+        return when {
+            cleanBadge.isNotEmpty() && cleanSub.isNotEmpty() -> "$cleanBadge · $cleanSub"
+            cleanBadge.isNotEmpty() -> cleanBadge
+            cleanSub.isNotEmpty() -> cleanSub
+            else -> null
+        }
     }
 
     fun applyAccentStatusStyle(
@@ -290,7 +340,6 @@ object HikaruNotificationStyler {
         setImageViewBitmap(R.id.notif_backdrop, style.backdrop)
         setTextViewText(R.id.notif_title, content.title)
         setTextColor(R.id.notif_title, style.primaryTextColor)
-
         if (content.subtitle.isNotBlank()) {
             setViewVisibility(R.id.notif_subtitle, View.VISIBLE)
             setTextViewText(R.id.notif_subtitle, content.subtitle)
@@ -298,7 +347,6 @@ object HikaruNotificationStyler {
         } else {
             setViewVisibility(R.id.notif_subtitle, View.GONE)
         }
-
         if (!content.badgeText.isNullOrBlank()) {
             setViewVisibility(R.id.notif_badge, View.VISIBLE)
             setTextViewText(R.id.notif_badge, content.badgeText)
@@ -306,7 +354,6 @@ object HikaruNotificationStyler {
         } else {
             setViewVisibility(R.id.notif_badge, View.GONE)
         }
-
         if (content.includeDetail) {
             if (!content.detailText.isNullOrBlank()) {
                 setViewVisibility(R.id.notif_detail, View.VISIBLE)
@@ -316,7 +363,6 @@ object HikaruNotificationStyler {
                 setViewVisibility(R.id.notif_detail, View.GONE)
             }
         }
-
         if (style.posterBitmap != null) {
             setViewVisibility(R.id.notif_poster, View.VISIBLE)
             setImageViewBitmap(R.id.notif_poster, style.posterBitmap)
@@ -328,30 +374,38 @@ object HikaruNotificationStyler {
     private fun createGradientBackdrop(
         @ColorInt baseColor: Int,
         @ColorInt accentColor: Int,
+        widthPx: Int,
+        heightPx: Int,
+        cornerRadiusPx: Float,
     ): Bitmap {
-        val out = Bitmap.createBitmap(BACKDROP_WIDTH_PX, BACKDROP_HEIGHT_PX, Bitmap.Config.ARGB_8888)
+        val out = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         val endColor = ColorUtils.blendARGB(accentColor, baseColor, BACKDROP_SECONDARY_BLEND)
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(
                 0f,
                 0f,
-                BACKDROP_WIDTH_PX.toFloat(),
-                BACKDROP_HEIGHT_PX.toFloat(),
+                widthPx.toFloat(),
+                heightPx.toFloat(),
                 baseColor,
                 endColor,
                 Shader.TileMode.CLAMP,
             )
         }
-        val rect = RectF(0f, 0f, BACKDROP_WIDTH_PX.toFloat(), BACKDROP_HEIGHT_PX.toFloat())
-        canvas.drawRoundRect(rect, BACKDROP_CORNER_RADIUS_PX, BACKDROP_CORNER_RADIUS_PX, fillPaint)
-
+        val fillRect = RectF(0f, 0f, widthPx.toFloat(), heightPx.toFloat())
+        canvas.drawRoundRect(fillRect, cornerRadiusPx, cornerRadiusPx, fillPaint)
+        val strokeRect = RectF(
+            BORDER_INSET_PX,
+            BORDER_INSET_PX,
+            widthPx.toFloat() - BORDER_INSET_PX,
+            heightPx.toFloat() - BORDER_INSET_PX,
+        )
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = STROKE_WIDTH_PX
             color = ColorUtils.setAlphaComponent(accentColor, BORDER_ALPHA)
         }
-        canvas.drawRoundRect(rect, BACKDROP_CORNER_RADIUS_PX, BACKDROP_CORNER_RADIUS_PX, borderPaint)
+        canvas.drawRoundRect(strokeRect, cornerRadiusPx, cornerRadiusPx, borderPaint)
         return out
     }
 }

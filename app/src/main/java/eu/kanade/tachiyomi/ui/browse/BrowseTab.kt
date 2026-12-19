@@ -193,8 +193,8 @@ data object BrowseTab : Tab {
                                 ),
                             )
                         }.toPersistentList(),
-                        content = { contentPadding, _ ->
-                            AnnouncementsTab.Content(contentPadding, announcementsScreenModel)
+                        content = { contentPadding, snackbarHostState ->
+                            AnnouncementsTab.Content(contentPadding, announcementsScreenModel, snackbarHostState)
                         },
                     ),
                 )

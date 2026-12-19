@@ -41,6 +41,13 @@ class AnnouncementsRepository(
         data class Failure(val error: Throwable, val cachedEntries: List<AnnouncementEntry>) : Result
     }
 
+    data class AutoRefreshOutcome(
+        val succeeded: Boolean,
+        val newCount: Int,
+        val confirmedReleaseDateCount: Int,
+        val entries: List<AnnouncementEntry>,
+    )
+
     @Serializable
     data class CompressedFeedEnvelope(
         val fetchedAt: Long,
@@ -81,7 +88,8 @@ class AnnouncementsRepository(
 
     suspend fun getAnnouncements(forceRefresh: Boolean = false): Result = withIOContext {
         ensureFeedLoadedInMemory()
-        val cached = pruneAired(entriesByIdCache.values.toList())
+        val previousById = synchronized(feedLock) { LinkedHashMap(entriesByIdCache) }
+        val cached = pruneAired(previousById.values.toList())
         val requestedScope = preferences.fetchScope().get()
         val scopeExpanded = isScopeExpanded(cachedScopeName, requestedScope)
 
@@ -99,10 +107,13 @@ class AnnouncementsRepository(
                 logcat(LogPriority.WARN, e) { "Incremental auto-refresh failed, falling back to cache" }
             }.getOrNull()
             if (diffResult != null && diffResult.isNotEmpty()) {
-                checkWatchlistForConfirmedDates(diffResult)
+                val newCount = countNewEntries(previousById, diffResult)
+                recordAutoRefreshOutcome(succeeded = true, newCount = newCount)
+                checkWatchlistForConfirmedDates(diffResult, previousById = previousById)
                 scheduleBackgroundEnhancements(diffResult)
                 return@withIOContext Result.Success(diffResult, fromCache = false)
             }
+            recordAutoRefreshOutcome(succeeded = false, newCount = 0)
             if (cached.isNotEmpty()) {
                 return@withIOContext Result.Success(cached, fromCache = true)
             }
@@ -110,39 +121,102 @@ class AnnouncementsRepository(
 
         try {
             val fetched = fetchPrimaryOrFallback(requestedScope)
-            val cleaned = pruneAired(fetched)
-            val byId = LinkedHashMap<Int, AnnouncementEntry>(cleaned.size)
-            val sigs = LinkedHashMap<Int, String>(cleaned.size)
-            cleaned.forEach { entry ->
-                byId[entry.mediaId] = entry
-                sigs[entry.mediaId] = buildString {
-                    append(entry.popularity ?: 0)
-                    append(':')
-                    append(entry.exactReleaseDate ?: 0L)
-                    append(':')
-                    append(entry.episodes ?: 0)
-                    append(':')
-                    append(entry.title.hashCode())
-                }
+            val cleaned = storeFullFeed(fetched, requestedScope)
+            if (!forceRefresh && autoDue) {
+                val newCount = countNewEntries(previousById, cleaned)
+                recordAutoRefreshOutcome(succeeded = true, newCount = newCount)
             }
-            synchronized(feedLock) {
-                entriesByIdCache.clear()
-                entriesByIdCache.putAll(byId)
-                signaturesByIdCache.clear()
-                signaturesByIdCache.putAll(sigs)
-                cachedScopeName = requestedScope.name
-                writeFeedEnvelope(byId, requestedScope, updateTimestamp = true)
-            }
-            pruneRefreshedDetails(byId.keys)
-            checkWatchlistForConfirmedDates(cleaned)
+            checkWatchlistForConfirmedDates(cleaned, previousById = previousById)
             scheduleBackgroundEnhancements(cleaned)
             Result.Success(cleaned, fromCache = false)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (!forceRefresh && autoDue) {
+                recordAutoRefreshOutcome(succeeded = false, newCount = 0)
+            }
             logcat(LogPriority.WARN, e) { "Failed to refresh announcements" }
             Result.Failure(e, cached)
         }
+    }
+
+    suspend fun performBackgroundAutoRefresh(): AutoRefreshOutcome = withIOContext {
+        ensureFeedLoadedInMemory()
+        val previousById = synchronized(feedLock) { LinkedHashMap(entriesByIdCache) }
+        val requestedScope = preferences.fetchScope().get()
+        val scopeExpanded = isScopeExpanded(cachedScopeName, requestedScope)
+
+        try {
+            val refreshed = if (!scopeExpanded && previousById.isNotEmpty()) {
+                performIncrementalAutoRefresh(requestedScope)
+                    ?: storeFullFeed(fetchPrimaryOrFallback(requestedScope), requestedScope)
+            } else {
+                storeFullFeed(fetchPrimaryOrFallback(requestedScope), requestedScope)
+            }
+            val newCount = countNewEntries(previousById, refreshed)
+            val confirmedCount = checkWatchlistForConfirmedDates(refreshed, previousById = previousById)
+            recordAutoRefreshOutcome(succeeded = true, newCount = newCount)
+            scheduleBackgroundEnhancements(refreshed)
+            AutoRefreshOutcome(
+                succeeded = true,
+                newCount = newCount,
+                confirmedReleaseDateCount = confirmedCount,
+                entries = refreshed,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            recordAutoRefreshOutcome(succeeded = false, newCount = 0)
+            logcat(LogPriority.WARN, e) { "Background announcements auto-refresh failed" }
+            AutoRefreshOutcome(
+                succeeded = false,
+                newCount = 0,
+                confirmedReleaseDateCount = 0,
+                entries = emptyList(),
+            )
+        }
+    }
+
+    private fun storeFullFeed(
+        fetched: List<AnnouncementEntry>,
+        requestedScope: AnnouncementFetchScope,
+    ): List<AnnouncementEntry> {
+        val cleaned = pruneAired(fetched)
+        val byId = LinkedHashMap<Int, AnnouncementEntry>(cleaned.size)
+        val sigs = LinkedHashMap<Int, String>(cleaned.size)
+        cleaned.forEach { entry ->
+            byId[entry.mediaId] = entry
+            sigs[entry.mediaId] = buildString {
+                append(entry.popularity ?: 0)
+                append(':')
+                append(entry.exactReleaseDate ?: 0L)
+                append(':')
+                append(entry.episodes ?: 0)
+                append(':')
+                append(entry.title.hashCode())
+            }
+        }
+        synchronized(feedLock) {
+            entriesByIdCache.clear()
+            entriesByIdCache.putAll(byId)
+            signaturesByIdCache.clear()
+            signaturesByIdCache.putAll(sigs)
+            cachedScopeName = requestedScope.name
+            writeFeedEnvelope(byId, requestedScope, updateTimestamp = true)
+        }
+        pruneRefreshedDetails(byId.keys)
+        return cleaned
+    }
+
+    private fun countNewEntries(
+        previousById: Map<Int, AnnouncementEntry>,
+        currentEntries: List<AnnouncementEntry>,
+    ): Int = currentEntries.count { !previousById.containsKey(it.mediaId) }
+
+    private fun recordAutoRefreshOutcome(succeeded: Boolean, newCount: Int) {
+        preferences.lastAutoRefreshAt().set(System.currentTimeMillis())
+        preferences.lastAutoRefreshNewCount().set(newCount)
+        preferences.lastAutoRefreshSucceeded().set(succeeded)
     }
 
     private suspend fun performIncrementalAutoRefresh(scope: AnnouncementFetchScope): List<AnnouncementEntry>? {
@@ -477,6 +551,14 @@ class AnnouncementsRepository(
         synchronized(detailLock) {
             detailsByIdCache[detail.mediaId] = detail
             detailTimestamps[detail.mediaId] = System.currentTimeMillis()
+            val expiryCutoff = System.currentTimeMillis() - DETAIL_RETENTION_DAYS * ONE_DAY_MILLIS
+            val expiredIds = detailTimestamps.entries
+                .filter { it.value < expiryCutoff }
+                .map { it.key }
+            expiredIds.forEach { oldId ->
+                detailsByIdCache.remove(oldId)
+                detailTimestamps.remove(oldId)
+            }
             if (detailsByIdCache.size > MAX_CACHED_DETAILS) {
                 val excess = detailsByIdCache.size - MAX_CACHED_DETAILS
                 detailTimestamps.entries
@@ -563,20 +645,32 @@ class AnnouncementsRepository(
         }
     }
 
-    private fun checkWatchlistForConfirmedDates(entries: List<AnnouncementEntry>) {
+    private fun checkWatchlistForConfirmedDates(
+        entries: List<AnnouncementEntry>,
+        previousById: Map<Int, AnnouncementEntry> = emptyMap(),
+    ): Int {
+        if (!preferences.notifyReleaseDates().get()) return 0
+        val includeAdult = preferences.includeAdult().get()
         val watchedIds = preferences.watchlistMediaIds().get()
-        if (watchedIds.isEmpty()) return
         val alreadyNotified = preferences.notifiedReleaseDateMediaIds().get()
         val newlyConfirmed = entries.filter { entry ->
+            if (entry.exactReleaseDate == null) return@filter false
+            if (!includeAdult && entry.isEffectiveAdult()) return@filter false
             val key = entry.mediaId.toString()
-            key in watchedIds && key !in alreadyNotified && entry.exactReleaseDate != null
-        }
-        if (newlyConfirmed.isEmpty()) return
+            if (key in alreadyNotified) return@filter false
+            val isWatched = key in watchedIds
+            val dateJustConfirmed = previousById.isNotEmpty() &&
+                previousById[entry.mediaId]?.let { it.exactReleaseDate == null } == true
+            val newEntryWithConfirmedDate = previousById.isNotEmpty() && !previousById.containsKey(entry.mediaId)
+            isWatched || dateJustConfirmed || newEntryWithConfirmedDate
+        }.sortedByDescending { it.mediaId.toString() in watchedIds }
+        if (newlyConfirmed.isEmpty()) return 0
 
         preferences.notifiedReleaseDateMediaIds().set(
             alreadyNotified + newlyConfirmed.map { it.mediaId.toString() },
         )
         AnnouncementNotifications.notifyConfirmedReleaseDates(context, newlyConfirmed)
+        return newlyConfirmed.size
     }
 
     companion object {
@@ -589,6 +683,7 @@ class AnnouncementsRepository(
         private const val EXTERNAL_TIMEOUT_MS = 2_500L
         private const val SPOTLIGHT_PREFETCH_COUNT = 8
         private const val ANIZIP_BATCH_COUNT = 25
-        private const val MAX_CACHED_DETAILS = 220
+        private const val MAX_CACHED_DETAILS = 45
+        private const val DETAIL_RETENTION_DAYS = 5L
     }
 }

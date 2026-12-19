@@ -3,6 +3,8 @@ package mihon.feature.announcements
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
@@ -19,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -28,8 +31,13 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
+import coil3.size.Precision
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -295,6 +303,10 @@ internal fun ReleasePill(
 }
 
 @Composable
+private const val ANNOUNCEMENT_CROSSFADE_MS = 120
+private const val MIN_DECODE_PX = 96
+private const val MAX_DECODE_PX = 1080
+
 internal fun AnnouncementCover(
     url: String?,
     contentDescription: String?,
@@ -304,16 +316,50 @@ internal fun AnnouncementCover(
     outlined: Boolean = false,
     borderColor: Color? = null,
 ) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
     val stroke = borderColor ?: if (outlined) MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f) else null
     val base = modifier
         .clip(shape)
         .background(placeholder)
-    AsyncImage(
-        model = url,
-        contentDescription = contentDescription,
-        contentScale = ContentScale.Crop,
-        modifier = if (stroke != null) base.border(1.dp, stroke, shape) else base,
-    )
+    val containerModifier = if (stroke != null) base.border(1.dp, stroke, shape) else base
+
+    BoxWithConstraints(modifier = containerModifier) {
+        val targetWidthPx = remember(maxWidth, density) {
+            if (maxWidth.value.isFinite() && maxWidth.value > 0f) {
+                with(density) { maxWidth.roundToPx() }.coerceIn(MIN_DECODE_PX, MAX_DECODE_PX)
+            } else {
+                0
+            }
+        }
+        val targetHeightPx = remember(maxHeight, density) {
+            if (maxHeight.value.isFinite() && maxHeight.value > 0f) {
+                with(density) { maxHeight.roundToPx() }.coerceIn(MIN_DECODE_PX, MAX_DECODE_PX)
+            } else {
+                0
+            }
+        }
+        val request = remember(context, url, targetWidthPx, targetHeightPx) {
+            url?.let {
+                ImageRequest.Builder(context)
+                    .data(it)
+                    .apply {
+                        if (targetWidthPx > 0 && targetHeightPx > 0) {
+                            size(targetWidthPx, targetHeightPx)
+                        }
+                    }
+                    .precision(Precision.INEXACT)
+                    .crossfade(ANNOUNCEMENT_CROSSFADE_MS)
+                    .build()
+            }
+        }
+        AsyncImage(
+            model = request,
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
 }
 
 @Composable

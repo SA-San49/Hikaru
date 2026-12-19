@@ -9,6 +9,12 @@ class AnnouncementsPreferences(private val preferenceStore: PreferenceStore) {
 
     fun lastFetchedAt() = preferenceStore.getLong("announcements_last_fetched_v4", 0L)
 
+    fun lastAutoRefreshAt() = preferenceStore.getLong("announcements_last_auto_refresh_at", 0L)
+
+    fun lastAutoRefreshNewCount() = preferenceStore.getInt("announcements_last_auto_refresh_new_count", 0)
+
+    fun lastAutoRefreshSucceeded() = preferenceStore.getBoolean("announcements_last_auto_refresh_succeeded", true)
+
     fun categoryFilter() = preferenceStore.getString("announcements_category_filter_v2", "")
 
     fun fetchScope() = preferenceStore.getEnum(
@@ -23,6 +29,9 @@ class AnnouncementsPreferences(private val preferenceStore: PreferenceStore) {
 
     fun notifiedReleaseDateMediaIds() =
         preferenceStore.getStringSet("announcement_notified_release_date_ids", emptySet())
+
+    fun notifyReleaseDates() =
+        preferenceStore.getBoolean("announcements_notify_release_dates", true)
 
     fun seenAppAnnouncementIds() =
         preferenceStore.getStringSet("app_announcement_seen_ids", emptySet())

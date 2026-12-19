@@ -162,6 +162,7 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                         coverUrl = displayCover,
                         placeholder = placeholder,
                         topInset = contentPadding.calculateTopPadding(),
+                        isAdultContent = entry.isEffectiveAdult() || detail.isEffectiveAdult(),
                     )
 
                     if (isEnriching) {
@@ -438,6 +439,7 @@ private fun DetailHeroHeader(
     coverUrl: String?,
     placeholder: Color,
     topInset: Dp,
+    isAdultContent: Boolean = false,
 ) {
     val background = MaterialTheme.colorScheme.background
     val scrim = remember(background) {
@@ -499,7 +501,7 @@ private fun DetailHeroHeader(
                 ) {
                     CategoryPill(category = entry.category)
                     RelationKindPill(relationKind = entry.relationKind)
-                    if (entry.isAdult) {
+                    if (isAdultContent) {
                         Text(
                             text = "18+",
                             style = MaterialTheme.typography.labelSmall,
