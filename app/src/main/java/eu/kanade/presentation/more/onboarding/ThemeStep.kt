@@ -1,6 +1,7 @@
 package eu.kanade.presentation.more.onboarding
 
 import android.app.Activity
+import android.content.res.Configuration
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -11,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
@@ -44,8 +46,20 @@ internal class ThemeStep : OnboardingStep {
         val customColorPref = uiPreferences.colorTheme()
         val customColor by customColorPref.collectAsState()
         val controller = rememberColorPickerController()
+        val configuration = LocalConfiguration.current
+        // In portrait, InfoScreen already wraps its content in a vertically scrolling Column.
+        // Only add verticalScroll here in landscape/wide layouts where InfoScreen's right pane is bounded.
+        val isLandscapeOrWide =
+            configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+                configuration.screenWidthDp >= 600
 
-        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+        Column(
+            modifier = if (isLandscapeOrWide) {
+                Modifier.verticalScroll(rememberScrollState())
+            } else {
+                Modifier
+            },
+        ) {
             AppThemeModePreferenceWidget(
                 value = themeMode,
                 onItemClick = {
