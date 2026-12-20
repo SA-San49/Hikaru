@@ -103,11 +103,6 @@ internal class PermissionStep : OnboardingStep {
             if (windowInfo.isWindowFocused) {
                 refreshPermissions()
                 refreshTick++
-                while (!areAllPermissionsGranted(context)) {
-                    delay(PERMISSION_FOCUS_POLL_INTERVAL_MS)
-                    refreshPermissions()
-                    refreshTick++
-                }
             }
         }
 
@@ -252,7 +247,6 @@ internal class PermissionStep : OnboardingStep {
     }
 }
 
-private const val PERMISSION_FOCUS_POLL_INTERVAL_MS = 1000L
 private const val PERMISSION_RECHECK_SHORT_DELAY_MS = 150L
 private const val PERMISSION_RECHECK_MEDIUM_DELAY_MS = 400L
 private const val PERMISSION_RECHECK_LONG_DELAY_MS = 900L
