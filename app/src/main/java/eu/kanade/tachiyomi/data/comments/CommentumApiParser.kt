@@ -251,7 +251,8 @@ internal object CommentumApiParser {
         val root = json.parseToJsonElement(rawBody).jsonObject
         val userObj = root["user"] as? JsonObject ?: root["profile"] as? JsonObject ?: return base
         val profileRole = (userObj.strField("role") ?: userObj.strField("user_role"))?.let(CommentumRole::fromApi)
-        val mergedRole = if (profileRole != null && profileRole.rank > base.role.rank) {
+        // Only authoritative get_role may grant staff permissions; profile may only match or downgrade.
+        val mergedRole = if (profileRole != null && profileRole.rank < base.role.rank) {
             profileRole
         } else {
             base.role

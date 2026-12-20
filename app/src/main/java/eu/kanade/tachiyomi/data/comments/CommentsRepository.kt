@@ -63,7 +63,13 @@ class CommentsRepository(
     }
 
     val currentIdentity: CommentumIdentity?
-        get() = (_roleState.value as? CommentumRoleState.Verified)?.identity
+        get() {
+            val session = authProvider.activeSession() ?: return null
+            val verified = (_roleState.value as? CommentumRoleState.Verified)?.identity ?: return null
+            return verified.takeIf {
+                it.sessionFingerprint.isNotBlank() && it.sessionFingerprint == session.fingerprint
+            }
+        }
 
     val currentRole: CommentumRole
         get() = currentIdentity?.role ?: CommentumRole.USER
@@ -110,20 +116,9 @@ class CommentsRepository(
         val knownAvatar = existing?.takeIf { sameAccount }?.avatarUrl
         return@withLock runCatching {
             val baseIdentity = executeWithAuthRecovery(session) { api.getRole(session) }
-            val needsAvatarLookup = baseIdentity.avatarUrl.isNullOrBlank() && knownAvatar.isNullOrBlank()
-            val enriched = if (needsAvatarLookup) {
-                val profile = runCatching { api.getProfile(session, baseIdentity) }.getOrNull()
-                if (profile != null) {
-                    baseIdentity.copy(
-                        avatarUrl = profile.avatarUrl ?: baseIdentity.avatarUrl,
-                        username = profile.username.takeIf { it.isNotBlank() } ?: baseIdentity.username,
-                    )
-                } else {
-                    baseIdentity
-                }
-            } else {
-                baseIdentity.copy(avatarUrl = baseIdentity.avatarUrl ?: knownAvatar)
-            }
+            val enriched = baseIdentity.copy(
+                avatarUrl = baseIdentity.avatarUrl ?: knownAvatar,
+            )
             lastVerifiedAtMs = System.currentTimeMillis()
             val verified = CommentumRoleState.Verified(enriched)
             _roleState.value = verified
@@ -182,8 +177,14 @@ class CommentsRepository(
         }
 
     suspend fun deleteComment(commentId: Long, asModerator: Boolean = false) =
-        withVerifiedSession { session, _ ->
-            api.deleteComment(session, commentId, asModerator = asModerator)
+        if (asModerator) {
+            withStaffSession { session, _ ->
+                api.deleteComment(session, commentId, asModerator = true)
+            }
+        } else {
+            withVerifiedSession { session, _ ->
+                api.deleteComment(session, commentId, asModerator = false)
+            }
         }
 
     suspend fun voteComment(commentId: Long, voteType: Int): VoteResult =

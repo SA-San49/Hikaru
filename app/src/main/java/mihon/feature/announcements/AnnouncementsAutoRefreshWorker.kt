@@ -5,6 +5,8 @@ import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -32,6 +34,10 @@ class AnnouncementsAutoRefreshWorker(
             }
             val repository = AnnouncementsRepository(context = applicationContext)
             val outcome = repository.performBackgroundAutoRefresh()
+            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleAnnouncementsRefresh(
+                applicationContext,
+                forceFromNow = outcome.succeeded,
+            )
             if (outcome.succeeded || runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.success() else Result.retry()
         } catch (e: CancellationException) {
             throw e
@@ -77,6 +83,10 @@ class AnnouncementsAutoRefreshWorker(
             }
             WorkManager.getInstance(context)
                 .enqueueUniquePeriodicWork(WORK_NAME, policy, request)
+            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleAnnouncementsRefresh(
+                context,
+                forceFromNow = replaceExisting,
+            )
         }
 
         fun ensureScheduled(context: Context) {
@@ -88,8 +98,29 @@ class AnnouncementsAutoRefreshWorker(
             )
         }
 
+        fun enqueueImmediate(context: Context) {
+            val request = OneTimeWorkRequestBuilder<AnnouncementsAutoRefreshWorker>()
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build(),
+                )
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    WorkRequest.MIN_BACKOFF_MILLIS,
+                    TimeUnit.MILLISECONDS,
+                )
+                .build()
+            WorkManager.getInstance(context)
+                .enqueueUniqueWork(ONE_TIME_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+        }
+
+        private const val ONE_TIME_WORK_NAME = "AnnouncementsAutoRefreshImmediate"
+
         fun cancel(context: Context) {
-            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+            val wm = WorkManager.getInstance(context)
+            wm.cancelUniqueWork(WORK_NAME)
+            wm.cancelUniqueWork(ONE_TIME_WORK_NAME)
         }
     }
 }

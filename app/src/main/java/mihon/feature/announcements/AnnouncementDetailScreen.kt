@@ -52,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -116,6 +117,11 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
         var selectedCredits by remember { mutableStateOf<Pair<List<Credit>, Int>?>(null) }
         var showTrackerDialog by remember { mutableStateOf(false) }
 
+        DisposableEffect(entry.mediaId) {
+            onDispose {
+                repository.evictDetailFromMemory(entry.mediaId)
+            }
+        }
         LaunchedEffect(entry.mediaId) {
             if (entry.mediaId <= 0) {
                 isEnriching = false
@@ -190,8 +196,10 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                                 if (loggedInTrackers.isNotEmpty()) {
                                     showTrackerDialog = true
                                 } else {
+                                    val nowWatchlisted = !isWatchlisted
                                     repository.toggleWatchlist(entry.mediaId)
-                                    isWatchlisted = !isWatchlisted
+                                    if (nowWatchlisted) repository.pinEntryToPersistentCache(entry)
+                                    isWatchlisted = nowWatchlisted
                                 }
                             },
                             modifier = Modifier.padding(top = 12.dp),
@@ -398,6 +406,7 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                     if (repository.isWatchlisted(entry.mediaId) != enabled) {
                         repository.toggleWatchlist(entry.mediaId)
                     }
+                    if (enabled) repository.pinEntryToPersistentCache(entry)
                     isWatchlisted = repository.isWatchlisted(entry.mediaId)
                 },
                 onDismiss = { showTrackerDialog = false },

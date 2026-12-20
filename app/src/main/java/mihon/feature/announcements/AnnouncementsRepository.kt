@@ -48,6 +48,12 @@ class AnnouncementsRepository(
         val entries: List<AnnouncementEntry>,
     )
 
+    data class LoadMoreOutcome(
+        val newEntries: List<AnnouncementEntry>,
+        val hasNextPage: Boolean,
+        val page: Int,
+    )
+
     @Serializable
     data class CompressedFeedEnvelope(
         val fetchedAt: Long,
@@ -57,24 +63,23 @@ class AnnouncementsRepository(
     )
 
     @Serializable
-    data class CompressedDetailEnvelope(
+    data class CompressedNotesEnvelope(
         val updatedAt: Long,
-        val details: List<AnnouncementDetail>,
+        val notes: List<AnnouncementNote>,
     )
 
     private val feedLock = Any()
-    private val detailLock = Any()
+    private val notesLock = Any()
 
     @Volatile
     private var feedMemoryLoaded = false
 
     @Volatile
-    private var detailMemoryLoaded = false
+    private var notesMemoryLoaded = false
 
     private val entriesByIdCache = ConcurrentHashMap<Int, AnnouncementEntry>()
     private val signaturesByIdCache = ConcurrentHashMap<Int, String>()
-    private val detailsByIdCache = ConcurrentHashMap<Int, AnnouncementDetail>()
-    private val detailTimestamps = ConcurrentHashMap<Int, Long>()
+    private val notesByIdCache = ConcurrentHashMap<Int, AnnouncementNote>()
 
     @Volatile
     private var cachedScopeName: String = ""
@@ -88,15 +93,18 @@ class AnnouncementsRepository(
 
     suspend fun getAnnouncements(forceRefresh: Boolean = false): Result = withIOContext {
         ensureFeedLoadedInMemory()
+        ensureNotesLoadedInMemory()
+        purgeExpiredTempCaches()
+
         val previousById = synchronized(feedLock) { LinkedHashMap(entriesByIdCache) }
-        val cached = pruneAired(previousById.values.toList())
+        val cached = sortCoreDisplay(pruneAired(previousById.values.toList()))
         val requestedScope = preferences.fetchScope().get()
         val scopeExpanded = isScopeExpanded(cachedScopeName, requestedScope)
-
         val autoDue = isAutoRefreshDue()
+
         if (!forceRefresh && !scopeExpanded && !autoDue && cached.isNotEmpty()) {
-            scheduleBackgroundEnhancements(cached)
-            return@withIOContext Result.Success(cached, fromCache = true)
+            enrichTitlesInBackground(cached)
+            return@withIOContext Result.Success(mergeWithActiveOverflow(cached), fromCache = true)
         }
 
         if (!forceRefresh && !scopeExpanded && autoDue && cached.isNotEmpty()) {
@@ -110,25 +118,25 @@ class AnnouncementsRepository(
                 val newCount = countNewEntries(previousById, diffResult)
                 recordAutoRefreshOutcome(succeeded = true, newCount = newCount)
                 checkWatchlistForConfirmedDates(diffResult, previousById = previousById)
-                scheduleBackgroundEnhancements(diffResult)
-                return@withIOContext Result.Success(diffResult, fromCache = false)
+                enrichTitlesInBackground(diffResult)
+                return@withIOContext Result.Success(mergeWithActiveOverflow(diffResult), fromCache = false)
             }
             recordAutoRefreshOutcome(succeeded = false, newCount = 0)
             if (cached.isNotEmpty()) {
-                return@withIOContext Result.Success(cached, fromCache = true)
+                return@withIOContext Result.Success(mergeWithActiveOverflow(cached), fromCache = true)
             }
         }
 
         try {
             val fetched = fetchPrimaryOrFallback(requestedScope)
-            val cleaned = storeFullFeed(fetched, requestedScope)
+            val cleaned = storeCoreAndRecordNotes(fetched, requestedScope)
             if (!forceRefresh && autoDue) {
                 val newCount = countNewEntries(previousById, cleaned)
                 recordAutoRefreshOutcome(succeeded = true, newCount = newCount)
             }
             checkWatchlistForConfirmedDates(cleaned, previousById = previousById)
-            scheduleBackgroundEnhancements(cleaned)
-            Result.Success(cleaned, fromCache = false)
+            enrichTitlesInBackground(cleaned)
+            Result.Success(mergeWithActiveOverflow(cleaned), fromCache = false)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -136,27 +144,93 @@ class AnnouncementsRepository(
                 recordAutoRefreshOutcome(succeeded = false, newCount = 0)
             }
             logcat(LogPriority.WARN, e) { "Failed to refresh announcements" }
-            Result.Failure(e, cached)
+            Result.Failure(e, mergeWithActiveOverflow(cached))
+        }
+    }
+
+    /**
+     * Fetches the next page of NOT_YET_RELEASED titles beyond the 300/50 persistent core so
+     * scrolling never stops prematurely. Overflow titles stay strictly in a 5-minute in-memory
+     * temporary cache (never bloating persistent disk cache), while tiny index notes are recorded
+     * in `notes.json.gz` for future auto-refresh, release alerts, sequel/format metadata, and sorting.
+     */
+    suspend fun loadMorePage(
+        page: Int,
+        includeAdult: Boolean,
+    ): LoadMoreOutcome = withIOContext {
+        ensureFeedLoadedInMemory()
+        ensureNotesLoadedInMemory()
+        purgeExpiredTempCaches()
+        val scope = preferences.fetchScope().get()
+        val mainPage = api.fetchUpcomingPage(page = page, isAdult = false, scope = scope)
+        val adultPage = if (includeAdult && page <= MAX_ADULT_EXTRA_PAGES) {
+            runCatching {
+                api.fetchUpcomingPage(page = page, isAdult = true, scope = scope)
+            }.getOrNull()
+        } else {
+            null
+        }
+        val combined = pruneAired(mainPage.entries + adultPage?.entries.orEmpty())
+        val now = System.currentTimeMillis()
+        val newlyShown = mutableListOf<AnnouncementEntry>()
+        val pinnedIds = preferences.watchlistMediaIds().get()
+
+        synchronized(notesLock) {
+            combined.forEach { entry ->
+                recordNoteLocked(entry, now, isPinned = entry.mediaId.toString() in pinnedIds)
+                if (!entriesByIdCache.containsKey(entry.mediaId)) {
+                    tempOverflowById[entry.mediaId] = entry
+                    tempOverflowTimestamps[entry.mediaId] = now
+                    newlyShown += entry
+                }
+            }
+            pruneAiredNotesLocked(now)
+            writeNotesEnvelopeLocked()
+        }
+
+        LoadMoreOutcome(
+            newEntries = combined,
+            hasNextPage = mainPage.hasNextPage || (adultPage?.hasNextPage == true),
+            page = page,
+        )
+    }
+
+    /**
+     * Promotes a title (even one from temporary overflow beyond 300/50) into the persistent
+     * cache whenever the user adds it to a tracker or enables release-date notification.
+     */
+    fun pinEntryToPersistentCache(entry: AnnouncementEntry) {
+        ensureFeedLoadedInMemory()
+        ensureNotesLoadedInMemory()
+        val now = System.currentTimeMillis()
+        synchronized(feedLock) {
+            entriesByIdCache[entry.mediaId] = entry
+            signaturesByIdCache[entry.mediaId] = entrySignature(entry)
+            writeFeedEnvelope(entriesByIdCache, preferences.fetchScope().get(), updateTimestamp = false)
+        }
+        synchronized(notesLock) {
+            recordNoteLocked(entry, now, isPinned = true)
+            writeNotesEnvelopeLocked()
         }
     }
 
     suspend fun performBackgroundAutoRefresh(): AutoRefreshOutcome = withIOContext {
         ensureFeedLoadedInMemory()
+        ensureNotesLoadedInMemory()
         val previousById = synchronized(feedLock) { LinkedHashMap(entriesByIdCache) }
         val requestedScope = preferences.fetchScope().get()
         val scopeExpanded = isScopeExpanded(cachedScopeName, requestedScope)
-
         try {
             val refreshed = if (!scopeExpanded && previousById.isNotEmpty()) {
                 performIncrementalAutoRefresh(requestedScope)
-                    ?: storeFullFeed(fetchPrimaryOrFallback(requestedScope), requestedScope)
+                    ?: storeCoreAndRecordNotes(fetchPrimaryOrFallback(requestedScope), requestedScope)
             } else {
-                storeFullFeed(fetchPrimaryOrFallback(requestedScope), requestedScope)
+                storeCoreAndRecordNotes(fetchPrimaryOrFallback(requestedScope), requestedScope)
             }
             val newCount = countNewEntries(previousById, refreshed)
             val confirmedCount = checkWatchlistForConfirmedDates(refreshed, previousById = previousById)
             recordAutoRefreshOutcome(succeeded = true, newCount = newCount)
-            scheduleBackgroundEnhancements(refreshed)
+            enrichTitlesInBackground(refreshed)
             AutoRefreshOutcome(
                 succeeded = true,
                 newCount = newCount,
@@ -177,24 +251,29 @@ class AnnouncementsRepository(
         }
     }
 
-    private fun storeFullFeed(
+    private fun storeCoreAndRecordNotes(
         fetched: List<AnnouncementEntry>,
         requestedScope: AnnouncementFetchScope,
     ): List<AnnouncementEntry> {
+        val now = System.currentTimeMillis()
         val cleaned = pruneAired(fetched)
-        val byId = LinkedHashMap<Int, AnnouncementEntry>(cleaned.size)
-        val sigs = LinkedHashMap<Int, String>(cleaned.size)
-        cleaned.forEach { entry ->
-            byId[entry.mediaId] = entry
-            sigs[entry.mediaId] = buildString {
-                append(entry.popularity ?: 0)
-                append(':')
-                append(entry.exactReleaseDate ?: 0L)
-                append(':')
-                append(entry.episodes ?: 0)
-                append(':')
-                append(entry.title.hashCode())
+        val pinnedIds = preferences.watchlistMediaIds().get()
+
+        // Record compact notes for ALL seen titles (even those evicted from the 300/50 core).
+        synchronized(notesLock) {
+            cleaned.forEach { entry ->
+                recordNoteLocked(entry, now, isPinned = entry.mediaId.toString() in pinnedIds)
             }
+            pruneAiredNotesLocked(now)
+            writeNotesEnvelopeLocked()
+        }
+
+        val (core, overflow) = selectCoreAndOverflow(cleaned, pinnedIds)
+        val byId = LinkedHashMap<Int, AnnouncementEntry>(core.size)
+        val sigs = LinkedHashMap<Int, String>(core.size)
+        core.forEach { entry ->
+            byId[entry.mediaId] = entry
+            sigs[entry.mediaId] = entrySignature(entry)
         }
         synchronized(feedLock) {
             entriesByIdCache.clear()
@@ -204,9 +283,50 @@ class AnnouncementsRepository(
             cachedScopeName = requestedScope.name
             writeFeedEnvelope(byId, requestedScope, updateTimestamp = true)
         }
-        pruneRefreshedDetails(byId.keys)
-        return cleaned
+        // Any non-core titles fetched in this session expire after 5 minutes in temp memory.
+        overflow.forEach { entry ->
+            tempOverflowById[entry.mediaId] = entry
+            tempOverflowTimestamps[entry.mediaId] = now
+        }
+        return core
     }
+
+    /**
+     * Selects up to 300 mainstream (non-18+) and 50 adult (18+) entries prioritizing confirmed
+     * release dates airing soonest-to-latest, then unconfirmed by popularity. Pinned titles
+     * (tracker or release-date alert enabled) are ALWAYS preserved even when 300/50 are full.
+     */
+    private fun selectCoreAndOverflow(
+        entries: List<AnnouncementEntry>,
+        pinnedIds: Set<String>,
+    ): Pair<List<AnnouncementEntry>, List<AnnouncementEntry>> {
+        val comparator = compareBy<AnnouncementEntry> { it.exactReleaseDate == null }
+            .thenBy { it.exactReleaseDate ?: Long.MAX_VALUE }
+            .thenByDescending { it.popularity ?: -1 }
+            .thenBy { it.mediaId }
+
+        val pinnedEntries = entries.filter { it.mediaId.toString() in pinnedIds }
+        val nonPinned = entries.filter { it.mediaId.toString() !in pinnedIds }
+
+        val sfwSorted = nonPinned.filter { !it.isEffectiveAdult() }.sortedWith(comparator)
+        val adultSorted = nonPinned.filter { it.isEffectiveAdult() }.sortedWith(comparator)
+
+        val coreSfw = sfwSorted.take(MAIN_FEED_LIMIT)
+        val coreAdult = adultSorted.take(ADULT_FEED_LIMIT)
+        val overflow = sfwSorted.drop(MAIN_FEED_LIMIT) + adultSorted.drop(ADULT_FEED_LIMIT)
+
+        val coreById = LinkedHashMap<Int, AnnouncementEntry>(coreSfw.size + coreAdult.size + pinnedEntries.size)
+        (coreSfw + coreAdult + pinnedEntries).forEach { coreById[it.mediaId] = it }
+        return sortCoreDisplay(coreById.values.toList()) to overflow
+    }
+
+    private fun sortCoreDisplay(entries: List<AnnouncementEntry>): List<AnnouncementEntry> =
+        entries.sortedWith(
+            compareBy<AnnouncementEntry> { it.exactReleaseDate == null }
+                .thenBy { it.exactReleaseDate ?: Long.MAX_VALUE }
+                .thenByDescending { it.popularity ?: -1 }
+                .thenBy { it.title.lowercase() },
+        )
 
     private fun countNewEntries(
         previousById: Map<Int, AnnouncementEntry>,
@@ -219,53 +339,105 @@ class AnnouncementsRepository(
         preferences.lastAutoRefreshSucceeded().set(succeeded)
     }
 
+    /**
+     * Smart auto-refresh:
+     * - Skips re-fetching already-confirmed entries in the 300/50 core.
+     * - Re-checks ONLY unconfirmed IDs (core + pinned + lightweight notes beyond 300/50!).
+     * - Probes top digests for brand-new NOT_YET_RELEASED announcements.
+     * - Notifies if any unconfirmed title (even beyond 300/50) gains a confirmed release date.
+     */
     private suspend fun performIncrementalAutoRefresh(scope: AnnouncementFetchScope): List<AnnouncementEntry>? {
-        val digests = api.fetchUpcomingDigests(scope)
-        if (digests.isEmpty()) return null
+        ensureNotesLoadedInMemory()
+        val now = System.currentTimeMillis()
+        val previousNotes = synchronized(notesLock) { HashMap(notesByIdCache) }
+        val pinnedIds = preferences.watchlistMediaIds().get()
 
-        val targetIds = LinkedHashSet<Int>(digests.size)
-        val idsToFetch = mutableListOf<Int>()
-        val newSigs = LinkedHashMap<Int, String>(digests.size)
+        // 1. Gather unconfirmed IDs from core + notes (capped per pass so we stay gentle on AniList).
+        val unconfirmedIds = LinkedHashSet<Int>()
+        entriesByIdCache.values.forEach { entry ->
+            if (entry.exactReleaseDate == null) unconfirmedIds += entry.mediaId
+        }
+        previousNotes.values.forEach { note ->
+            if (!note.c && unconfirmedIds.size < MAX_UNCONFIRMED_CHECK_PER_REFRESH) {
+                unconfirmedIds += note.id
+            }
+        }
 
+        // 2. Also fetch fresh top digests to catch newly announced shows.
+        val digests = runCatching { api.fetchUpcomingDigests(scope) }.getOrDefault(emptyList())
+        val idsToFetch = LinkedHashSet<Int>(unconfirmedIds)
+        val newSigs = LinkedHashMap<Int, String>(signaturesByIdCache)
         for (digest in digests) {
-            targetIds += digest.id
             val sig = digest.signature()
-            newSigs[digest.id] = sig
-            val hasEntry = entriesByIdCache.containsKey(digest.id)
             val prevSig = signaturesByIdCache[digest.id]
-            if (!hasEntry || prevSig != sig) {
+            val prevNote = previousNotes[digest.id]
+            newSigs[digest.id] = sig
+            val isNew = !entriesByIdCache.containsKey(digest.id) && prevNote == null
+            val unconfirmedChanged = prevNote != null && !prevNote.c && prevSig != sig
+            if (isNew || unconfirmedChanged) {
                 idsToFetch += digest.id
             }
         }
 
-        val fetchedMissing = if (idsToFetch.isNotEmpty()) {
-            api.fetchMediaByIds(idsToFetch)
+        if (idsToFetch.isEmpty() && digests.isEmpty()) return null
+
+        val fetchedUpdates = if (idsToFetch.isNotEmpty()) {
+            api.fetchMediaByIds(idsToFetch.take(MAX_UNCONFIRMED_CHECK_PER_REFRESH))
         } else {
             emptyList()
         }
 
-        val updatedMap = LinkedHashMap<Int, AnnouncementEntry>(targetIds.size)
-        for (id in targetIds) {
-            entriesByIdCache[id]?.let { updatedMap[id] = it }
-        }
-        fetchedMissing.forEach { entry ->
-            updatedMap[entry.mediaId] = entry
+        // Detect newly confirmed dates even for titles BEYOND the 300/50 core (using notes!).
+        val newlyConfirmedFromNotes = mutableListOf<AnnouncementEntry>()
+        val alreadyNotified = preferences.notifiedReleaseDateMediaIds().get()
+        val includeAdult = preferences.includeAdult().get()
+        fetchedUpdates.forEach { entry ->
+            val oldNote = previousNotes[entry.mediaId]
+            val becameConfirmed = entry.exactReleaseDate != null && (oldNote == null || !oldNote.c)
+            if (becameConfirmed && (includeAdult || !entry.isEffectiveAdult()) && entry.mediaId.toString() !in alreadyNotified) {
+                val isWatched = entry.mediaId.toString() in pinnedIds
+                if (isWatched || (oldNote != null && !oldNote.c)) {
+                    newlyConfirmedFromNotes += entry
+                }
+            }
         }
 
-        val cleanedList = pruneAired(updatedMap.values.toList())
-        val cleanedMap = LinkedHashMap<Int, AnnouncementEntry>(cleanedList.size)
-        cleanedList.forEach { cleanedMap[it.mediaId] = it }
+        // Merge updated entries with existing core (plus any pinned) and re-apply 300/50 confirmed-first cap.
+        val mergedById = LinkedHashMap<Int, AnnouncementEntry>(entriesByIdCache.size + fetchedUpdates.size)
+        entriesByIdCache.values.forEach { mergedById[it.mediaId] = it }
+        fetchedUpdates.forEach { mergedById[it.mediaId] = it }
+        val cleanedAll = pruneAired(mergedById.values.toList())
 
+        synchronized(notesLock) {
+            cleanedAll.forEach { entry ->
+                recordNoteLocked(entry, now, isPinned = entry.mediaId.toString() in pinnedIds)
+            }
+            pruneAiredNotesLocked(now)
+            writeNotesEnvelopeLocked()
+        }
+
+        val (core, _) = selectCoreAndOverflow(cleanedAll, pinnedIds)
+        val coreMap = LinkedHashMap<Int, AnnouncementEntry>(core.size)
+        core.forEach {
+            coreMap[it.mediaId] = it
+            newSigs[it.mediaId] = entrySignature(it)
+        }
         synchronized(feedLock) {
             entriesByIdCache.clear()
-            entriesByIdCache.putAll(cleanedMap)
+            entriesByIdCache.putAll(coreMap)
             signaturesByIdCache.clear()
             signaturesByIdCache.putAll(newSigs)
             cachedScopeName = scope.name
-            writeFeedEnvelope(cleanedMap, scope, updateTimestamp = true)
+            writeFeedEnvelope(coreMap, scope, updateTimestamp = true)
         }
-        pruneRefreshedDetails(cleanedMap.keys)
-        return cleanedList
+
+        if (newlyConfirmedFromNotes.isNotEmpty() && preferences.notifyReleaseDates().get()) {
+            preferences.notifiedReleaseDateMediaIds().set(
+                alreadyNotified + newlyConfirmedFromNotes.map { it.mediaId.toString() },
+            )
+            AnnouncementNotifications.notifyConfirmedReleaseDates(context, newlyConfirmedFromNotes)
+        }
+        return core
     }
 
     private suspend fun fetchPrimaryOrFallback(scope: AnnouncementFetchScope): List<AnnouncementEntry> {
@@ -291,15 +463,18 @@ class AnnouncementsRepository(
         )
     }
 
+    /**
+     * Loads full rich detail for an opened anime strictly into a 5-minute in-memory temporary
+     * cache (never written to disk). Evicted immediately when leaving the detail screen or
+     * when the app goes to background.
+     */
     fun observeMediaDetail(entry: AnnouncementEntry): Flow<AnnouncementDetail> = flow {
         if (entry.mediaId <= 0) {
             emit(entry.toInitialDetail())
             return@flow
         }
-        ensureDetailLoadedInMemory()
-        val cached = getCachedDetail(entry.mediaId)
+        val cached = getTempDetail(entry.mediaId)
         emit(cached ?: entry.toInitialDetail())
-
         coroutineScope {
             val detailDeferred = async {
                 runCatching { api.fetchMediaDetailCore(entry.mediaId) }
@@ -328,7 +503,6 @@ class AnnouncementsRepository(
                     emptyList()
                 }
             }
-
             val coreDetail = detailDeferred.await()
             var latest = coreDetail ?: cached ?: entry.toInitialDetail()
             if (jikanDeferred.isCompleted) {
@@ -344,7 +518,7 @@ class AnnouncementsRepository(
                     updateCachedEntryTitle(entry.mediaId, enTitle)
                 }
             }
-            saveDetail(latest)
+            putTempDetail(latest)
             emit(latest)
 
             val remainingJikan = runCatching { jikanDeferred.await() }.getOrDefault(emptyList())
@@ -364,7 +538,7 @@ class AnnouncementsRepository(
                 changed = true
             }
             if (changed) {
-                saveDetail(enriched)
+                putTempDetail(enriched)
                 emit(enriched)
             }
         }
@@ -375,66 +549,57 @@ class AnnouncementsRepository(
         forceRefresh: Boolean = false,
     ): AnnouncementDetail? = withIOContext {
         if (mediaId <= 0) return@withIOContext null
-        ensureDetailLoadedInMemory()
         if (!forceRefresh) {
-            getCachedDetail(mediaId)?.let { return@withIOContext it }
+            getTempDetail(mediaId)?.let { return@withIOContext it }
         }
         val fetched = runCatching { api.fetchMediaDetailCore(mediaId) }.getOrNull()
         if (fetched != null) {
-            saveDetail(fetched)
+            putTempDetail(fetched)
         }
         fetched
     }
 
+    /** Immediately removes rich metadata for [mediaId] from temporary memory when leaving the page. */
+    fun evictDetailFromMemory(mediaId: Int) {
+        tempDetailsById.remove(mediaId)
+        tempDetailTimestamps.remove(mediaId)
+    }
+
     fun getCached(): List<AnnouncementEntry>? {
         ensureFeedLoadedInMemory()
+        purgeExpiredTempCaches()
         if (entriesByIdCache.isEmpty()) return null
-        return pruneAired(entriesByIdCache.values.toList())
+        return mergeWithActiveOverflow(sortCoreDisplay(pruneAired(entriesByIdCache.values.toList())))
     }
 
     fun findCached(mediaId: Int): AnnouncementEntry? {
         ensureFeedLoadedInMemory()
-        return entriesByIdCache[mediaId]
+        purgeExpiredTempCaches()
+        return entriesByIdCache[mediaId] ?: tempOverflowById[mediaId]
     }
 
     fun toggleWatchlist(mediaId: Int) {
         val key = mediaId.toString()
         val current = preferences.watchlistMediaIds().get()
-        preferences.watchlistMediaIds().set(if (key in current) current - key else current + key)
+        val adding = key !in current
+        preferences.watchlistMediaIds().set(if (adding) current + key else current - key)
+        if (adding) {
+            findCached(mediaId)?.let { pinEntryToPersistentCache(it) }
+        }
     }
 
     fun isWatchlisted(mediaId: Int): Boolean =
         mediaId.toString() in preferences.watchlistMediaIds().get()
 
-    private fun scheduleBackgroundEnhancements(entries: List<AnnouncementEntry>) {
-        if (entries.isEmpty()) return
-        backgroundScope.launch {
-            runCatching { prefetchSpotlightDetails(entries) }
-            runCatching { enrichMissingEnglishTitles(entries) }
-        }
+    fun totalKnownNotesCount(): Int {
+        ensureNotesLoadedInMemory()
+        return notesByIdCache.size
     }
 
-    private suspend fun prefetchSpotlightDetails(entries: List<AnnouncementEntry>) {
-        ensureDetailLoadedInMemory()
-        val now = System.currentTimeMillis()
-        val spotlightIds = entries
-            .asSequence()
-            .filter { it.exactReleaseDate != null && it.exactReleaseDate >= now - ONE_DAY_MILLIS }
-            .sortedBy { it.exactReleaseDate }
-            .map { it.mediaId }
-            .filter { it > 0 && detailsByIdCache[it] == null }
-            .take(SPOTLIGHT_PREFETCH_COUNT)
-            .toList()
-        if (spotlightIds.isEmpty()) return
-        val fetched = runCatching { api.fetchMediaDetailsBatch(spotlightIds) }.getOrElse { emptyList() }
-        if (fetched.isEmpty()) return
-        synchronized(detailLock) {
-            val timestamp = System.currentTimeMillis()
-            fetched.forEach { detail ->
-                detailsByIdCache[detail.mediaId] = detail
-                detailTimestamps[detail.mediaId] = timestamp
-            }
-            writeDetailEnvelopeLocked()
+    private fun enrichTitlesInBackground(entries: List<AnnouncementEntry>) {
+        if (entries.isEmpty()) return
+        backgroundScope.launch {
+            runCatching { enrichMissingEnglishTitles(entries) }
         }
     }
 
@@ -451,8 +616,10 @@ class AnnouncementsRepository(
             val enTitle = api.resolveAniZipEnglishTitle(item.mediaId)
             if (!enTitle.isNullOrBlank()) {
                 val updatedEntry = applyEnglishTitleToEntry(item, enTitle)
-                entriesByIdCache[item.mediaId] = updatedEntry
-                anyUpdated = true
+                if (entriesByIdCache.containsKey(item.mediaId)) {
+                    entriesByIdCache[item.mediaId] = updatedEntry
+                    anyUpdated = true
+                }
             }
         }
         if (anyUpdated) {
@@ -496,13 +663,29 @@ class AnnouncementsRepository(
         )
     }
 
+    private fun mergeWithActiveOverflow(core: List<AnnouncementEntry>): List<AnnouncementEntry> {
+        if (tempOverflowById.isEmpty()) return core
+        val merged = LinkedHashMap<Int, AnnouncementEntry>(core.size + tempOverflowById.size)
+        core.forEach { merged[it.mediaId] = it }
+        tempOverflowById.values.forEach { entry ->
+            merged.putIfAbsent(entry.mediaId, entry)
+        }
+        return pruneAired(merged.values.toList())
+    }
+
     private fun ensureFeedLoadedInMemory() {
         if (feedMemoryLoaded) return
         synchronized(feedLock) {
             if (feedMemoryLoaded) return
+            // Remove any legacy persisted rich-detail file from older builds.
+            val legacyDetails = File(cacheDir(), LEGACY_DETAIL_CACHE_FILE)
+            if (legacyDetails.exists()) {
+                runCatching { legacyDetails.delete() }
+            }
             val envelope = readFeedEnvelope()
             if (envelope != null) {
-                envelope.entries.forEach { entriesByIdCache[it.mediaId] = it }
+                val pruned = pruneAired(envelope.entries)
+                pruned.forEach { entriesByIdCache[it.mediaId] = it }
                 signaturesByIdCache.putAll(envelope.signaturesById)
                 cachedScopeName = envelope.scopeName
             } else {
@@ -515,8 +698,9 @@ class AnnouncementsRepository(
                         )
                     }.getOrNull()
                     if (!decoded.isNullOrEmpty()) {
-                        val map = LinkedHashMap<Int, AnnouncementEntry>(decoded.size)
-                        decoded.forEach { map[it.mediaId] = it }
+                        val (core, _) = selectCoreAndOverflow(pruneAired(decoded), preferences.watchlistMediaIds().get())
+                        val map = LinkedHashMap<Int, AnnouncementEntry>(core.size)
+                        core.forEach { map[it.mediaId] = it }
                         entriesByIdCache.putAll(map)
                         writeFeedEnvelope(map, AnnouncementFetchScope.AUTO, updateTimestamp = false)
                     }
@@ -527,68 +711,55 @@ class AnnouncementsRepository(
         }
     }
 
-    private fun ensureDetailLoadedInMemory() {
-        if (detailMemoryLoaded) return
-        synchronized(detailLock) {
-            if (detailMemoryLoaded) return
-            val file = File(cacheDir(), DETAIL_CACHE_FILE)
-            val envelope = CompressedJsonCache.readGzip(file, CompressedDetailEnvelope.serializer())
+    private fun ensureNotesLoadedInMemory() {
+        if (notesMemoryLoaded) return
+        synchronized(notesLock) {
+            if (notesMemoryLoaded) return
+            val file = File(cacheDir(), NOTES_CACHE_FILE)
+            val envelope = CompressedJsonCache.readGzip(file, CompressedNotesEnvelope.serializer())
             if (envelope != null) {
-                envelope.details.forEach { detail ->
-                    detailsByIdCache[detail.mediaId] = detail
-                    detailTimestamps[detail.mediaId] = envelope.updatedAt
-                }
-            }
-            detailMemoryLoaded = true
-        }
-    }
-
-    private fun getCachedDetail(mediaId: Int): AnnouncementDetail? {
-        ensureDetailLoadedInMemory()
-        val detail = detailsByIdCache[mediaId] ?: return null
-        val savedAt = detailTimestamps[mediaId] ?: 0L
-        if (System.currentTimeMillis() - savedAt > DETAIL_TTL_MS) return null
-        return detail
-    }
-
-    private fun saveDetail(detail: AnnouncementDetail) {
-        ensureDetailLoadedInMemory()
-        synchronized(detailLock) {
-            detailsByIdCache[detail.mediaId] = detail
-            detailTimestamps[detail.mediaId] = System.currentTimeMillis()
-            val expiryCutoff = System.currentTimeMillis() - DETAIL_RETENTION_DAYS * ONE_DAY_MILLIS
-            val expiredIds = detailTimestamps.entries
-                .filter { it.value < expiryCutoff }
-                .map { it.key }
-            expiredIds.forEach { oldId ->
-                detailsByIdCache.remove(oldId)
-                detailTimestamps.remove(oldId)
-            }
-            if (detailsByIdCache.size > MAX_CACHED_DETAILS) {
-                val excess = detailsByIdCache.size - MAX_CACHED_DETAILS
-                detailTimestamps.entries
-                    .sortedBy { it.value }
-                    .take(excess)
-                    .forEach { (oldId, _) ->
-                        detailsByIdCache.remove(oldId)
-                        detailTimestamps.remove(oldId)
+                val cutoff = System.currentTimeMillis() - GRACE_AFTER_AIRING_MILLIS
+                envelope.notes.forEach { note ->
+                    if (note.a == null || note.a >= cutoff) {
+                        notesByIdCache[note.id] = note
                     }
+                }
             }
-            writeDetailEnvelopeLocked()
+            notesMemoryLoaded = true
         }
     }
 
-    private fun pruneRefreshedDetails(activeIds: Set<Int>) {
-        ensureDetailLoadedInMemory()
-        synchronized(detailLock) {
-            val staleKeys = detailsByIdCache.keys.filter { it !in activeIds }
-            if (staleKeys.isNotEmpty()) {
-                staleKeys.forEach { key ->
-                    detailsByIdCache.remove(key)
-                    detailTimestamps.remove(key)
-                }
-                writeDetailEnvelopeLocked()
-            }
+    private fun recordNoteLocked(entry: AnnouncementEntry, now: Long, isPinned: Boolean) {
+        val prev = notesByIdCache[entry.mediaId]
+        notesByIdCache[entry.mediaId] = AnnouncementNote(
+            id = entry.mediaId,
+            c = entry.exactReleaseDate != null,
+            a = entry.exactReleaseDate,
+            h = entry.isEffectiveAdult(),
+            q = entry.isSequelEntry(),
+            f = entry.category.name,
+            p = isPinned || (prev?.p == true),
+            t = now,
+        )
+    }
+
+    private fun pruneAiredNotesLocked(now: Long) {
+        val cutoff = now - GRACE_AFTER_AIRING_MILLIS
+        val expired = notesByIdCache.values.filter { it.a != null && it.a < cutoff }.map { it.id }
+        expired.forEach { notesByIdCache.remove(it) }
+    }
+
+    private fun writeNotesEnvelopeLocked() {
+        val envelope = CompressedNotesEnvelope(
+            updatedAt = System.currentTimeMillis(),
+            notes = notesByIdCache.values.toList(),
+        )
+        runCatching {
+            CompressedJsonCache.writeGzip(
+                targetFile = File(cacheDir(), NOTES_CACHE_FILE),
+                serializer = CompressedNotesEnvelope.serializer(),
+                value = envelope,
+            )
         }
     }
 
@@ -620,18 +791,14 @@ class AnnouncementsRepository(
         }
     }
 
-    private fun writeDetailEnvelopeLocked() {
-        val envelope = CompressedDetailEnvelope(
-            updatedAt = System.currentTimeMillis(),
-            details = detailsByIdCache.values.toList(),
-        )
-        runCatching {
-            CompressedJsonCache.writeGzip(
-                targetFile = File(cacheDir(), DETAIL_CACHE_FILE),
-                serializer = CompressedDetailEnvelope.serializer(),
-                value = envelope,
-            )
-        }
+    private fun entrySignature(entry: AnnouncementEntry): String = buildString {
+        append(entry.popularity ?: 0)
+        append(':')
+        append(entry.exactReleaseDate ?: 0L)
+        append(':')
+        append(entry.episodes ?: 0)
+        append(':')
+        append(entry.title.hashCode())
     }
 
     private fun cacheDir(): File = File(context.filesDir, CACHE_DIR_NAME)
@@ -670,7 +837,6 @@ class AnnouncementsRepository(
             isWatched || dateJustConfirmed || newEntryWithConfirmedDate
         }.sortedByDescending { it.mediaId.toString() in watchedIds }
         if (newlyConfirmed.isEmpty()) return 0
-
         preferences.notifiedReleaseDateMediaIds().set(
             alreadyNotified + newlyConfirmed.map { it.mediaId.toString() },
         )
@@ -681,14 +847,64 @@ class AnnouncementsRepository(
     companion object {
         private const val CACHE_DIR_NAME = "announcements_cache_v5"
         private const val FEED_CACHE_FILE = "entries.json.gz"
-        private const val DETAIL_CACHE_FILE = "details.json.gz"
-        private const val ONE_DAY_MILLIS = 24L * 60L * 60L * 1000L
+        private const val NOTES_CACHE_FILE = "notes.json.gz"
+        private const val LEGACY_DETAIL_CACHE_FILE = "details.json.gz"
+
+        const val MAIN_FEED_LIMIT = 300
+        const val ADULT_FEED_LIMIT = 50
+        private const val MAX_ADULT_EXTRA_PAGES = 4
+        private const val MAX_UNCONFIRMED_CHECK_PER_REFRESH = 150
+
         private const val GRACE_AFTER_AIRING_MILLIS = 12L * 60L * 60L * 1000L
-        private const val DETAIL_TTL_MS = 24L * 60L * 60L * 1000L
+        const val TEMP_CACHE_TTL_MS = 5L * 60L * 1000L
         private const val EXTERNAL_TIMEOUT_MS = 2_500L
-        private const val SPOTLIGHT_PREFETCH_COUNT = 8
         private const val ANIZIP_BATCH_COUNT = 25
-        private const val MAX_CACHED_DETAILS = 500
-        private const val DETAIL_RETENTION_DAYS = 90L
+
+        // Strict 5-minute in-memory-only temporary caches (wiped on leave and on App.onStop).
+        private val tempDetailsById = ConcurrentHashMap<Int, AnnouncementDetail>()
+        private val tempDetailTimestamps = ConcurrentHashMap<Int, Long>()
+        private val tempOverflowById = ConcurrentHashMap<Int, AnnouncementEntry>()
+        private val tempOverflowTimestamps = ConcurrentHashMap<Int, Long>()
+
+        fun getTempDetail(mediaId: Int): AnnouncementDetail? {
+            val detail = tempDetailsById[mediaId] ?: return null
+            val savedAt = tempDetailTimestamps[mediaId] ?: 0L
+            if (System.currentTimeMillis() - savedAt > TEMP_CACHE_TTL_MS) {
+                tempDetailsById.remove(mediaId)
+                tempDetailTimestamps.remove(mediaId)
+                return null
+            }
+            return detail
+        }
+
+        private fun putTempDetail(detail: AnnouncementDetail) {
+            purgeExpiredTempCaches()
+            tempDetailsById[detail.mediaId] = detail
+            tempDetailTimestamps[detail.mediaId] = System.currentTimeMillis()
+        }
+
+        fun purgeExpiredTempCaches() {
+            val now = System.currentTimeMillis()
+            tempDetailTimestamps.entries.toList().forEach { (id, ts) ->
+                if (now - ts > TEMP_CACHE_TTL_MS) {
+                    tempDetailsById.remove(id)
+                    tempDetailTimestamps.remove(id)
+                }
+            }
+            tempOverflowTimestamps.entries.toList().forEach { (id, ts) ->
+                if (now - ts > TEMP_CACHE_TTL_MS) {
+                    tempOverflowById.remove(id)
+                    tempOverflowTimestamps.remove(id)
+                }
+            }
+        }
+
+        /** Wipes all temporary rich detail and overflow caches immediately (called on App.onStop). */
+        fun clearAllTemporaryCaches() {
+            tempDetailsById.clear()
+            tempDetailTimestamps.clear()
+            tempOverflowById.clear()
+            tempOverflowTimestamps.clear()
+        }
     }
 }

@@ -97,7 +97,7 @@ jobs:
           SIZE_MB=$((SIZE_BYTES / 1024 / 1024))
           echo "Final APK: $TARGET_APK (${SIZE_MB} MiB / ${SIZE_BYTES} bytes)"
           echo "=== Top 20 APK entries ==="
-          unzip -l "$TARGET_APK" | sort -k1 -n -r | head -n 20
+          unzip -l "$TARGET_APK" | awk 'NR>3 && $1 ~ /^[0-9]+$/ {print $1, $4}' | sort -k1 -n -r | head -n 20 || true
 
       - name: Upload Preview arm64-v8a APK artifact
         uses: actions/upload-artifact@v4

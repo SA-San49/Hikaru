@@ -169,14 +169,20 @@ class ScheduleDataRefreshWorker(
             )
 
             val seriesIds = schedulePrefs.notifySeriesMediaIds().get()
-            if (seriesIds.isNotEmpty()) {
+            val onceIds = schedulePrefs.notifyOnceMediaIds().get()
+            val trackedIds = seriesIds + onceIds
+            if (trackedIds.isNotEmpty()) {
                 val delayMinutes = ScheduleNotifications.currentDelayMinutes()
                 result.entries
-                    .filter { it.mediaId.toString() in seriesIds && ScheduleNotifications.isUpcoming(it, delayMinutes) }
+                    .filter { it.mediaId.toString() in trackedIds && ScheduleNotifications.isUpcoming(it, delayMinutes) }
                     .forEach { ScheduleNotifications.ensureScheduled(context, it) }
             }
 
             schedulePrefs.scheduleLastAutoRefresh().set(System.currentTimeMillis())
+            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleScheduleRefresh(
+                context,
+                forceFromNow = true,
+            )
             Result.success()
         } catch (e: Exception) {
             schedulePrefs.recordFetchFailure(primarySource, e.message)
@@ -265,6 +271,27 @@ class ScheduleDataRefreshWorker(
             }
             WorkManager.getInstance(context)
                 .enqueueUniquePeriodicWork(WORK_NAME, policy, request)
+            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleScheduleRefresh(
+                context,
+                forceFromNow = replaceExisting,
+            )
+        }
+
+        fun enqueueImmediate(context: Context) {
+            val request = OneTimeWorkRequestBuilder<ScheduleDataRefreshWorker>()
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build(),
+                )
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    WorkRequest.MIN_BACKOFF_MILLIS,
+                    TimeUnit.MILLISECONDS,
+                )
+                .build()
+            WorkManager.getInstance(context)
+                .enqueueUniqueWork("ScheduleDataRefreshImmediate", ExistingWorkPolicy.REPLACE, request)
         }
 
         fun ensureScheduled(context: Context) {

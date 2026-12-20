@@ -160,6 +160,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             runCatching { mihon.feature.airingschedule.ScheduleDataRefreshWorker.ensureScheduled(this@App) }
             runCatching { mihon.feature.airingschedule.notification.AiringAlertSyncWorker.ensurePeriodic(this@App) }
             runCatching { mihon.feature.announcements.AnnouncementsAutoRefreshWorker.ensureScheduled(this@App) }
+            runCatching { mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.ensureAllScheduled(this@App) }
             runCatching { eu.kanade.tachiyomi.util.storage.StorageBudgetManager.enforce(this@App) }
 
             // Eagerly initialize expensive singletons on background thread
@@ -283,7 +284,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             val isLowRamDevice = DeviceUtil.isLowRamDevice(this@App)
             val processorCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
             val isLowCoreDevice = processorCount <= 2
-            val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().client }
+            val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().imageClient }
             val schedulePosterCacheManager = SchedulePosterCacheManager.shared(this@App)
             val posterResampleExecutor = PosterResampleExecutor(
                 isLowResourceDevice = isLowRamDevice || isLowCoreDevice,
@@ -365,6 +366,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         SecureActivityDelegate.onApplicationStopped()
 
         DiscordRPCService.stop(applicationContext)
+        mihon.feature.announcements.AnnouncementsRepository.clearAllTemporaryCaches()
     }
 
     override fun getPackageName(): String {
@@ -503,5 +505,5 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
 
 private const val ACTION_DISABLE_INCOGNITO_MODE = "tachi.action.DISABLE_INCOGNITO_MODE"
 private const val COIL_CROSSFADE_MS = 120
-private const val COIL_LOW_RAM_DISK_BYTES = 32L * 1024L * 1024L
-private const val COIL_DEFAULT_DISK_BYTES = 64L * 1024L * 1024L
+private const val COIL_LOW_RAM_DISK_BYTES = 20L * 1024L * 1024L
+private const val COIL_DEFAULT_DISK_BYTES = 28L * 1024L * 1024L

@@ -61,6 +61,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.layout.ContentScale
+import coil3.compose.AsyncImage
 import androidx.compose.ui.unit.sp
 import eu.kanade.presentation.anime.components.MarkdownRender
 import eu.kanade.tachiyomi.data.comments.CommentTimestampFormatter
@@ -417,7 +419,7 @@ private fun AppAnnouncementCard(
                     color = colors.outlineVariant.copy(alpha = DividerAlpha),
                     modifier = Modifier.padding(vertical = 4.dp),
                 )
-                if (isLoadingDetail && announcement.fullContent.isBlank()) {
+                if (isLoadingDetail && announcement.fullContent.isBlank() && announcement.shortDescription.isBlank()) {
                     Row(
                         modifier = Modifier.padding(vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -615,6 +617,7 @@ private fun AppRepliesSection(
                 AppReplyRow(
                     comment = reply,
                     currentIdentity = currentIdentity,
+                    isSignedIn = isSignedIn,
                     isNested = false,
                     onReplyClick = { replyingTo = reply },
                     onDeleteClick = { asMod -> onDeleteReply(reply, asMod) },
@@ -624,6 +627,7 @@ private fun AppRepliesSection(
                     AppReplyRow(
                         comment = child,
                         currentIdentity = currentIdentity,
+                        isSignedIn = isSignedIn,
                         isNested = true,
                         onReplyClick = null,
                         onDeleteClick = { asMod -> onDeleteReply(child, asMod) },
@@ -656,16 +660,20 @@ private fun AppRepliesSection(
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },
                     placeholder = { Text("Write a reply…", style = MaterialTheme.typography.bodySmall) },
-                    maxLines = 3,
+                    shape = RoundedCornerShape(24.dp),
+                    minLines = 1,
+                    maxLines = 6,
                     singleLine = false,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .animateContentSize(),
                     textStyle = MaterialTheme.typography.bodySmall,
                 )
                 IconButton(
@@ -723,6 +731,7 @@ private fun AppRepliesSection(
 private fun AppReplyRow(
     comment: CommentItem,
     currentIdentity: CommentumIdentity?,
+    isSignedIn: Boolean,
     isNested: Boolean,
     onReplyClick: (() -> Unit)?,
     onDeleteClick: (Boolean) -> Unit,
@@ -730,10 +739,17 @@ private fun AppReplyRow(
 ) {
     val colors = MaterialTheme.colorScheme
     var menuExpanded by remember { mutableStateOf(false) }
-    val isMine = comment.isAuthoredBy(currentIdentity)
-    val actorRole = currentIdentity?.role ?: CommentumRole.USER
-    val canModDelete = !isMine && actorRole.canModerate(comment.userRole)
-    val canModerateUser = !isMine && actorRole.canModerate(comment.userRole)
+    val verifiedIdentity = currentIdentity?.takeIf {
+        isSignedIn && it.sessionFingerprint.isNotBlank() && it.userId.isNotBlank()
+    }
+    val isMine = comment.isAuthoredBy(verifiedIdentity)
+    val actorRole = if (verifiedIdentity != null && verifiedIdentity.role.isStaff) {
+        verifiedIdentity.role
+    } else {
+        CommentumRole.USER
+    }
+    val canModDelete = !isMine && actorRole.isStaff && actorRole.canModerate(comment.userRole)
+    val canModerateUser = !isMine && actorRole.isStaff && actorRole.canModerate(comment.userRole)
     val canBan = canModerateUser && actorRole.canBanUsers
     val showMenu = isMine || canModDelete || canModerateUser
 
@@ -766,6 +782,17 @@ private fun AppReplyRow(
                         fontWeight = FontWeight.Bold,
                         color = colors.onPrimaryContainer,
                     )
+                    val avatarUrl = comment.resolvedAvatarUrl
+                    if (avatarUrl != null) {
+                        AsyncImage(
+                            model = avatarUrl,
+                            contentDescription = comment.resolvedUsername,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(AvatarSize)
+                                .clip(CircleShape),
+                        )
+                    }
                 }
                 Text(
                     text = comment.resolvedUsername,

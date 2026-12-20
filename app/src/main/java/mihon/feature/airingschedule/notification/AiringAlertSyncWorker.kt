@@ -103,7 +103,9 @@ class AiringAlertSyncWorker(
             runCatching {
                 WorkManager.getInstance(context)
                     .enqueueUniquePeriodicWork(PERIODIC_WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, request)
-            }
+                AutoRefreshAlarmReceiver.scheduleAlertSync(context)
+        }
+            AutoRefreshAlarmReceiver.scheduleAlertSync(context)
         }
 
         /** Runs a sync as soon as the network allows, optionally after [initialDelayMinutes]. */
@@ -130,6 +132,7 @@ class AiringAlertSyncWorker(
                 wm.cancelUniqueWork(PERIODIC_WORK_NAME)
                 wm.cancelUniqueWork(ONE_TIME_WORK_NAME)
             }
+            AutoRefreshAlarmReceiver.scheduleAlertSync(context)
         }
     }
 }

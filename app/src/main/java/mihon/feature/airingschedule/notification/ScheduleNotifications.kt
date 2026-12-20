@@ -313,6 +313,7 @@ object ScheduleNotifications {
         if (seriesMediaIds().isNotEmpty()) {
             AiringAlertSyncWorker.ensurePeriodic(context)
             AiringAlertSyncWorker.enqueueNow(context)
+            AutoRefreshAlarmReceiver.scheduleAlertSync(context)
         } else {
             AiringAlertSyncWorker.cancelAll(context)
         }
@@ -326,6 +327,7 @@ object ScheduleNotifications {
         if (seriesMediaIds().isNotEmpty()) {
             AiringAlertSyncWorker.ensurePeriodic(context)
             AiringAlertSyncWorker.enqueueNow(context)
+            AutoRefreshAlarmReceiver.scheduleAlertSync(context)
         } else {
             AiringAlertSyncWorker.cancelAll(context)
         }
@@ -346,6 +348,7 @@ object ScheduleNotifications {
                 endSeries(context, mediaId)
             } else {
                 AiringAlertSyncWorker.enqueueNow(context, initialDelayMinutes = NEXT_EPISODE_LOOKUP_DELAY_MIN)
+                AutoRefreshAlarmReceiver.scheduleAlertSyncSoon(context)
             }
         }
     }

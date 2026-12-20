@@ -25,6 +25,7 @@ class ScheduleBootReceiver : BroadcastReceiver() {
             ACTION_QUICKBOOT_POWERON,
             Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED,
             AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED,
             -> Unit
             else -> return
@@ -40,6 +41,7 @@ class ScheduleBootReceiver : BroadcastReceiver() {
                 runCatching { ScheduleDataRefreshWorker.ensureScheduled(appContext) }
                 runCatching { AiringAlertSyncWorker.ensurePeriodic(appContext) }
                 runCatching { mihon.feature.announcements.AnnouncementsAutoRefreshWorker.ensureScheduled(appContext) }
+                runCatching { AutoRefreshAlarmReceiver.ensureAllScheduled(appContext) }
             } finally {
                 pendingResult.finish()
             }

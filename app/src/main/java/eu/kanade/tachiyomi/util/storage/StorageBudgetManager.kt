@@ -41,6 +41,7 @@ object StorageBudgetManager {
     suspend fun enforce(context: Context) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         runSafely("legacy schedule posters") { removeLegacySchedulePosterDir(context) }
+        runSafely("legacy announcement details") { removeLegacyAnnouncementDetailsFile(context) }
         runSafely("compress cold logs") { compressColdLogs(context, now) }
         runSafely("temp leftovers") { pruneStaleTempFiles(context.cacheDir, now) }
         runSafely("lossless cover optimize") { optimizeColdImages(context, now) }
@@ -51,6 +52,13 @@ object StorageBudgetManager {
         val legacyDir = File(context.filesDir, LEGACY_SCHEDULE_POSTER_DIR)
         if (legacyDir.exists()) {
             legacyDir.deleteRecursively()
+        }
+    }
+
+    private fun removeLegacyAnnouncementDetailsFile(context: Context) {
+        val legacyDetails = File(File(context.filesDir, "announcements_cache_v5"), "details.json.gz")
+        if (legacyDetails.exists()) {
+            legacyDetails.delete()
         }
     }
 

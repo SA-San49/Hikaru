@@ -77,7 +77,7 @@ enum class AnnouncementFetchScope(
     val maxEntries: Int,
     val yearsAhead: Int?,
 ) {
-    AUTO("Auto", "Up to 250 upcoming", 250, null),
+    AUTO("Auto", "Up to 300 confirmed + 50 18+", 300, null),
     ONE_YEAR("1 year", "Next 1 year", 300, 1),
     TWO_YEARS("2 years", "Next 2 years", 300, 2),
     THREE_YEARS("3 years", "Next 3 years", 300, 3),
@@ -346,3 +346,21 @@ data class AnnouncementDetail(
 fun AnnouncementEntry.isSequelEntry(): Boolean =
     relationKind == AnnouncementRelationKind.SEQUEL ||
         relations.any { it.relationType.equals("PREQUEL", ignoreCase = true) }
+
+
+/**
+ * Ultra-compact persistent index note for every NOT_YET_RELEASED AniList title ever seen
+ * (both inside the 300/50 core cache and overflow titles scrolled beyond it).
+ * Stored gzipped inside `notes.json.gz` so thousands of titles take only a few KB.
+ */
+@Serializable
+data class AnnouncementNote(
+    val id: Int,
+    val c: Boolean = false, // confirmed exact release date
+    val a: Long? = null,    // exactReleaseDate / airingAt epoch ms
+    val h: Boolean = false, // isAdult (18+)
+    val q: Boolean = false, // isSequel
+    val f: String? = null,  // format (TV/MOVIE/OVA/ONA/SPECIAL/etc.)
+    val p: Boolean = false, // pinned (tracker or release-date alert enabled)
+    val t: Long = 0L,       // lastCheckedAt epoch ms
+)

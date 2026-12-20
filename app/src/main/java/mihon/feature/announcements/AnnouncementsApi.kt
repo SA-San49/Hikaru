@@ -41,6 +41,40 @@ class AnnouncementsApi(private val client: OkHttpClient) {
 
     private val aniZipTitleCache = ConcurrentHashMap<Int, String>()
 
+    suspend fun fetchUpcomingPage(
+        page: Int,
+        isAdult: Boolean,
+        scope: AnnouncementFetchScope = AnnouncementFetchScope.AUTO,
+    ): PagedUpcomingResult = withContext(Dispatchers.IO) {
+        val maxFuzzyDate = scope.yearsAhead?.let { computeMaxFuzzyDate(it) }
+        val query = when {
+            isAdult && maxFuzzyDate != null -> QUERY_POPULARITY_ADULT_WITH_MAX_DATE
+            isAdult -> QUERY_POPULARITY_ADULT
+            maxFuzzyDate != null -> QUERY_POPULARITY_WITH_MAX_DATE
+            else -> QUERY_POPULARITY
+        }
+        val result = fetchPage(
+            query = query,
+            page = page.coerceAtLeast(1),
+            perPage = PER_PAGE,
+            startDateLesser = maxFuzzyDate,
+        )
+        val entries = result.media.mapNotNull { it.toAnnouncementEntry() }.map { entry ->
+            if (isAdult) entry.copy(isAdult = true) else entry
+        }
+        PagedUpcomingResult(
+            entries = entries,
+            hasNextPage = result.hasNextPage,
+            currentPage = page.coerceAtLeast(1),
+        )
+    }
+
+    data class PagedUpcomingResult(
+        val entries: List<AnnouncementEntry>,
+        val hasNextPage: Boolean,
+        val currentPage: Int,
+    )
+
     suspend fun fetchUpcoming(scope: AnnouncementFetchScope = AnnouncementFetchScope.AUTO): List<AnnouncementEntry> =
         withContext(Dispatchers.IO) {
             val targetCount = scope.maxEntries
@@ -84,6 +118,30 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                 }
             }
 
+            // Also pull soonest-airing confirmed titles so the 300/50 core prioritizes confirmed
+            // release dates airing soonest-to-latest even for less popular shows.
+            val soonestQuery = if (maxFuzzyDate != null) QUERY_SOONEST_WITH_MAX_DATE else QUERY_SOONEST
+            val soonestPages = coroutineScope {
+                (1..2).map { pageNum ->
+                    async {
+                        runCatching {
+                            fetchPage(
+                                query = soonestQuery,
+                                page = pageNum,
+                                perPage = PER_PAGE,
+                                startDateLesser = maxFuzzyDate,
+                            )
+                        }.getOrNull()
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            soonestPages.forEach { page ->
+                page.media.forEach { dto ->
+                    if (!byId.containsKey(dto.id)) {
+                        byId[dto.id] = dto
+                    }
+                }
+            }
             if (byId.size < targetCount) {
                 val newestQuery = if (maxFuzzyDate != null) QUERY_NEWEST_WITH_MAX_DATE else QUERY_NEWEST_IDS
                 val newestPage = runCatching {
@@ -118,6 +176,17 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             val resultById = LinkedHashMap<Int, AnnouncementEntry>(sfwEntries.size + (adultPage?.media?.size ?: 0))
             sfwEntries.forEach { resultById[it.mediaId] = it }
             adultPage?.media.orEmpty().mapNotNull { it.toAnnouncementEntry() }.forEach { adultEntry ->
+                resultById[adultEntry.mediaId] = adultEntry.copy(isAdult = true)
+            }
+            val adultSoonestQuery = if (maxFuzzyDate != null) QUERY_SOONEST_ADULT_WITH_MAX_DATE else QUERY_SOONEST_ADULT
+            runCatching {
+                fetchPage(
+                    query = adultSoonestQuery,
+                    page = 1,
+                    perPage = ADULT_PER_PAGE,
+                    startDateLesser = maxFuzzyDate,
+                )
+            }.getOrNull()?.media.orEmpty().mapNotNull { it.toAnnouncementEntry() }.forEach { adultEntry ->
                 resultById[adultEntry.mediaId] = adultEntry.copy(isAdult = true)
             }
             resultById.values.toList()
@@ -1128,6 +1197,26 @@ class AnnouncementsApi(private val client: OkHttpClient) {
         """
 
         private const val ADULT_PER_PAGE = 50
+        private const val QUERY_SOONEST_ADULT = """
+            query AnnouncementsSoonestAdult(${'$'}page: Int, ${'$'}perPage: Int) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    pageInfo { hasNextPage }
+                    media(status: NOT_YET_RELEASED, sort: [START_DATE], type: ANIME, isAdult: true) {
+                        $FEED_MEDIA_FIELDS
+                    }
+                }
+            }
+        """
+        private const val QUERY_SOONEST_ADULT_WITH_MAX_DATE = """
+            query AnnouncementsSoonestAdult(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    pageInfo { hasNextPage }
+                    media(status: NOT_YET_RELEASED, sort: [START_DATE], type: ANIME, isAdult: true, startDate_lesser: ${'$'}startDateLesser) {
+                        $FEED_MEDIA_FIELDS
+                    }
+                }
+            }
+        """
         private const val QUERY_POPULARITY_ADULT = """
             query AnnouncementsAdult(${'$'}page: Int, ${'$'}perPage: Int) {
                 Page(page: ${'$'}page, perPage: ${'$'}perPage) {
@@ -1172,6 +1261,26 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                         title { english romaji }
                         startDate { year month day }
                         nextAiringEpisode { airingAt }
+                    }
+                }
+            }
+        """
+        private const val QUERY_SOONEST = """
+            query AnnouncementsSoonest(${'$'}page: Int, ${'$'}perPage: Int) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    pageInfo { hasNextPage }
+                    media(status: NOT_YET_RELEASED, sort: [START_DATE], type: ANIME, isAdult: false) {
+                        $FEED_MEDIA_FIELDS
+                    }
+                }
+            }
+        """
+        private const val QUERY_SOONEST_WITH_MAX_DATE = """
+            query AnnouncementsSoonest(${'$'}page: Int, ${'$'}perPage: Int, ${'$'}startDateLesser: FuzzyDateInt) {
+                Page(page: ${'$'}page, perPage: ${'$'}perPage) {
+                    pageInfo { hasNextPage }
+                    media(status: NOT_YET_RELEASED, sort: [START_DATE], type: ANIME, isAdult: false, startDate_lesser: ${'$'}startDateLesser) {
+                        $FEED_MEDIA_FIELDS
                     }
                 }
             }

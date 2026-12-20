@@ -55,9 +55,12 @@ class DownloadProvider(
         
         try {
             return dirMutex.withLock {
-                val dir = downloadsDir!!
-                    .createDirectory(getSourceDirName(source))!!
-                    .createDirectory(getAnimeDirName(animeTitle))!!
+                val root = downloadsDir
+                    ?: throw java.io.IOException("Storage location is not configured or inaccessible")
+                val sourceDir = root.createDirectory(getSourceDirName(source))
+                    ?: throw java.io.IOException("Could not create source folder in storage location")
+                val dir = sourceDir.createDirectory(getAnimeDirName(animeTitle))
+                    ?: throw java.io.IOException("Could not create anime folder in storage location")
                 animeDirCache.put(cacheKey, dir)
                 dir
             }

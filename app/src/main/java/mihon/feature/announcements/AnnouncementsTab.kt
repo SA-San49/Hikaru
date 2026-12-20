@@ -169,6 +169,7 @@ object AnnouncementsTab {
                             onToggleLibraryRadar = { screenModel.setLibraryRadarOnly(!current.libraryRadarOnly) },
                             onOpenFilters = screenModel::openFilters,
                             onClearFilters = screenModel::clearFilters,
+                            onLoadMore = screenModel::loadMoreAnnouncements,
                         )
                     }
                 } else {
@@ -316,6 +317,7 @@ object AnnouncementsTab {
         onToggleLibraryRadar: () -> Unit,
         onOpenFilters: () -> Unit,
         onClearFilters: () -> Unit,
+        onLoadMore: () -> Unit,
     ) {
         val entries = state.filteredEntries
         val carouselSource = remember(state.allEntries, entries, state.includeAdult, state.hasContentFilters) {
@@ -418,6 +420,28 @@ object AnnouncementsTab {
                             libraryMatch = state.libraryMatches[entry.mediaId],
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                         )
+                    }
+                    if (state.hasMorePages && rest.isNotEmpty()) {
+                        item(key = "load_more_footer", contentType = "footer") {
+                            LaunchedEffect(rest.size, state.isLoadingMore) {
+                                if (!state.isLoadingMore) {
+                                    onLoadMore()
+                                }
+                            }
+                            if (state.isLoadingMore) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 16.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    androidx.compose.material3.CircularProgressIndicator(
+                                        modifier = Modifier.size(24.dp),
+                                        strokeWidth = 2.5.dp,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

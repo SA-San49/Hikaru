@@ -38,6 +38,14 @@ open /* SY <-- */ class NetworkHelper(
      * Specialized client for high-performance downloading.
      * Mimics 1DM+/ADM by allowing many concurrent connections to the same host.
      */
+        // Dedicated client for Coil image loading: skips OkHttp's disk cache so posters and banners
+    // are never stored twice (once in network_cache and once in Coil's image_cache).
+    val imageClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .cache(null)
+            .build()
+    }
+
     val downloadClient: OkHttpClient by lazy {
         client.newBuilder()
             .dispatcher(
@@ -151,6 +159,6 @@ open /* SY <-- */ class NetworkHelper(
     companion object {
         private const val DOWNLOAD_CONNECT_TIMEOUT_SECS = 30L
         private const val DOWNLOAD_READ_TIMEOUT_SECS = 60L
-        private const val NETWORK_CACHE_SIZE_BYTES = 15L * 1024 * 1024
+        private const val NETWORK_CACHE_SIZE_BYTES = 6L * 1024 * 1024
     }
 }

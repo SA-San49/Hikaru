@@ -28,6 +28,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -156,6 +158,8 @@ class AnnouncementsScreenModel(
             val lastAutoRefreshAt: Long = 0L,
             val lastAutoRefreshNewCount: Int = 0,
             val lastAutoRefreshSucceeded: Boolean = true,
+            val isLoadingMore: Boolean = false,
+            val hasMorePages: Boolean = true,
             val fromCache: Boolean,
         ) : State {
 
@@ -247,6 +251,46 @@ class AnnouncementsScreenModel(
         if (!hasTriggeredAppLoad) {
             hasTriggeredAppLoad = true
             loadAppAnnouncements(forceRefresh = false)
+        }
+    }
+
+
+    private var nextExtraPage = 7 // Initial fetch covers pages 1..6 (300 mainstream titles).
+    private var loadMoreInFlight = false
+
+    fun loadMoreAnnouncements() {
+        val current = mutableState.value as? State.Success ?: return
+        if (loadMoreInFlight || !current.hasMorePages || isRefreshing) return
+        loadMoreInFlight = true
+        mutableState.value = current.copy(isLoadingMore = true)
+        screenModelScope.launch {
+            try {
+                val outcome = runCatching {
+                    repository.loadMorePage(
+                        page = nextExtraPage,
+                        includeAdult = current.includeAdult,
+                    )
+                }.getOrNull()
+                val latest = mutableState.value as? State.Success ?: return@launch
+                if (outcome == null) {
+                    mutableState.value = latest.copy(isLoadingMore = false)
+                    return@launch
+                }
+                nextExtraPage = outcome.page + 1
+                val existingIds = latest.allEntries.asSequence().map { it.mediaId }.toHashSet()
+                val appended = outcome.newEntries.filter { it.mediaId !in existingIds }
+                val merged = (latest.allEntries + appended).toImmutableList()
+                mutableState.value = latest.copy(
+                    allEntries = merged,
+                    isLoadingMore = false,
+                    hasMorePages = outcome.hasNextPage,
+                )
+                if (appended.isNotEmpty()) {
+                    refreshLibraryMatches(merged, forceRefresh = false)
+                }
+            } finally {
+                loadMoreInFlight = false
+            }
         }
     }
 
@@ -348,18 +392,34 @@ class AnnouncementsScreenModel(
                     readIds = preferences.readAppAnnouncementIds().get(),
                 )
             }
-            val result = runCatching { commentsRepository.getPublishedAnnouncements(includeAuth = true) }
+            val signedInNow = commentsRepository.hasAnyLoggedInProvider()
+            // Show cached verified identity immediately while refreshing in parallel.
+            if (signedInNow) {
+                commentsRepository.currentIdentity?.let { cachedId ->
+                    _appState.update { it.copy(currentIdentity = cachedId, isSignedInForComments = true) }
+                }
+            } else {
+                _appState.update { it.copy(currentIdentity = null, isSignedInForComments = false) }
+            }
+            val (result, identity) = coroutineScope {
+                val feedDeferred = async {
+                    runCatching { commentsRepository.getPublishedAnnouncements(includeAuth = false) }
+                }
+                val roleDeferred = async {
+                    if (signedInNow) {
+                        runCatching { commentsRepository.refreshRole(force = false) }
+                        commentsRepository.currentIdentity
+                    } else {
+                        null
+                    }
+                }
+                feedDeferred.await() to roleDeferred.await()
+            }
             result.onSuccess { fetched ->
                 val sorted = sortAppAnnouncements(fetched)
                 val seen = preferences.seenAppAnnouncementIds().get()
                 val read = preferences.readAppAnnouncementIds().get()
                 val signedIn = commentsRepository.hasAnyLoggedInProvider()
-                val identity = if (signedIn) {
-                    runCatching { commentsRepository.refreshRole(force = false) }
-                    commentsRepository.currentIdentity
-                } else {
-                    null
-                }
                 _appState.update { state ->
                     state.copy(
                         items = sorted.toImmutableList(),
@@ -432,7 +492,7 @@ class AnnouncementsScreenModel(
                 )
                 state.copy(
                     engagementById = map.toImmutableMap(),
-                    currentIdentity = identity ?: state.currentIdentity,
+                    currentIdentity = identity,
                     isSignedInForComments = commentsRepository.hasAnyLoggedInProvider(),
                 )
             }
@@ -502,6 +562,19 @@ class AnnouncementsScreenModel(
 
     fun deleteAppReply(announcement: CommentAnnouncement, comment: CommentItem, asModerator: Boolean) {
         screenModelScope.launch {
+            if (!commentsRepository.hasAnyLoggedInProvider()) {
+                requestCommentLoginNotice()
+                return@launch
+            }
+            if (asModerator) {
+                runCatching { commentsRepository.refreshRole(force = false) }
+                val actor = commentsRepository.currentIdentity
+                if (actor == null || !actor.isStaff || !actor.role.canModerate(comment.userRole)) {
+                    _appState.update { it.copy(currentIdentity = actor) }
+                    _snackbarMessages.tryEmit("Staff permission required for moderation")
+                    return@launch
+                }
+            }
             val result = runCatching {
                 commentsRepository.deleteComment(comment.commentId, asModerator = asModerator)
             }
@@ -522,6 +595,21 @@ class AnnouncementsScreenModel(
         durationHours: Int?,
     ) {
         screenModelScope.launch {
+            if (!commentsRepository.hasAnyLoggedInProvider()) {
+                requestCommentLoginNotice()
+                return@launch
+            }
+            runCatching { commentsRepository.refreshRole(force = false) }
+            val actor = commentsRepository.currentIdentity
+            val allowed = actor != null &&
+                actor.isStaff &&
+                actor.role.canModerate(comment.userRole) &&
+                (action != StaffModAction.BAN || actor.role.canBanUsers)
+            if (!allowed) {
+                _appState.update { it.copy(currentIdentity = actor) }
+                _snackbarMessages.tryEmit("Staff permission required for moderation")
+                return@launch
+            }
             val result = runCatching {
                 when (action) {
                     StaffModAction.WARN -> commentsRepository.warnUser(

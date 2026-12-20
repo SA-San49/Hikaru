@@ -12,16 +12,21 @@ data class NetworkState(
     val isValidated: Boolean,
     val isWifi: Boolean,
 ) {
-    val isOnline = isConnected && isValidated
+    // Do not reject working VPN, Private DNS, or captive-hotspot connections solely because
+    // Android's NET_CAPABILITY_VALIDATED probe has not completed yet.
+    val isOnline = isConnected
 }
 
-@Suppress("DEPRECATION")
 fun Context.activeNetworkState(): NetworkState {
-    val capabilities = connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork)
+    val activeNetwork = connectivityManager.activeNetwork
+    val capabilities = activeNetwork?.let { connectivityManager.getNetworkCapabilities(it) }
+    val hasInternet = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    val isValidated = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+    val isWifi = capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
     return NetworkState(
-        isConnected = connectivityManager.activeNetworkInfo?.isConnected ?: false,
-        isValidated = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ?: false,
-        isWifi = wifiManager.isWifiEnabled && capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ?: false,
+        isConnected = hasInternet,
+        isValidated = isValidated,
+        isWifi = isWifi,
     )
 }
 
@@ -30,6 +35,7 @@ fun Context.networkStateFlow() = callbackFlow {
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             trySend(activeNetworkState())
         }
+
         override fun onLost(network: Network) {
             trySend(activeNetworkState())
         }
