@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.util.system
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -165,9 +166,36 @@ fun Context.isInstalledFromFDroid(): Boolean {
     return false
 }
 
+fun Context.createRequestPackageInstallsIntent(): Intent {
+    return Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+        data = "package:$packageName".toUri()
+    }
+}
+
+fun Context.createAppDetailsSettingsIntent(): Intent {
+    return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = "package:$packageName".toUri()
+    }
+}
+
 fun Context.launchRequestPackageInstallsPermission() {
-    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-        data = Uri.parse("package:$packageName")
-        startActivity(this)
+    val intent = createRequestPackageInstallsIntent().apply {
+        if (findActivity() == null) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+    try {
+        startActivity(intent)
+    } catch (e: ActivityNotFoundException) {
+        val fallback = createAppDetailsSettingsIntent().apply {
+            if (findActivity() == null) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        try {
+            startActivity(fallback)
+        } catch (fallbackError: ActivityNotFoundException) {
+            toast(fallbackError.message ?: e.message)
+        }
     }
 }
