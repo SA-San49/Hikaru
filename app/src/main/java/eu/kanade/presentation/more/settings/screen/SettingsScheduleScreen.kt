@@ -18,6 +18,7 @@ import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import mihon.feature.airingschedule.AiringScheduleRepository
 import mihon.feature.airingschedule.ScheduleDataRefreshWorker
@@ -84,6 +85,20 @@ object SettingsScheduleScreen : SearchableSettings {
         val customUploadDelay by customUploadDelayPref.changes().collectAsState(
             initial = customUploadDelayPref.get(),
         )
+        val lastObservedDelay = remember { mutableStateOf(customUploadDelay) }
+        androidx.compose.runtime.LaunchedEffect(customUploadDelay) {
+            if (lastObservedDelay.value != customUploadDelay) {
+                lastObservedDelay.value = customUploadDelay
+                withContext(Dispatchers.IO) {
+                    ScheduleNotifications.rearmAll(context)
+                }
+                if (ScheduleNotifications.seriesMediaIds().isNotEmpty() ||
+                    ScheduleNotifications.onceMediaIds().isNotEmpty()
+                ) {
+                    context.toast("Updated schedule alarm times with new delay")
+                }
+            }
+        }
 
         var exactAlarmsAllowed by remember {
             mutableStateOf(ScheduleNotifications.canScheduleExactAlarms(context))

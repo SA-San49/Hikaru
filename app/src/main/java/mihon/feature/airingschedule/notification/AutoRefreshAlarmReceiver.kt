@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import eu.kanade.tachiyomi.ui.main.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,14 +23,14 @@ import uy.kohesive.injekt.api.get
 import java.util.concurrent.TimeUnit
 
 /**
- * AlarmManager wake-up bridge for Schedule auto-refresh, Announcements auto-refresh, and
- * Airing Alert series sync.
+ * AlarmManager (`setAlarmClock`) wake-up bridge for Schedule auto-refresh, Announcements
+ * auto-refresh, and Airing Alert series sync.
  *
  * WorkManager periodic jobs alone can be deferred indefinitely on aggressive OEM battery
- * savers when an app goes unopened for days or weeks. AlarmManager (`setExactAndAllowWhileIdle`
- * with `setAndAllowWhileIdle` fallback) wakes the process at the scheduled interval, re-arms
- * the next alarm immediately, and hands execution off to a network-constrained WorkManager job
- * so offline devices automatically hold the refresh until connectivity returns.
+ * savers when an app goes unopened for days or weeks. `setAlarmClock()` wakes the process at
+ * the scheduled interval with the highest OS priority, acquires a short WakeLock while handing
+ * work off to a network-constrained WorkManager job (so offline devices automatically wait until
+ * connectivity returns), and immediately re-arms the next alarm so the chain never stops.
  */
 class AutoRefreshAlarmReceiver : BroadcastReceiver() {
 
@@ -36,6 +38,7 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
         val action = intent.action ?: return
         val appContext = context.applicationContext
         val pendingResult = goAsync()
+        val wakeLock = acquireWakeLock(appContext)
         receiverScope.launch {
             try {
                 when (action) {
@@ -69,6 +72,7 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
                     }
                 }
             } finally {
+                releaseWakeLock(wakeLock)
                 pendingResult.finish()
             }
         }
@@ -84,9 +88,25 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
         private const val REQUEST_ALERT_SYNC = 41003
 
         private const val MIN_DELAY_MS = 60_000L
+        private const val RETRY_DELAY_MINUTES = 30L
         private const val ALERT_SYNC_INTERVAL_HOURS = 12L
         private const val ALERT_SYNC_RETRY_MINUTES = 30L
+        private const val WAKE_LOCK_TIMEOUT_MS = 10_000L
         private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        private fun acquireWakeLock(context: Context): PowerManager.WakeLock? = runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
+            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Hikaru:AutoRefreshWake").apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+        }.getOrNull()
+
+        private fun releaseWakeLock(wakeLock: PowerManager.WakeLock?) {
+            runCatching {
+                if (wakeLock?.isHeld == true) wakeLock.release()
+            }
+        }
 
         fun ensureAllScheduled(context: Context) {
             val appContext = context.applicationContext
@@ -116,7 +136,14 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
                 val next = lastRun + intervalMs
                 if (next <= now) now + MIN_DELAY_MS else next
             }
-            armAlarm(context, REQUEST_SCHEDULE, ACTION_SCHEDULE_REFRESH, triggerAt)
+            armAlarmClock(context, REQUEST_SCHEDULE, ACTION_SCHEDULE_REFRESH, triggerAt)
+        }
+
+        fun scheduleScheduleRefreshRetry(context: Context) {
+            val prefs = runCatching { Injekt.get<SchedulePreferences>() }.getOrNull() ?: return
+            if (!prefs.scheduleAutoRefreshEnabled().get()) return
+            val triggerAt = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(RETRY_DELAY_MINUTES)
+            armAlarmClock(context, REQUEST_SCHEDULE, ACTION_SCHEDULE_REFRESH, triggerAt)
         }
 
         fun scheduleAnnouncementsRefresh(context: Context, forceFromNow: Boolean = false) {
@@ -134,7 +161,14 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
                 val next = lastRun + intervalMs
                 if (next <= now) now + MIN_DELAY_MS else next
             }
-            armAlarm(context, REQUEST_ANNOUNCEMENTS, ACTION_ANNOUNCEMENTS_REFRESH, triggerAt)
+            armAlarmClock(context, REQUEST_ANNOUNCEMENTS, ACTION_ANNOUNCEMENTS_REFRESH, triggerAt)
+        }
+
+        fun scheduleAnnouncementsRefreshRetry(context: Context) {
+            val prefs = runCatching { Injekt.get<AnnouncementsPreferences>() }.getOrNull() ?: return
+            if (prefs.autoRefresh().get().durationMillis() == null) return
+            val triggerAt = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(RETRY_DELAY_MINUTES)
+            armAlarmClock(context, REQUEST_ANNOUNCEMENTS, ACTION_ANNOUNCEMENTS_REFRESH, triggerAt)
         }
 
         fun scheduleAlertSync(context: Context, forceFromNow: Boolean = false) {
@@ -146,14 +180,14 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
                 return
             }
             val triggerAt = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(ALERT_SYNC_INTERVAL_HOURS)
-            armAlarm(context, REQUEST_ALERT_SYNC, ACTION_ALERT_SYNC, triggerAt)
+            armAlarmClock(context, REQUEST_ALERT_SYNC, ACTION_ALERT_SYNC, triggerAt)
         }
 
         /** Short follow-up wakeup after a series episode airs so the next episode alarm gets armed even under Doze. */
         fun scheduleAlertSyncSoon(context: Context) {
             if (ScheduleNotifications.seriesMediaIds().isEmpty()) return
             val triggerAt = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(ALERT_SYNC_RETRY_MINUTES)
-            armAlarm(context, REQUEST_ALERT_SYNC, ACTION_ALERT_SYNC, triggerAt)
+            armAlarmClock(context, REQUEST_ALERT_SYNC, ACTION_ALERT_SYNC, triggerAt)
         }
 
         private fun frequencyToMillis(freq: SchedulePreferences.AutoRefreshFrequency): Long = when (freq) {
@@ -172,7 +206,7 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
                 data = Uri.parse("hikaru://auto-refresh/$action")
             }
 
-        private fun armAlarm(context: Context, requestCode: Int, action: String, triggerAtMillis: Long) {
+        private fun armAlarmClock(context: Context, requestCode: Int, action: String, triggerAtMillis: Long) {
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val pendingIntent = PendingIntent.getBroadcast(
                 context,
@@ -180,13 +214,25 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
                 buildIntent(context, action),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+            val showIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val showPendingIntent = PendingIntent.getActivity(
+                context,
+                requestCode,
+                showIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
             runCatching {
                 val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
                 if (canExact) {
-                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
+                    val info = AlarmManager.AlarmClockInfo(triggerAtMillis, showPendingIntent)
+                    alarmManager.setAlarmClock(info, pendingIntent)
                 } else {
                     alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
                 }
+            }.recoverCatching {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
             }
         }
 
@@ -207,7 +253,10 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
                 buildIntent(context, action),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            runCatching { alarmManager.cancel(pendingIntent) }
+            runCatching {
+                alarmManager.cancel(pendingIntent)
+                pendingIntent.cancel()
+            }
         }
     }
 }

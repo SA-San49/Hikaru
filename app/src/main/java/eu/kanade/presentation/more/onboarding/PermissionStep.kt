@@ -35,6 +35,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import eu.kanade.presentation.util.rememberRequestPackageInstallsPermissionState
 import eu.kanade.tachiyomi.util.system.launchRequestPackageInstallsPermission
+import mihon.feature.airingschedule.notification.ScheduleNotifications
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.secondaryItemAlpha
@@ -43,6 +44,7 @@ internal class PermissionStep : OnboardingStep {
 
     private var notificationGranted by mutableStateOf(false)
     private var batteryGranted by mutableStateOf(false)
+    private var exactAlarmGranted by mutableStateOf(false)
 
     override val isComplete: Boolean = true
 
@@ -64,6 +66,7 @@ internal class PermissionStep : OnboardingStep {
                     }
                     batteryGranted = context.getSystemService<PowerManager>()!!
                         .isIgnoringBatteryOptimizations(context.packageName)
+                    exactAlarmGranted = ScheduleNotifications.canScheduleExactAlarms(context)
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -94,6 +97,15 @@ internal class PermissionStep : OnboardingStep {
                     subtitle = stringResource(MR.strings.onboarding_permission_notifications_description),
                     granted = notificationGranted,
                     onButtonClick = { permissionRequester.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                )
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PermissionItem(
+                    title = "Alarms & reminders",
+                    subtitle = "Allows exact schedule episode notifications and reliable background auto-refresh even when closed for weeks",
+                    granted = exactAlarmGranted,
+                    onButtonClick = { ScheduleNotifications.requestExactAlarmPermission(context) },
                 )
             }
 

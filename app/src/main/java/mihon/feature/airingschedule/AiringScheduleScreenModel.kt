@@ -955,8 +955,8 @@ class AiringScheduleScreenModel(
                 onlyLibrary = onlyLibrary,
                 showAdult = showAdult,
                 posterOptions = currentPosterOptions(),
-                notifyOnceMediaIds = schedulePrefs.notifyOnceMediaIds().get(),
-                notifySeriesMediaIds = schedulePrefs.notifySeriesMediaIds().get(),
+                notifyOnceMediaIds = ScheduleNotifications.effectiveOnceIds(filtered),
+                notifySeriesMediaIds = ScheduleNotifications.effectiveSeriesIds(filtered),
             )
         }
     }
@@ -995,8 +995,8 @@ class AiringScheduleScreenModel(
                 onlyLibrary = onlyLibrary,
                 showAdult = showAdult,
                 posterOptions = currentPosterOptions(),
-                notifyOnceMediaIds = schedulePrefs.notifyOnceMediaIds().get(),
-                notifySeriesMediaIds = schedulePrefs.notifySeriesMediaIds().get(),
+                notifyOnceMediaIds = ScheduleNotifications.effectiveOnceIds(filtered),
+                notifySeriesMediaIds = ScheduleNotifications.effectiveSeriesIds(filtered),
             )
         }
     }
@@ -1046,26 +1046,31 @@ class AiringScheduleScreenModel(
     fun toggleNotifyOnce(entry: AiringScheduleEntry) {
         val mediaId = entry.mediaId
         val title = entry.displayTitle(schedulePrefs.titleLanguage().get())
-        if (ScheduleNotifications.isOnce(mediaId) && !ScheduleNotifications.isSeries(mediaId)) {
-            ScheduleNotifications.setOnce(mediaId, false)
-            ScheduleNotifications.cancelAllForMedia(application, mediaId)
+        val matchedOnce = ScheduleNotifications.matchesSubscribedOnce(entry)
+        val matchedSeries = ScheduleNotifications.matchesSubscribedSeries(entry)
+        if (matchedOnce && !matchedSeries) {
+            ScheduleNotifications.cancelMatching(application, entry)
             application.toast("Alert cancelled for $title")
             applyWeeklyFilters()
             applyMonthlyFilters()
             return
         }
-        val wasSeries = ScheduleNotifications.isSeries(mediaId)
+        val wasSeries = matchedSeries
         screenModelScope.launch {
             val target = resolveNextAlertTarget(entry)
             if (wasSeries) {
-                ScheduleNotifications.setSeries(mediaId, false)
+                ScheduleNotifications.matchingSeriesIds(entry).forEach { id ->
+                    ScheduleNotifications.setSeries(id, false)
+                }
                 if (ScheduleNotifications.seriesMediaIds().isEmpty()) {
                     AiringAlertSyncWorker.cancelAll(application)
                 }
             }
-            ScheduleNotifications.cancelAllForMedia(application, mediaId)
+            ScheduleNotifications.cancelMatching(application, entry)
             if (target != null && ScheduleNotifications.ensureScheduled(application, target)) {
-                ScheduleNotifications.setOnce(mediaId, true)
+                ScheduleNotifications.rememberMeta(entry)
+                ScheduleNotifications.rememberMeta(target)
+                ScheduleNotifications.setOnce(target.mediaId, true)
                 application.toast(
                     buildString {
                         if (wasSeries) {
@@ -1092,21 +1097,28 @@ class AiringScheduleScreenModel(
     fun toggleNotifySeries(entry: AiringScheduleEntry) {
         val mediaId = entry.mediaId
         val title = entry.displayTitle(schedulePrefs.titleLanguage().get())
-        if (ScheduleNotifications.isSeries(mediaId)) {
-            ScheduleNotifications.endSeries(application, mediaId)
-            ScheduleNotifications.setOnce(mediaId, false)
+        if (ScheduleNotifications.matchesSubscribedSeries(entry)) {
+            ScheduleNotifications.cancelMatching(application, entry)
+            if (ScheduleNotifications.seriesMediaIds().isEmpty()) {
+                AiringAlertSyncWorker.cancelAll(application)
+            }
             application.toast("Stopped alerts for every episode of $title")
             applyWeeklyFilters()
             applyMonthlyFilters()
             return
         }
+        ScheduleNotifications.cancelMatching(application, entry)
+        ScheduleNotifications.rememberMeta(entry)
         ScheduleNotifications.setOnce(mediaId, false)
         ScheduleNotifications.setSeries(mediaId, true)
         val delay = ScheduleNotifications.currentDelayMinutes()
         val combined = (allWeeklyEntries + sharedMonthlyCache.values.flatMap { it.entries })
             .distinctBy { it.scheduleId }
         combined
-            .filter { it.mediaId == mediaId && ScheduleNotifications.isUpcoming(it, delay) }
+            .filter {
+                ScheduleNotifications.isUpcoming(it, delay) &&
+                    (it.mediaId == mediaId || ScheduleNotifications.matchesSubscribedSeries(it))
+            }
             .forEach { ScheduleNotifications.ensureScheduled(application, it) }
         AiringAlertSyncWorker.ensurePeriodic(application)
         AiringAlertSyncWorker.enqueueNow(application)
@@ -1137,12 +1149,29 @@ class AiringScheduleScreenModel(
     }
 
     private fun rescheduleSeriesAlarms() {
-        val seriesIds = ScheduleNotifications.seriesMediaIds()
-        if (seriesIds.isEmpty()) return
+        val hasAny = ScheduleNotifications.seriesMediaIds().isNotEmpty() ||
+            ScheduleNotifications.onceMediaIds().isNotEmpty()
+        if (!hasAny) return
         val delay = ScheduleNotifications.currentDelayMinutes()
         allWeeklyEntries
-            .filter { it.mediaId in seriesIds && ScheduleNotifications.isUpcoming(it, delay) }
-            .forEach { ScheduleNotifications.ensureScheduled(application, it) }
+            .filter {
+                ScheduleNotifications.isUpcoming(it, delay) &&
+                    (
+                        ScheduleNotifications.matchesSubscribedSeries(it) ||
+                            ScheduleNotifications.matchesSubscribedOnce(it)
+                        )
+            }
+            .forEach { entry ->
+                if (entry.mediaId > 0) {
+                    ScheduleNotifications.matchingSeriesIds(entry).forEach { id ->
+                        if (id < 0) ScheduleNotifications.updateResolvedAniListId(id, entry.mediaId)
+                    }
+                    ScheduleNotifications.matchingOnceIds(entry).forEach { id ->
+                        if (id < 0) ScheduleNotifications.updateResolvedAniListId(id, entry.mediaId)
+                    }
+                }
+                ScheduleNotifications.ensureScheduled(application, entry)
+            }
     }
 
     fun selectDay(day: DayOfWeek) {

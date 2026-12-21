@@ -56,4 +56,11 @@ class AnnouncementsPreferences(private val preferenceStore: PreferenceStore) {
         "announcements_auto_refresh",
         AnnouncementAutoRefresh.ONE_DAY,
     )
+
+    /**
+     * When enabled, every loaded title (including scrolled pages beyond 300 non-18+ / 50 18+)
+     * is persisted in the compressed feed cache and reused without re-fetching from AniList.
+     */
+    fun fullCacheLoadedTitles() =
+        preferenceStore.getBoolean("announcements_full_cache_loaded_titles", false)
 }

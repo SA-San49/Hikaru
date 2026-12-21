@@ -168,14 +168,29 @@ class ScheduleDataRefreshWorker(
                 nextWeekUrls = nextWeekUrls,
             )
 
-            val seriesIds = schedulePrefs.notifySeriesMediaIds().get()
-            val onceIds = schedulePrefs.notifyOnceMediaIds().get()
-            val trackedIds = seriesIds + onceIds
-            if (trackedIds.isNotEmpty()) {
+            val hasTracked = schedulePrefs.notifySeriesMediaIds().get().isNotEmpty() ||
+                schedulePrefs.notifyOnceMediaIds().get().isNotEmpty()
+            if (hasTracked) {
                 val delayMinutes = ScheduleNotifications.currentDelayMinutes()
                 result.entries
-                    .filter { it.mediaId.toString() in trackedIds && ScheduleNotifications.isUpcoming(it, delayMinutes) }
-                    .forEach { ScheduleNotifications.ensureScheduled(context, it) }
+                    .filter {
+                        ScheduleNotifications.isUpcoming(it, delayMinutes) &&
+                            (
+                                ScheduleNotifications.matchesSubscribedSeries(it) ||
+                                    ScheduleNotifications.matchesSubscribedOnce(it)
+                                )
+                    }
+                    .forEach { entry ->
+                        if (entry.mediaId > 0) {
+                            ScheduleNotifications.matchingSeriesIds(entry).forEach { id ->
+                                if (id < 0) ScheduleNotifications.updateResolvedAniListId(id, entry.mediaId)
+                            }
+                            ScheduleNotifications.matchingOnceIds(entry).forEach { id ->
+                                if (id < 0) ScheduleNotifications.updateResolvedAniListId(id, entry.mediaId)
+                            }
+                        }
+                        ScheduleNotifications.ensureScheduled(context, entry)
+                    }
             }
 
             schedulePrefs.scheduleLastAutoRefresh().set(System.currentTimeMillis())
@@ -186,6 +201,7 @@ class ScheduleDataRefreshWorker(
             Result.success()
         } catch (e: Exception) {
             schedulePrefs.recordFetchFailure(primarySource, e.message)
+            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleScheduleRefreshRetry(context)
             Result.retry()
         }
     }

@@ -12,7 +12,9 @@ import eu.kanade.tachiyomi.data.notification.Notifications
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import mihon.feature.airingschedule.AiringScheduleEntry
+import eu.kanade.tachiyomi.ui.main.MainActivity
 import mihon.feature.airingschedule.SchedulePreferences
+import mihon.feature.airingschedule.util.ScheduleTitleMatcher
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
@@ -38,6 +40,13 @@ object ScheduleNotifications {
     data class PendingAlarm(
         val entry: AiringScheduleEntry,
         val triggerAtSeconds: Long,
+    )
+
+    @Serializable
+    data class SubscriptionMeta(
+        val mediaId: Int,
+        val titles: List<String> = emptyList(),
+        val resolvedAniListId: Int? = null,
     )
 
     fun alarmKey(mediaId: Int, episode: Int): String = "$mediaId:$episode"
@@ -91,16 +100,154 @@ object ScheduleNotifications {
         val pref = schedulePreferences.notifyOnceMediaIds()
         val key = mediaId.toString()
         pref.set(if (enabled) pref.get() + key else pref.get() - key)
+        if (!enabled) pruneUnusedMetaLocked()
     }
 
     fun setSeries(mediaId: Int, enabled: Boolean) = locked {
         val pref = schedulePreferences.notifySeriesMediaIds()
         val key = mediaId.toString()
         pref.set(if (enabled) pref.get() + key else pref.get() - key)
+        if (!enabled) pruneUnusedMetaLocked()
     }
 
     fun seriesMediaIds(): Set<Int> =
         schedulePreferences.notifySeriesMediaIds().get().mapNotNull { it.toIntOrNull() }.toSet()
+
+    fun onceMediaIds(): Set<Int> =
+        schedulePreferences.notifyOnceMediaIds().get().mapNotNull { it.toIntOrNull() }.toSet()
+
+    fun hasActiveSeries(): Boolean = seriesMediaIds().isNotEmpty()
+
+    private fun readMetaLocked(): MutableMap<String, SubscriptionMeta> = runCatching {
+        json.decodeFromString<Map<String, SubscriptionMeta>>(schedulePreferences.notifySubscriptionsMeta().get())
+    }.getOrDefault(emptyMap()).toMutableMap()
+
+    private fun writeMetaLocked(map: Map<String, SubscriptionMeta>) {
+        schedulePreferences.notifySubscriptionsMeta().set(json.encodeToString(map))
+    }
+
+    private fun candidateTitles(entry: AiringScheduleEntry): List<String> =
+        ScheduleTitleMatcher.candidateTitlesFromEntry(entry).filter { it.isNotBlank() }.distinct()
+
+    fun rememberMeta(entry: AiringScheduleEntry) = locked {
+        val key = entry.mediaId.toString()
+        val metaMap = readMetaLocked()
+        val existing = metaMap[key]
+        val mergedTitles = ((existing?.titles.orEmpty()) + candidateTitles(entry))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(8)
+        val aniListId = if (entry.mediaId > 0) entry.mediaId else existing?.resolvedAniListId
+        metaMap[key] = SubscriptionMeta(
+            mediaId = entry.mediaId,
+            titles = mergedTitles,
+            resolvedAniListId = aniListId,
+        )
+        writeMetaLocked(metaMap)
+    }
+
+    fun getMeta(mediaId: Int): SubscriptionMeta? = locked {
+        readMetaLocked()[mediaId.toString()]
+    }
+
+    fun updateResolvedAniListId(mediaId: Int, aniListId: Int) = locked {
+        if (aniListId <= 0) return@locked
+        val key = mediaId.toString()
+        val metaMap = readMetaLocked()
+        val existing = metaMap[key] ?: SubscriptionMeta(mediaId = mediaId)
+        if (existing.resolvedAniListId != aniListId) {
+            metaMap[key] = existing.copy(resolvedAniListId = aniListId)
+            writeMetaLocked(metaMap)
+        }
+    }
+
+    private fun pruneUnusedMetaLocked() {
+        val activeKeys = schedulePreferences.notifyOnceMediaIds().get() +
+            schedulePreferences.notifySeriesMediaIds().get()
+        val metaMap = readMetaLocked()
+        val filtered = metaMap.filterKeys { it in activeKeys }
+        if (filtered.size != metaMap.size) writeMetaLocked(filtered)
+    }
+
+    private fun matchingSubscribedIdsLocked(
+        entry: AiringScheduleEntry,
+        subscribedIds: Set<String>,
+    ): Set<Int> {
+        if (subscribedIds.isEmpty()) return emptySet()
+        val matched = mutableSetOf<Int>()
+        val directKey = entry.mediaId.toString()
+        if (directKey in subscribedIds) {
+            matched += entry.mediaId
+        }
+        val metaMap = readMetaLocked()
+        val entryTitles = candidateTitles(entry)
+        subscribedIds.forEach { rawId ->
+            val id = rawId.toIntOrNull() ?: return@forEach
+            val meta = metaMap[rawId] ?: return@forEach
+            if (entry.mediaId > 0 && meta.resolvedAniListId == entry.mediaId) {
+                matched += id
+            } else if (meta.titles.isNotEmpty() && entryTitles.any { ScheduleTitleMatcher.matchesAny(it, meta.titles) }) {
+                matched += id
+            }
+        }
+        return matched
+    }
+
+    fun matchesSubscribedOnce(entry: AiringScheduleEntry): Boolean = locked {
+        matchingSubscribedIdsLocked(entry, schedulePreferences.notifyOnceMediaIds().get()).isNotEmpty()
+    }
+
+    fun matchesSubscribedSeries(entry: AiringScheduleEntry): Boolean = locked {
+        matchingSubscribedIdsLocked(entry, schedulePreferences.notifySeriesMediaIds().get()).isNotEmpty()
+    }
+
+    fun effectiveOnceIds(entries: List<AiringScheduleEntry>): Set<String> = locked {
+        val once = schedulePreferences.notifyOnceMediaIds().get()
+        if (once.isEmpty()) return@locked emptySet()
+        val result = once.toMutableSet()
+        entries.forEach { entry ->
+            if (matchingSubscribedIdsLocked(entry, once).isNotEmpty()) {
+                result += entry.mediaId.toString()
+            }
+        }
+        result
+    }
+
+    fun effectiveSeriesIds(entries: List<AiringScheduleEntry>): Set<String> = locked {
+        val series = schedulePreferences.notifySeriesMediaIds().get()
+        if (series.isEmpty()) return@locked emptySet()
+        val result = series.toMutableSet()
+        entries.forEach { entry ->
+            if (matchingSubscribedIdsLocked(entry, series).isNotEmpty()) {
+                result += entry.mediaId.toString()
+            }
+        }
+        result
+    }
+
+    fun matchingSeriesIds(entry: AiringScheduleEntry): Set<Int> = locked {
+        matchingSubscribedIdsLocked(entry, schedulePreferences.notifySeriesMediaIds().get())
+    }
+
+    fun matchingOnceIds(entry: AiringScheduleEntry): Set<Int> = locked {
+        matchingSubscribedIdsLocked(entry, schedulePreferences.notifyOnceMediaIds().get())
+    }
+
+    fun cancelMatching(context: Context, entry: AiringScheduleEntry) = locked {
+        val oncePref = schedulePreferences.notifyOnceMediaIds()
+        val seriesPref = schedulePreferences.notifySeriesMediaIds()
+        val ids = matchingSubscribedIdsLocked(entry, oncePref.get()) +
+            matchingSubscribedIdsLocked(entry, seriesPref.get()) +
+            entry.mediaId
+        val keySet = ids.map { it.toString() }.toSet()
+        oncePref.set(oncePref.get() - keySet)
+        seriesPref.set(seriesPref.get() - keySet)
+        ids.forEach { id ->
+            cancelAllForMediaLocked(context, id)
+        }
+        pruneUnusedMetaLocked()
+    }
 
     // endregion
 
@@ -207,12 +354,25 @@ object ScheduleNotifications {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val showIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val showPendingIntent = PendingIntent.getActivity(
+            context,
+            requestCode(entry.mediaId, entry.episode),
+            showIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return runCatching {
             if (canScheduleExactAlarms(context)) {
-                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
+                val alarmClockInfo = AlarmManager.AlarmClockInfo(triggerAtMillis, showPendingIntent)
+                alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
             } else {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
             }
+        }.recoverCatching {
+            // Fallback in case a custom OEM ROM throws SecurityException on setAlarmClock.
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
         }.isSuccess
     }
 
@@ -240,6 +400,10 @@ object ScheduleNotifications {
     }
 
     fun cancelAllForMedia(context: Context, mediaId: Int) = locked {
+        cancelAllForMediaLocked(context, mediaId)
+    }
+
+    private fun cancelAllForMediaLocked(context: Context, mediaId: Int) {
         val pending = readPending()
         val episodes = pending.values.filter { it.entry.mediaId == mediaId }.map { it.entry.episode } +
             schedulePreferences.scheduledAlarmKeys().get()
@@ -284,7 +448,12 @@ object ScheduleNotifications {
                     }
                 }
                 AiringAlertPolicy.isWithinMissedGrace(triggerAt, now) && key !in delivered -> {
+                    // Cancel stale future alarm in case delay was shortened past now.
+                    cancelAlarm(context, alarm.entry.mediaId, alarm.entry.episode)
                     overdue.add(toPayload(alarm.entry))
+                }
+                else -> {
+                    cancelAlarm(context, alarm.entry.mediaId, alarm.entry.episode)
                 }
             }
         }
@@ -296,7 +465,10 @@ object ScheduleNotifications {
         val oncePref = schedulePreferences.notifyOnceMediaIds()
         val once = oncePref.get()
         val stillArmed = once.filter { it in armedMedia }.toSet()
-        if (stillArmed.size != once.size) oncePref.set(stillArmed)
+        if (stillArmed.size != once.size) {
+            oncePref.set(stillArmed)
+            pruneUnusedMetaLocked()
+        }
 
         return overdue
     }
@@ -343,9 +515,39 @@ object ScheduleNotifications {
         if (isOnce(mediaId) && !hasPendingAlarm(mediaId)) {
             setOnce(mediaId, false)
         }
-        if (isSeries(mediaId)) {
+        if (mediaId > 0) {
+            locked {
+                val oncePref = schedulePreferences.notifyOnceMediaIds()
+                val metaMap = readMetaLocked()
+                val resolvedMatches = oncePref.get().filter { rawId ->
+                    metaMap[rawId]?.resolvedAniListId == mediaId &&
+                        rawId.toIntOrNull()?.let { id ->
+                            !readPending().values.any { it.entry.mediaId == id }
+                        } == true
+                }.toSet()
+                if (resolvedMatches.isNotEmpty()) {
+                    oncePref.set(oncePref.get() - resolvedMatches)
+                    pruneUnusedMetaLocked()
+                }
+            }
+        }
+        val matchingSeries = locked {
+            val series = schedulePreferences.notifySeriesMediaIds().get()
+            val metaMap = readMetaLocked()
+            val ids = mutableSetOf<Int>()
+            if (mediaId.toString() in series) ids += mediaId
+            series.forEach { rawId ->
+                val meta = metaMap[rawId] ?: return@forEach
+                if (mediaId > 0 && meta.resolvedAniListId == mediaId) {
+                    rawId.toIntOrNull()?.let { ids += it }
+                }
+            }
+            ids
+        }
+        if (matchingSeries.isNotEmpty()) {
             if (AiringAlertPolicy.isFinalEpisode(episode, totalEpisodes)) {
-                endSeries(context, mediaId)
+                matchingSeries.forEach { endSeries(context, it) }
+                if (mediaId !in matchingSeries) cancelAllForMedia(context, mediaId)
             } else {
                 AiringAlertSyncWorker.enqueueNow(context, initialDelayMinutes = NEXT_EPISODE_LOOKUP_DELAY_MIN)
                 AutoRefreshAlarmReceiver.scheduleAlertSyncSoon(context)

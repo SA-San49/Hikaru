@@ -52,6 +52,19 @@ class AnnouncementsRepository(
         val newEntries: List<AnnouncementEntry>,
         val hasNextPage: Boolean,
         val page: Int,
+        val fromCache: Boolean = false,
+    )
+
+    data class CacheStats(
+        val savedCount: Int,
+        val tempCount: Int,
+    )
+
+    private data class CachedOverflowPage(
+        val entries: List<AnnouncementEntry>,
+        val hasNextPage: Boolean,
+        val includeAdult: Boolean,
+        val savedAt: Long,
     )
 
     @Serializable
@@ -60,6 +73,8 @@ class AnnouncementsRepository(
         val scopeName: String,
         val signaturesById: Map<Int, String> = emptyMap(),
         val entries: List<AnnouncementEntry>,
+        val persistedOverflowPages: Set<Int> = emptySet(),
+        val enrichmentAttemptedAt: Map<Int, Long> = emptyMap(),
     )
 
     @Serializable
@@ -80,6 +95,8 @@ class AnnouncementsRepository(
     private val entriesByIdCache = ConcurrentHashMap<Int, AnnouncementEntry>()
     private val signaturesByIdCache = ConcurrentHashMap<Int, String>()
     private val notesByIdCache = ConcurrentHashMap<Int, AnnouncementNote>()
+    private val persistedOverflowPages = ConcurrentHashMap.newKeySet<Int>()
+    private val enrichmentAttemptedAt = ConcurrentHashMap<Int, Long>()
 
     @Volatile
     private var cachedScopeName: String = ""
@@ -103,26 +120,29 @@ class AnnouncementsRepository(
         val autoDue = isAutoRefreshDue()
 
         if (!forceRefresh && !scopeExpanded && !autoDue && cached.isNotEmpty()) {
+            // Only enrich titles that haven't been attempted within the cooldown window.
             enrichTitlesInBackground(cached)
             return@withIOContext Result.Success(mergeWithActiveOverflow(cached), fromCache = true)
         }
 
-        if (!forceRefresh && !scopeExpanded && autoDue && cached.isNotEmpty()) {
+        if (!scopeExpanded && cached.isNotEmpty()) {
             val diffResult = runCatching {
                 performIncrementalAutoRefresh(requestedScope)
             }.onFailure { e ->
                 if (e is CancellationException) throw e
-                logcat(LogPriority.WARN, e) { "Incremental auto-refresh failed, falling back to cache" }
+                logcat(LogPriority.WARN, e) { "Incremental refresh failed, falling back to cache" }
             }.getOrNull()
             if (diffResult != null && diffResult.isNotEmpty()) {
                 val newCount = countNewEntries(previousById, diffResult)
-                recordAutoRefreshOutcome(succeeded = true, newCount = newCount)
+                if (!forceRefresh && autoDue) {
+                    recordAutoRefreshOutcome(succeeded = true, newCount = newCount)
+                }
                 checkWatchlistForConfirmedDates(diffResult, previousById = previousById)
                 enrichTitlesInBackground(diffResult)
                 return@withIOContext Result.Success(mergeWithActiveOverflow(diffResult), fromCache = false)
             }
-            recordAutoRefreshOutcome(succeeded = false, newCount = 0)
-            if (cached.isNotEmpty()) {
+            if (!forceRefresh && autoDue) {
+                recordAutoRefreshOutcome(succeeded = false, newCount = 0)
                 return@withIOContext Result.Success(mergeWithActiveOverflow(cached), fromCache = true)
             }
         }
@@ -161,37 +181,87 @@ class AnnouncementsRepository(
         ensureFeedLoadedInMemory()
         ensureNotesLoadedInMemory()
         purgeExpiredTempCaches()
+        val fullCache = preferences.fullCacheLoadedTitles().get()
+        var targetPage = page
+        // Skip straight past already-persisted pages when Full Cache is enabled to avoid empty churn.
+        if (fullCache) {
+            while (targetPage in persistedOverflowPages) {
+                targetPage++
+            }
+        }
+
+        // 1. Check active 5-min in-memory temp page cache first (0 network calls).
+        tempOverflowPages[targetPage]?.let { cachedPage ->
+            val coversAdult = !includeAdult || cachedPage.includeAdult
+            if (coversAdult && System.currentTimeMillis() - cachedPage.savedAt <= TEMP_CACHE_TTL_MS) {
+                return@withIOContext LoadMoreOutcome(
+                    newEntries = cachedPage.entries,
+                    hasNextPage = cachedPage.hasNextPage,
+                    page = targetPage,
+                    fromCache = true,
+                )
+            }
+        }
+
         val scope = preferences.fetchScope().get()
-        val mainPage = api.fetchUpcomingPage(page = page, isAdult = false, scope = scope)
-        val adultPage = if (includeAdult && page <= MAX_ADULT_EXTRA_PAGES) {
+        val mainPage = api.fetchUpcomingPage(page = targetPage, isAdult = false, scope = scope)
+        val adultPage = if (includeAdult && targetPage <= MAX_ADULT_EXTRA_PAGES) {
             runCatching {
-                api.fetchUpcomingPage(page = page, isAdult = true, scope = scope)
+                api.fetchUpcomingPage(page = targetPage, isAdult = true, scope = scope)
             }.getOrNull()
         } else {
             null
         }
         val combined = pruneAired(mainPage.entries + adultPage?.entries.orEmpty())
+            .distinctBy { it.mediaId }
+        val hasNext = mainPage.hasNextPage || (adultPage?.hasNextPage == true)
         val now = System.currentTimeMillis()
-        val newlyShown = mutableListOf<AnnouncementEntry>()
         val pinnedIds = preferences.watchlistMediaIds().get()
 
+        // Always record tiny index notes for future auto-refresh and release alerts.
         synchronized(notesLock) {
             combined.forEach { entry ->
                 recordNoteLocked(entry, now, isPinned = entry.mediaId.toString() in pinnedIds)
-                if (!entriesByIdCache.containsKey(entry.mediaId)) {
-                    tempOverflowById[entry.mediaId] = entry
-                    tempOverflowTimestamps[entry.mediaId] = now
-                    newlyShown += entry
-                }
             }
             pruneAiredNotesLocked(now)
             writeNotesEnvelopeLocked()
         }
 
+        // Prefer already-cached versions of any duplicate IDs instead of overwriting enriched titles.
+        val resolvedEntries = combined.map { fresh ->
+            entriesByIdCache[fresh.mediaId] ?: tempOverflowById[fresh.mediaId] ?: fresh
+        }
+
+        if (fullCache) {
+            synchronized(feedLock) {
+                resolvedEntries.forEach { entry ->
+                    entriesByIdCache.putIfAbsent(entry.mediaId, entry)
+                    signaturesByIdCache.putIfAbsent(entry.mediaId, entrySignature(entry))
+                }
+                persistedOverflowPages += targetPage
+                writeFeedEnvelope(entriesByIdCache, scope, updateTimestamp = false)
+            }
+        } else {
+            resolvedEntries.forEach { entry ->
+                if (!entriesByIdCache.containsKey(entry.mediaId)) {
+                    tempOverflowById[entry.mediaId] = entry
+                    tempOverflowTimestamps[entry.mediaId] = now
+                }
+            }
+        }
+
+        tempOverflowPages[targetPage] = CachedOverflowPage(
+            entries = resolvedEntries,
+            hasNextPage = hasNext,
+            includeAdult = includeAdult,
+            savedAt = now,
+        )
+
         LoadMoreOutcome(
-            newEntries = combined,
-            hasNextPage = mainPage.hasNextPage || (adultPage?.hasNextPage == true),
-            page = page,
+            newEntries = resolvedEntries,
+            hasNextPage = hasNext,
+            page = targetPage,
+            fromCache = false,
         )
     }
 
@@ -268,10 +338,19 @@ class AnnouncementsRepository(
             writeNotesEnvelopeLocked()
         }
 
+        val fullCache = preferences.fullCacheLoadedTitles().get()
         val (core, overflow) = selectCoreAndOverflow(cleaned, pinnedIds)
-        val byId = LinkedHashMap<Int, AnnouncementEntry>(core.size)
-        val sigs = LinkedHashMap<Int, String>(core.size)
-        core.forEach { entry ->
+        val persistedEntries = if (fullCache) {
+            val combined = LinkedHashMap<Int, AnnouncementEntry>(entriesByIdCache.size + cleaned.size)
+            pruneAired(entriesByIdCache.values.toList()).forEach { combined[it.mediaId] = it }
+            cleaned.forEach { combined[it.mediaId] = it }
+            sortCoreDisplay(combined.values.toList())
+        } else {
+            core
+        }
+        val byId = LinkedHashMap<Int, AnnouncementEntry>(persistedEntries.size)
+        val sigs = LinkedHashMap<Int, String>(persistedEntries.size)
+        persistedEntries.forEach { entry ->
             byId[entry.mediaId] = entry
             sigs[entry.mediaId] = entrySignature(entry)
         }
@@ -283,12 +362,14 @@ class AnnouncementsRepository(
             cachedScopeName = requestedScope.name
             writeFeedEnvelope(byId, requestedScope, updateTimestamp = true)
         }
-        // Any non-core titles fetched in this session expire after 5 minutes in temp memory.
-        overflow.forEach { entry ->
-            tempOverflowById[entry.mediaId] = entry
-            tempOverflowTimestamps[entry.mediaId] = now
+        if (!fullCache) {
+            // Any non-core titles fetched in this session expire after 5 minutes in temp memory.
+            overflow.forEach { entry ->
+                tempOverflowById[entry.mediaId] = entry
+                tempOverflowTimestamps[entry.mediaId] = now
+            }
         }
-        return core
+        return persistedEntries
     }
 
     /**
@@ -416,9 +497,10 @@ class AnnouncementsRepository(
             writeNotesEnvelopeLocked()
         }
 
-        val (core, _) = selectCoreAndOverflow(cleanedAll, pinnedIds)
-        val coreMap = LinkedHashMap<Int, AnnouncementEntry>(core.size)
-        core.forEach {
+        val fullCache = preferences.fullCacheLoadedTitles().get()
+        val kept = if (fullCache) sortCoreDisplay(cleanedAll) else selectCoreAndOverflow(cleanedAll, pinnedIds).first
+        val coreMap = LinkedHashMap<Int, AnnouncementEntry>(kept.size)
+        kept.forEach {
             coreMap[it.mediaId] = it
             newSigs[it.mediaId] = entrySignature(it)
         }
@@ -437,7 +519,7 @@ class AnnouncementsRepository(
             )
             AnnouncementNotifications.notifyConfirmedReleaseDates(context, newlyConfirmedFromNotes)
         }
-        return core
+        return kept
     }
 
     private suspend fun fetchPrimaryOrFallback(scope: AnnouncementFetchScope): List<AnnouncementEntry> {
@@ -596,6 +678,56 @@ class AnnouncementsRepository(
         return notesByIdCache.size
     }
 
+    fun cacheStats(): CacheStats {
+        ensureFeedLoadedInMemory()
+        purgeExpiredTempCaches()
+        return CacheStats(
+            savedCount = entriesByIdCache.size,
+            tempCount = tempOverflowById.size,
+        )
+    }
+
+    fun getNextUnloadedPage(basePage: Int = 7): Int {
+        ensureFeedLoadedInMemory()
+        purgeExpiredTempCaches()
+        val maxKnown = buildSet {
+            addAll(persistedOverflowPages)
+            addAll(tempOverflowPages.keys)
+        }.maxOrNull() ?: (basePage - 1)
+        return maxOf(basePage, maxKnown + 1)
+    }
+
+    fun setFullCacheLoadedTitles(enabled: Boolean): List<AnnouncementEntry> {
+        ensureFeedLoadedInMemory()
+        purgeExpiredTempCaches()
+        val scope = preferences.fetchScope().get()
+        if (enabled) {
+            synchronized(feedLock) {
+                tempOverflowById.values.forEach { entry ->
+                    entriesByIdCache.putIfAbsent(entry.mediaId, entry)
+                    signaturesByIdCache.putIfAbsent(entry.mediaId, entrySignature(entry))
+                }
+                persistedOverflowPages.addAll(tempOverflowPages.keys)
+                writeFeedEnvelope(entriesByIdCache, scope, updateTimestamp = false)
+            }
+            return sortCoreDisplay(pruneAired(entriesByIdCache.values.toList()))
+        } else {
+            val pinnedIds = preferences.watchlistMediaIds().get()
+            synchronized(feedLock) {
+                val (core, _) = selectCoreAndOverflow(pruneAired(entriesByIdCache.values.toList()), pinnedIds)
+                entriesByIdCache.clear()
+                signaturesByIdCache.clear()
+                core.forEach {
+                    entriesByIdCache[it.mediaId] = it
+                    signaturesByIdCache[it.mediaId] = entrySignature(it)
+                }
+                persistedOverflowPages.clear()
+                writeFeedEnvelope(entriesByIdCache, scope, updateTimestamp = false)
+            }
+            return mergeWithActiveOverflow(sortCoreDisplay(pruneAired(entriesByIdCache.values.toList())))
+        }
+    }
+
     private fun enrichTitlesInBackground(entries: List<AnnouncementEntry>) {
         if (entries.isEmpty()) return
         backgroundScope.launch {
@@ -604,15 +736,21 @@ class AnnouncementsRepository(
     }
 
     private suspend fun enrichMissingEnglishTitles(entries: List<AnnouncementEntry>) {
+        val now = System.currentTimeMillis()
         val candidates = entries
             .asSequence()
             .filter { it.mediaId > 0 && !it.hasEnglishTitle }
+            .filter {
+                val lastAttempt = enrichmentAttemptedAt[it.mediaId] ?: 0L
+                now - lastAttempt > ANIZIP_COOLDOWN_MS
+            }
             .sortedByDescending { it.popularity ?: 0 }
             .take(ANIZIP_BATCH_COUNT)
             .toList()
         if (candidates.isEmpty()) return
         var anyUpdated = false
         for (item in candidates) {
+            enrichmentAttemptedAt[item.mediaId] = now
             val enTitle = api.resolveAniZipEnglishTitle(item.mediaId)
             if (!enTitle.isNullOrBlank()) {
                 val updatedEntry = applyEnglishTitleToEntry(item, enTitle)
@@ -622,7 +760,8 @@ class AnnouncementsRepository(
                 }
             }
         }
-        if (anyUpdated) {
+        // Persist attempted timestamps (and any newly-resolved English titles) so reopening won't re-query.
+        if (anyUpdated || candidates.isNotEmpty()) {
             synchronized(feedLock) {
                 val map = LinkedHashMap(entriesByIdCache)
                 writeFeedEnvelope(map, preferences.fetchScope().get(), updateTimestamp = false)
@@ -687,6 +826,13 @@ class AnnouncementsRepository(
                 val pruned = pruneAired(envelope.entries)
                 pruned.forEach { entriesByIdCache[it.mediaId] = it }
                 signaturesByIdCache.putAll(envelope.signaturesById)
+                persistedOverflowPages.clear()
+                persistedOverflowPages.addAll(envelope.persistedOverflowPages)
+                enrichmentAttemptedAt.clear()
+                val cutoff = System.currentTimeMillis() - ANIZIP_COOLDOWN_MS
+                envelope.enrichmentAttemptedAt.forEach { (id, ts) ->
+                    if (ts >= cutoff) enrichmentAttemptedAt[id] = ts
+                }
                 cachedScopeName = envelope.scopeName
             } else {
                 val legacyRaw = preferences.legacyCacheBlob().get()
@@ -778,6 +924,8 @@ class AnnouncementsRepository(
             scopeName = scope.name,
             signaturesById = HashMap(signaturesByIdCache),
             entries = entriesMap.values.toList(),
+            persistedOverflowPages = HashSet(persistedOverflowPages),
+            enrichmentAttemptedAt = HashMap(enrichmentAttemptedAt),
         )
         runCatching {
             CompressedJsonCache.writeGzip(
@@ -859,12 +1007,14 @@ class AnnouncementsRepository(
         const val TEMP_CACHE_TTL_MS = 5L * 60L * 1000L
         private const val EXTERNAL_TIMEOUT_MS = 2_500L
         private const val ANIZIP_BATCH_COUNT = 25
+        private const val ANIZIP_COOLDOWN_MS = 7L * 24L * 60L * 60L * 1000L
 
         // Strict 5-minute in-memory-only temporary caches (wiped on leave and on App.onStop).
         private val tempDetailsById = ConcurrentHashMap<Int, AnnouncementDetail>()
         private val tempDetailTimestamps = ConcurrentHashMap<Int, Long>()
         private val tempOverflowById = ConcurrentHashMap<Int, AnnouncementEntry>()
         private val tempOverflowTimestamps = ConcurrentHashMap<Int, Long>()
+        private val tempOverflowPages = ConcurrentHashMap<Int, CachedOverflowPage>()
 
         fun getTempDetail(mediaId: Int): AnnouncementDetail? {
             val detail = tempDetailsById[mediaId] ?: return null
@@ -897,6 +1047,11 @@ class AnnouncementsRepository(
                     tempOverflowTimestamps.remove(id)
                 }
             }
+            tempOverflowPages.entries.toList().forEach { (page, cachedPage) ->
+                if (now - cachedPage.savedAt > TEMP_CACHE_TTL_MS) {
+                    tempOverflowPages.remove(page)
+                }
+            }
         }
 
         /** Wipes all temporary rich detail and overflow caches immediately (called on App.onStop). */
@@ -905,6 +1060,7 @@ class AnnouncementsRepository(
             tempDetailTimestamps.clear()
             tempOverflowById.clear()
             tempOverflowTimestamps.clear()
+            tempOverflowPages.clear()
         }
     }
 }

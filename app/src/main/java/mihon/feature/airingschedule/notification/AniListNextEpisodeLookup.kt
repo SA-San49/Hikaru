@@ -35,6 +35,7 @@ class AniListNextEpisodeLookup {
         val status: String?,
         val totalEpisodes: Int?,
         val nextEpisode: AiringScheduleEntry?,
+        val candidateTitles: List<String> = emptyList(),
     )
 
     /** Fetches info for every id (AniList ids only, i.e. > 0), batched 50 per request. */
@@ -42,6 +43,42 @@ class AniListNextEpisodeLookup {
         mediaIds.filter { it > 0 }.distinct().chunked(PAGE_SIZE)
             .flatMap { fetchChunk(it) }
             .associateBy { it.mediaId }
+    }
+
+    /** Resolves a LiveChart-only title to AniList airing info (best-effort match by title). */
+    suspend fun resolveByTitle(titleCandidates: Collection<String>): MediaAiringInfo? = withIOContext {
+        val queries = titleCandidates.map { it.trim() }.filter { it.length >= 2 }.distinct().take(3)
+        for (queryTitle in queries) {
+            val payload = buildJsonObject {
+                put("query", SEARCH_QUERY)
+                putJsonObject("variables") {
+                    put("search", queryTitle)
+                }
+            }
+            val found = runCatching {
+                with(json) {
+                    val response = networkHelper.client.newCall(
+                        POST(API_URL, body = payload.toString().toRequestBody(jsonMime)),
+                    ).await()
+                    response.use {
+                        if (!it.isSuccessful) return@use emptyList()
+                        val result = it.parseAs<LookupResponse>()
+                        result.data?.page?.media.orEmpty().map { m -> m.toInfo() }
+                    }
+                }
+            }.getOrDefault(emptyList())
+            val matched = found.firstOrNull { info ->
+                val names = listOfNotNull(
+                    info.nextEpisode?.titleUserPreferred,
+                    info.nextEpisode?.titleEnglish,
+                    info.nextEpisode?.titleRomaji,
+                    info.nextEpisode?.titleNative,
+                ).ifEmpty { info.candidateTitles }
+                mihon.feature.airingschedule.util.ScheduleTitleMatcher.matchesAny(queryTitle, names)
+            }
+            if (matched != null) return@withIOContext matched
+        }
+        null
     }
 
     private suspend fun fetchChunk(ids: List<Int>): List<MediaAiringInfo> {
@@ -96,7 +133,19 @@ class AniListNextEpisodeLookup {
                 genres = genres.orEmpty(),
             )
         }
-        return MediaAiringInfo(mediaId = id, status = status, totalEpisodes = episodes, nextEpisode = next)
+        val titles = listOfNotNull(
+            title?.userPreferred,
+            title?.english,
+            title?.romaji,
+            title?.native,
+        ).filter { it.isNotBlank() }
+        return MediaAiringInfo(
+            mediaId = id,
+            status = status,
+            totalEpisodes = episodes,
+            nextEpisode = next,
+            candidateTitles = titles,
+        )
     }
 
     companion object {
@@ -104,6 +153,10 @@ class AniListNextEpisodeLookup {
         private const val PAGE_SIZE = 50
         private const val QUERY =
             "query NextAiring(\$ids:[Int],\$perPage:Int){Page(page:1,perPage:\$perPage){media(id_in:\$ids,type:ANIME)" +
+                "{id status episodes averageScore format isAdult genres title{userPreferred english romaji native}" +
+                "coverImage{extraLarge large medium}nextAiringEpisode{id airingAt episode}}}}"
+        private const val SEARCH_QUERY =
+            "query SearchNextAiring(\$search:String){Page(page:1,perPage:5){media(search:\$search,type:ANIME,sort:POPULARITY_DESC)" +
                 "{id status episodes averageScore format isAdult genres title{userPreferred english romaji native}" +
                 "coverImage{extraLarge large medium}nextAiringEpisode{id airingAt episode}}}}"
     }

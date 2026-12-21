@@ -58,6 +58,9 @@ class AnnouncementsScreenModel(
             lastAutoRefreshAt = preferences.lastAutoRefreshAt().get(),
             lastAutoRefreshNewCount = preferences.lastAutoRefreshNewCount().get(),
             lastAutoRefreshSucceeded = preferences.lastAutoRefreshSucceeded().get(),
+            fullCacheLoadedTitles = preferences.fullCacheLoadedTitles().get(),
+            cachedSavedCount = repository.cacheStats().savedCount,
+            cachedTempCount = repository.cacheStats().tempCount,
             fromCache = true,
         )
     } ?: State.Loading,
@@ -109,6 +112,9 @@ class AnnouncementsScreenModel(
             lastAutoRefreshAt = preferences.lastAutoRefreshAt().get(),
             lastAutoRefreshNewCount = preferences.lastAutoRefreshNewCount().get(),
             lastAutoRefreshSucceeded = preferences.lastAutoRefreshSucceeded().get(),
+            fullCacheLoadedTitles = preferences.fullCacheLoadedTitles().get(),
+            cachedSavedCount = repository.cacheStats().savedCount,
+            cachedTempCount = repository.cacheStats().tempCount,
         )
     }
 
@@ -158,6 +164,9 @@ class AnnouncementsScreenModel(
             val lastAutoRefreshAt: Long = 0L,
             val lastAutoRefreshNewCount: Int = 0,
             val lastAutoRefreshSucceeded: Boolean = true,
+            val fullCacheLoadedTitles: Boolean = false,
+            val cachedSavedCount: Int = 0,
+            val cachedTempCount: Int = 0,
             val isLoadingMore: Boolean = false,
             val hasMorePages: Boolean = true,
             val fromCache: Boolean,
@@ -255,7 +264,7 @@ class AnnouncementsScreenModel(
     }
 
 
-    private var nextExtraPage = 7 // Initial fetch covers pages 1..6 (300 mainstream titles).
+    private var nextExtraPage = repository.getNextUnloadedPage(7)
     private var loadMoreInFlight = false
 
     fun loadMoreAnnouncements() {
@@ -280,10 +289,13 @@ class AnnouncementsScreenModel(
                 val existingIds = latest.allEntries.asSequence().map { it.mediaId }.toHashSet()
                 val appended = outcome.newEntries.filter { it.mediaId !in existingIds }
                 val merged = (latest.allEntries + appended).toImmutableList()
+                val stats = repository.cacheStats()
                 mutableState.value = latest.copy(
                     allEntries = merged,
                     isLoadingMore = false,
                     hasMorePages = outcome.hasNextPage,
+                    cachedSavedCount = stats.savedCount,
+                    cachedTempCount = stats.tempCount,
                 )
                 if (appended.isNotEmpty()) {
                     refreshLibraryMatches(merged, forceRefresh = false)
@@ -772,6 +784,9 @@ class AnnouncementsScreenModel(
                     showCatalog = latest?.showCatalog ?: preferences.showCatalog().get(),
                     autoRefresh = latest?.autoRefresh ?: preferences.autoRefresh().get(),
                     notifyReleaseDates = latest?.notifyReleaseDates ?: preferences.notifyReleaseDates().get(),
+                    fullCacheLoadedTitles = preferences.fullCacheLoadedTitles().get(),
+                    cachedSavedCount = repository.cacheStats().savedCount,
+                    cachedTempCount = repository.cacheStats().tempCount,
                     lastAutoRefreshAt = preferences.lastAutoRefreshAt().get(),
                     lastAutoRefreshNewCount = preferences.lastAutoRefreshNewCount().get(),
                     lastAutoRefreshSucceeded = preferences.lastAutoRefreshSucceeded().get(),
@@ -876,6 +891,30 @@ class AnnouncementsScreenModel(
         val current = mutableState.value as? State.Success ?: return
         preferences.notifyReleaseDates().set(enabled)
         mutableState.value = current.copy(notifyReleaseDates = enabled)
+    }
+
+    fun setFullCacheLoadedTitles(enabled: Boolean) {
+        val current = mutableState.value as? State.Success ?: return
+        preferences.fullCacheLoadedTitles().set(enabled)
+        screenModelScope.launch {
+            val updatedEntries = repository.setFullCacheLoadedTitles(enabled)
+            val stats = repository.cacheStats()
+            nextExtraPage = repository.getNextUnloadedPage(7)
+            val latest = mutableState.value as? State.Success ?: return@launch
+            mutableState.value = latest.copy(
+                allEntries = updatedEntries.toImmutableList(),
+                fullCacheLoadedTitles = enabled,
+                cachedSavedCount = stats.savedCount,
+                cachedTempCount = stats.tempCount,
+            )
+            _snackbarMessages.tryEmit(
+                if (enabled) {
+                    "Full cache enabled (${stats.savedCount} titles saved)"
+                } else {
+                    "Full cache disabled (keeping top 300 / 50 + pinned)"
+                },
+            )
+        }
     }
 
     fun clearFilters() {

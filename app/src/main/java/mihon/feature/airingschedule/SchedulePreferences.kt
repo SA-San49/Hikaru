@@ -144,6 +144,15 @@ class SchedulePreferences(
     )
 
     /**
+     * JSON map of "mediaId" -> title metadata + optional resolved AniList id so single-tap
+     * and long-press bells survive switching primary source between AniList and LiveChart.
+     */
+    fun notifySubscriptionsMeta() = preferenceStore.getString(
+        "schedule_notify_subscriptions_meta_v1",
+        "{}",
+    )
+
+    /**
      * Tracks "mediaId:episode" keys that already posted a schedule alert so redundant
      * AlarmManager / WorkManager / overdue-recovery triggers never double-post.
      */

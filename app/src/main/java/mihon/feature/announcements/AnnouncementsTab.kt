@@ -204,6 +204,7 @@ object AnnouncementsTab {
                 onSetShowCatalog = screenModel::setShowCatalog,
                 onSetAutoRefresh = screenModel::setAutoRefresh,
                 onSetNotifyReleaseDates = screenModel::setNotifyReleaseDates,
+                onSetFullCacheLoadedTitles = screenModel::setFullCacheLoadedTitles,
                 onReset = screenModel::resetFilters,
             )
         }
@@ -817,6 +818,7 @@ object AnnouncementsTab {
         onSetShowCatalog: (Boolean) -> Unit,
         onSetAutoRefresh: (AnnouncementAutoRefresh) -> Unit,
         onSetNotifyReleaseDates: (Boolean) -> Unit,
+        onSetFullCacheLoadedTitles: (Boolean) -> Unit,
         onReset: () -> Unit,
     ) {
         AdaptiveSheet(onDismissRequest = onDismissRequest) {
@@ -935,6 +937,22 @@ object AnnouncementsTab {
                     description = "Notify when an upcoming anime confirms a release date during auto-refresh",
                     checked = state.notifyReleaseDates,
                     onCheckedChange = onSetNotifyReleaseDates,
+                )
+                FilterSwitchRow(
+                    title = "Full cache loaded titles",
+                    description = "Save every loaded title beyond 300/50 in compressed cache and reuse it without re-asking AniList",
+                    checked = state.fullCacheLoadedTitles,
+                    onCheckedChange = onSetFullCacheLoadedTitles,
+                )
+                Text(
+                    text = if (state.cachedTempCount > 0) {
+                        "Cache: ${state.cachedSavedCount} saved · ${state.cachedTempCount} temp (5m)"
+                    } else {
+                        "Cache: ${state.cachedSavedCount} saved · no temp pages"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp, start = 4.dp, end = 4.dp),
                 )
                 SheetSection(title = "Auto refresh") {
                     AnnouncementAutoRefresh.entries.forEach { refresh ->
