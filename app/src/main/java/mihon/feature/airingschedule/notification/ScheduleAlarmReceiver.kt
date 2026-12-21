@@ -1,13 +1,16 @@
 package mihon.feature.airingschedule.notification
 
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
 import eu.kanade.tachiyomi.data.notification.HikaruNotificationStyler
@@ -20,6 +23,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import mihon.feature.airingschedule.SchedulePosterCacheManager
+import mihon.feature.airingschedule.SchedulePreferences
+import java.util.concurrent.ConcurrentHashMap
 import mihon.feature.airingschedule.match.ScheduleManualMatchStore
 import mihon.feature.airingschedule.match.ScheduleMatchKeys
 import mihon.feature.airingschedule.util.ScheduleDeepTitleMatcher
@@ -93,6 +98,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         private const val UPGRADE_COVER_WAIT_MS = 3_500L
         private const val WAKE_LOCK_TIMEOUT_MS = 15_000L
         private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
 
         private fun acquireWakeLock(context: Context): PowerManager.WakeLock? = runCatching {
             val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
@@ -108,64 +114,129 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             }
         }
 
+        private fun resolveDisplayTitle(payload: AlertPayload): String {
+            val lang = runCatching {
+                Injekt.get<SchedulePreferences>().titleLanguage().get()
+            }.getOrDefault(SchedulePreferences.TitleLanguage.USER_PREFERRED)
+            val chosen = when (lang) {
+                SchedulePreferences.TitleLanguage.ENGLISH -> payload.titleEnglish
+                SchedulePreferences.TitleLanguage.ROMAJI -> payload.titleRomaji
+                SchedulePreferences.TitleLanguage.NATIVE -> payload.titleNative
+                SchedulePreferences.TitleLanguage.USER_PREFERRED -> payload.title
+            }
+            return chosen?.takeIf { it.isNotBlank() }
+                ?: payload.title.takeIf { it.isNotBlank() }
+                ?: payload.titleEnglish
+                ?: payload.titleRomaji
+                ?: payload.titleNative
+                ?: "Anime"
+        }
+
+        private fun canPostToChannel(context: Context): Boolean {
+            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return false
+                val channel = nm.getNotificationChannel(Notifications.CHANNEL_AIRING_SCHEDULE)
+                if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        private fun isNotificationActive(context: Context, notificationId: Int): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return false
+            return runCatching {
+                nm.activeNotifications.any { it.id == notificationId }
+            }.getOrDefault(true)
+        }
+
         suspend fun deliverScheduleAlert(appContext: Context, payload: AlertPayload) {
-            // Ensure AlarmManager + WorkManager + overdue sweep never double-notify.
-            if (!ScheduleNotifications.markDeliveredIfNew(payload.mediaId, payload.episode)) {
-                return
-            }
+            val key = ScheduleNotifications.alarmKey(payload.mediaId, payload.episode)
+            // Guard against concurrent AlarmManager + WorkManager double-posts.
+            if (!inFlightKeys.add(key)) return
+            try {
+                if (ScheduleNotifications.isDelivered(payload.mediaId, payload.episode)) {
+                    ScheduleNotifications.onAlarmFired(
+                        appContext,
+                        payload.mediaId,
+                        payload.episode,
+                        payload.totalEpisodes,
+                    )
+                    return
+                }
 
-            runCatching {
-                ScheduleNotifications.onAlarmFired(
-                    appContext,
-                    payload.mediaId,
-                    payload.episode,
-                    payload.totalEpisodes,
-                )
-            }.onFailure {
-                ScheduleNotifications.removeAlarmKey(payload.mediaId, payload.episode)
-            }
+                val livePayload = payload.copy(title = resolveDisplayTitle(payload))
+                val resolution = resolveLibraryMatchAndSeen(livePayload)
+                if (resolution.shouldSkip) {
+                    ScheduleNotifications.markDeliveredIfNew(payload.mediaId, payload.episode)
+                    ScheduleNotifications.onAlarmFired(
+                        appContext,
+                        payload.mediaId,
+                        payload.episode,
+                        payload.totalEpisodes,
+                    )
+                    return
+                }
 
-            val resolution = resolveLibraryMatchAndSeen(payload)
-            if (resolution.shouldSkip) return
+                if (!canPostToChannel(appContext)) {
+                    // Do NOT permanently mark delivered if OS notifications are blocked.
+                    return
+                }
 
-            val hideContent = runCatching {
-                Injekt.get<SecurityPreferences>().hideNotificationContent().get()
-            }.getOrDefault(false)
+                val hideContent = runCatching {
+                    Injekt.get<SecurityPreferences>().hideNotificationContent().get()
+                }.getOrDefault(false)
 
-            if (hideContent) {
-                postPrivacySafeNotification(appContext, payload, resolution.matchedAnimeId)
-                return
-            }
+                val notifId = ScheduleNotifications.notificationId(payload.mediaId, payload.episode)
+                val posted = if (hideContent) {
+                    postPrivacySafeNotification(appContext, livePayload, resolution.matchedAnimeId)
+                } else {
+                    val cachedPosterFile = livePayload.coverUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                        runCatching { SchedulePosterCacheManager.shared(appContext).readRawFile(url) }.getOrNull()
+                    }
+                    val initialPoster = if (cachedPosterFile != null || !livePayload.coverUrl.isNullOrBlank()) {
+                        withTimeoutOrNull(INITIAL_COVER_WAIT_MS) {
+                            HikaruNotificationStyler.loadHighResPoster(
+                                context = appContext,
+                                data = livePayload.coverUrl,
+                                cachedFile = cachedPosterFile,
+                            )
+                        }
+                    } else {
+                        null
+                    }
+                    val ok = postRichNotification(appContext, livePayload, initialPoster, resolution.matchedAnimeId)
+                    if (ok && initialPoster == null && !livePayload.coverUrl.isNullOrBlank()) {
+                        val upgradedPoster = withTimeoutOrNull(UPGRADE_COVER_WAIT_MS) {
+                            HikaruNotificationStyler.loadHighResPoster(
+                                context = appContext,
+                                data = livePayload.coverUrl,
+                                cachedFile = null,
+                            )
+                        }
+                        if (upgradedPoster != null) {
+                            postRichNotification(appContext, livePayload, upgradedPoster, resolution.matchedAnimeId)
+                        }
+                    }
+                    ok
+                }
 
-            val cachedPosterFile = payload.coverUrl?.takeIf { it.isNotBlank() }?.let { url ->
-                runCatching { SchedulePosterCacheManager.shared(appContext).readRawFile(url) }.getOrNull()
-            }
-
-            val initialPoster = if (cachedPosterFile != null || !payload.coverUrl.isNullOrBlank()) {
-                withTimeoutOrNull(INITIAL_COVER_WAIT_MS) {
-                    HikaruNotificationStyler.loadHighResPoster(
-                        context = appContext,
-                        data = payload.coverUrl,
-                        cachedFile = cachedPosterFile,
+                // Verify the notification actually reached NotificationManager before marking delivered.
+                if (posted && isNotificationActive(appContext, notifId)) {
+                    ScheduleNotifications.markDeliveredIfNew(payload.mediaId, payload.episode)
+                    ScheduleNotifications.onAlarmFired(
+                        appContext,
+                        payload.mediaId,
+                        payload.episode,
+                        payload.totalEpisodes,
                     )
                 }
-            } else {
-                null
-            }
-
-            postRichNotification(appContext, payload, initialPoster, resolution.matchedAnimeId)
-
-            if (initialPoster == null && !payload.coverUrl.isNullOrBlank()) {
-                val upgradedPoster = withTimeoutOrNull(UPGRADE_COVER_WAIT_MS) {
-                    HikaruNotificationStyler.loadHighResPoster(
-                        context = appContext,
-                        data = payload.coverUrl,
-                        cachedFile = null,
-                    )
-                }
-                if (upgradedPoster != null) {
-                    postRichNotification(appContext, payload, upgradedPoster, resolution.matchedAnimeId)
-                }
+            } finally {
+                inFlightKeys.remove(key)
             }
         }
 
@@ -247,12 +318,12 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             context: Context,
             payload: AlertPayload,
             matchedAnimeId: Long?,
-        ) {
+        ): Boolean {
             val notificationId = ScheduleNotifications.notificationId(payload.mediaId, payload.episode)
             val appIcon = BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
                 ?.let { HikaruNotificationStyler.toCrispRoundedPoster(it) }
             val contentIntent = createContentIntent(context, payload, matchedAnimeId, hideContent = true)
-            runCatching {
+            return runCatching {
                 context.notify(notificationId, Notifications.CHANNEL_AIRING_SCHEDULE) {
                     setSmallIcon(R.drawable.ic_splash_logo)
                     setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -270,7 +341,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                         subText = "Schedule",
                     )
                 }
-            }
+            }.isSuccess
         }
 
         private fun postRichNotification(
@@ -278,7 +349,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             payload: AlertPayload,
             posterBitmap: Bitmap?,
             matchedAnimeId: Long?,
-        ) {
+        ): Boolean {
             val notificationId = ScheduleNotifications.notificationId(payload.mediaId, payload.episode)
             val contentIntent = createContentIntent(context, payload, matchedAnimeId, hideContent = false)
             val subtitle = context.stringResource(MR.strings.notification_episode_aired, payload.episode)
@@ -290,7 +361,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                 "$totalLabel • Tap to find sources"
             }
 
-            runCatching {
+            return runCatching {
                 context.notify(notificationId, Notifications.CHANNEL_AIRING_SCHEDULE) {
                     setSmallIcon(R.drawable.ic_splash_logo)
                     setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -309,7 +380,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                         subText = "Airing Schedule",
                     )
                 }
-            }
+            }.isSuccess
         }
     }
 }

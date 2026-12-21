@@ -359,6 +359,10 @@ class ScheduleDataRefreshWorker(
 
         fun cancel(context: Context) {
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleScheduleRefresh(
+                context,
+                forceFromNow = false,
+            )
         }
 
         suspend fun readCache(context: Context): ScheduleCacheData? = withContext(Dispatchers.IO) {

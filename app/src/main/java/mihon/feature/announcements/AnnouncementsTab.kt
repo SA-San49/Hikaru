@@ -944,11 +944,16 @@ object AnnouncementsTab {
                     checked = state.fullCacheLoadedTitles,
                     onCheckedChange = onSetFullCacheLoadedTitles,
                 )
+                val sessionOnlyCount = (state.allEntries.size - state.cachedSavedCount - state.cachedTempCount)
+                    .coerceAtLeast(0)
                 Text(
-                    text = if (state.cachedTempCount > 0) {
-                        "Cache: ${state.cachedSavedCount} saved · ${state.cachedTempCount} temp (5m)"
-                    } else {
-                        "Cache: ${state.cachedSavedCount} saved · no temp pages"
+                    text = when {
+                        state.cachedTempCount > 0 ->
+                            "Cache: ${state.cachedSavedCount} saved · ${state.cachedTempCount} temp (5m)"
+                        sessionOnlyCount > 0 ->
+                            "Cache: ${state.cachedSavedCount} saved · $sessionOnlyCount in view (not saved)"
+                        else ->
+                            "Cache: ${state.cachedSavedCount} saved · no temp pages"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -83,10 +83,11 @@ class AiringAlertSyncWorker(
                 val cachedMatch = cachedEntries.filter {
                     it.mediaId == localId ||
                         (meta?.titles?.isNotEmpty() == true &&
-                            mihon.feature.airingschedule.util.ScheduleTitleMatcher.matchesAny(
-                                it.titleUserPreferred,
-                                meta.titles,
-                            ))
+                            mihon.feature.airingschedule.util.ScheduleTitleMatcher
+                                .candidateTitlesFromEntry(it)
+                                .any { name ->
+                                    mihon.feature.airingschedule.util.ScheduleTitleMatcher.matchesAny(name, meta.titles)
+                                })
                 }.filter { ScheduleNotifications.isUpcoming(it) }.minByOrNull { it.airingAt }
                 if (cachedMatch != null) {
                     ScheduleNotifications.ensureScheduled(context, cachedMatch)

@@ -261,6 +261,10 @@ object ScheduleNotifications {
         schedulePreferences.pendingScheduleAlarms().set(json.encodeToString(map))
     }
 
+    fun isDelivered(mediaId: Int, episode: Int): Boolean = locked {
+        alarmKey(mediaId, episode) in schedulePreferences.deliveredScheduleAlarmKeys().get()
+    }
+
     fun markDeliveredIfNew(mediaId: Int, episode: Int): Boolean = locked {
         val key = alarmKey(mediaId, episode)
         val pref = schedulePreferences.deliveredScheduleAlarmKeys()
@@ -269,6 +273,27 @@ object ScheduleNotifications {
         val updated = (existing.toList().takeLast(MAX_DELIVERED_KEYS - 1) + key).toSet()
         pref.set(updated)
         true
+    }
+
+    fun unmarkDelivered(mediaId: Int, episode: Int) = locked {
+        val key = alarmKey(mediaId, episode)
+        val pref = schedulePreferences.deliveredScheduleAlarmKeys()
+        val existing = pref.get()
+        if (key in existing) {
+            pref.set(existing - key)
+        }
+    }
+
+    private fun isAlarmPendingInSystem(context: Context, mediaId: Int, episode: Int): Boolean {
+        val intent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
+            data = alarmDataUri(mediaId, episode)
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            requestCode(mediaId, episode),
+            intent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        ) != null
     }
 
     private fun clearDeliveredForMediaLocked(mediaId: Int) {
@@ -303,7 +328,9 @@ object ScheduleNotifications {
 
         val key = alarmKey(entry.mediaId, entry.episode)
         val pending = readPending()
-        if (pending[key]?.triggerAtSeconds == triggerAt) return@locked true
+        if (pending[key]?.triggerAtSeconds == triggerAt && isAlarmPendingInSystem(context, entry.mediaId, entry.episode)) {
+            return@locked true
+        }
 
         val armed = setAlarm(context, entry, triggerAt)
         if (armed) {
@@ -443,6 +470,9 @@ object ScheduleNotifications {
             val triggerAt = AiringAlertPolicy.notifyAtSeconds(alarm.entry.airingAt, delay)
             when {
                 triggerAt > now -> {
+                    if (alarm.triggerAtSeconds != triggerAt || !isAlarmPendingInSystem(context, alarm.entry.mediaId, alarm.entry.episode)) {
+                        cancelAlarm(context, alarm.entry.mediaId, alarm.entry.episode)
+                    }
                     if (setAlarm(context, alarm.entry, triggerAt)) {
                         updated[key] = PendingAlarm(alarm.entry, triggerAt)
                     }
@@ -473,10 +503,19 @@ object ScheduleNotifications {
         return overdue
     }
 
-    fun rearmAll(context: Context) {
+    /** Returns how many pending/overdue alarms were processed (used by Settings toast). */
+    fun rearmAll(context: Context): Int {
         val overdue = locked { rearmAndCollectOverdueLocked(context) }
         overdue.forEach { payload ->
             ScheduleBackupAlertWorker.enqueue(context, payload, delayMillis = 0L)
+        }
+        return locked { readPending().size } + overdue.size
+    }
+
+    /** Cancels any stale alarm held under a different mediaId (e.g. LiveChart vs AniList). */
+    fun replaceCrossSourceAlarm(context: Context, staleMediaId: Int, newEntry: AiringScheduleEntry) = locked {
+        if (staleMediaId != newEntry.mediaId) {
+            cancelAllForMediaLocked(context, staleMediaId)
         }
     }
 
@@ -510,7 +549,7 @@ object ScheduleNotifications {
     // region Lifecycle hooks
 
     fun onAlarmFired(context: Context, mediaId: Int, episode: Int, totalEpisodes: Int?) {
-        ScheduleBackupAlertWorker.cancel(context, mediaId, episode)
+        cancelAlarm(context, mediaId, episode)
         removeAlarmKey(mediaId, episode)
         if (isOnce(mediaId) && !hasPendingAlarm(mediaId)) {
             setOnce(mediaId, false)

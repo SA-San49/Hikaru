@@ -89,13 +89,11 @@ object SettingsScheduleScreen : SearchableSettings {
         androidx.compose.runtime.LaunchedEffect(customUploadDelay) {
             if (lastObservedDelay.value != customUploadDelay) {
                 lastObservedDelay.value = customUploadDelay
-                withContext(Dispatchers.IO) {
+                val updatedCount = withContext(Dispatchers.IO) {
                     ScheduleNotifications.rearmAll(context)
                 }
-                if (ScheduleNotifications.seriesMediaIds().isNotEmpty() ||
-                    ScheduleNotifications.onceMediaIds().isNotEmpty()
-                ) {
-                    context.toast("Updated schedule alarm times with new delay")
+                if (updatedCount > 0) {
+                    context.toast("Updated $updatedCount schedule alarm(s) with new delay")
                 }
             }
         }
@@ -104,6 +102,16 @@ object SettingsScheduleScreen : SearchableSettings {
             mutableStateOf(ScheduleNotifications.canScheduleExactAlarms(context))
         }
         var isTestingSource by remember { mutableStateOf(false) }
+        val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+        androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+            val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                    exactAlarmsAllowed = ScheduleNotifications.canScheduleExactAlarms(context)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
 
         // Ensure periodic background auto-refresh stays registered without resetting its timer.
         LaunchedEffect(Unit) {
@@ -302,15 +310,23 @@ object SettingsScheduleScreen : SearchableSettings {
                 title = "Notifications",
                 preferenceItems = persistentListOf(
                     Preference.PreferenceItem.InfoPreference(
-                        title = if (exactAlarmsAllowed) {
-                            "Exact alarm permission is granted — episode alerts will fire on time, even in the background."
-                        } else {
-                            "Exact alarm permission is not granted. On Android 13+, episode alerts may be delayed without it."
+                        title = when {
+                            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ->
+                                "Exact alarms are granted automatically on this Android version."
+                            exactAlarmsAllowed ->
+                                "Exact alarm permission is granted — episode alerts will fire on time, even in the background."
+                            else ->
+                                "Exact alarm permission is not granted. On Android 12+, episode alerts may be delayed without it."
                         },
                     ),
                     Preference.PreferenceItem.TextPreference(
                         title = "Grant exact alarm permission",
-                        subtitle = if (exactAlarmsAllowed) "Already granted" else "Required for reliable on-time episode alerts",
+                        subtitle = when {
+                            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S -> "Granted automatically"
+                            exactAlarmsAllowed -> "Already granted — tap to manage in system settings"
+                            else -> "Required for reliable on-time episode alerts"
+                        },
+                        enabled = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S,
                         onClick = { ScheduleNotifications.requestExactAlarmPermission(context) },
                     ),
                 ),

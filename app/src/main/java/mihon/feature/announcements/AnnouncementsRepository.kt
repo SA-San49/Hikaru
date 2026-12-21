@@ -104,8 +104,9 @@ class AnnouncementsRepository(
     fun isAutoRefreshDue(): Boolean {
         val intervalMs = preferences.autoRefresh().get().durationMillis() ?: return false
         val lastFetched = preferences.lastFetchedAt().get()
-        if (lastFetched <= 0L) return true
-        return System.currentTimeMillis() - lastFetched >= intervalMs
+        val now = System.currentTimeMillis()
+        if (lastFetched <= 0L || lastFetched > now) return true
+        return now - lastFetched >= intervalMs
     }
 
     suspend fun getAnnouncements(forceRefresh: Boolean = false): Result = withIOContext {
@@ -444,8 +445,10 @@ class AnnouncementsRepository(
             }
         }
 
-        // 2. Also fetch fresh top digests to catch newly announced shows.
-        val digests = runCatching { api.fetchUpcomingDigests(scope) }.getOrDefault(emptyList())
+        // 2. Also fetch fresh top digests to catch newly announced or rescheduled shows.
+        val digestsAttempt = runCatching { api.fetchUpcomingDigests(scope) }
+        val digests = digestsAttempt.getOrDefault(emptyList())
+        val digestsFailed = digestsAttempt.isFailure || digests.isEmpty()
         val idsToFetch = LinkedHashSet<Int>(unconfirmedIds)
         val newSigs = LinkedHashMap<Int, String>(signaturesByIdCache)
         for (digest in digests) {
@@ -454,18 +457,24 @@ class AnnouncementsRepository(
             val prevNote = previousNotes[digest.id]
             newSigs[digest.id] = sig
             val isNew = !entriesByIdCache.containsKey(digest.id) && prevNote == null
+            val sigChanged = prevSig != null && prevSig != sig
             val unconfirmedChanged = prevNote != null && !prevNote.c && prevSig != sig
-            if (isNew || unconfirmedChanged) {
+            if (isNew || sigChanged || unconfirmedChanged) {
                 idsToFetch += digest.id
             }
         }
 
-        if (idsToFetch.isEmpty() && digests.isEmpty()) return null
+        if (digestsFailed && idsToFetch.isEmpty()) return null
 
-        val fetchedUpdates = if (idsToFetch.isNotEmpty()) {
-            api.fetchMediaByIds(idsToFetch.take(MAX_UNCONFIRMED_CHECK_PER_REFRESH))
+        val fetchAttempt = if (idsToFetch.isNotEmpty()) {
+            runCatching { api.fetchMediaByIds(idsToFetch.take(MAX_UNCONFIRMED_CHECK_PER_REFRESH)) }
         } else {
-            emptyList()
+            kotlin.Result.success(emptyList<AnnouncementEntry>())
+        }
+        val fetchedUpdates = fetchAttempt.getOrDefault(emptyList())
+        // Do not falsely claim "Up to date" when digests failed and the ID refresh also failed/returned nothing.
+        if (digestsFailed && (fetchAttempt.isFailure || fetchedUpdates.isEmpty())) {
+            return null
         }
 
         // Detect newly confirmed dates even for titles BEYOND the 300/50 core (using notes!).
