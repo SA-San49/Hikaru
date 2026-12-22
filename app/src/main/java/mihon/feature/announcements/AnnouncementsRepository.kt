@@ -2,6 +2,8 @@ package mihon.feature.announcements
 
 import android.content.Context
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +32,11 @@ class AnnouncementsRepository(
     networkHelper: NetworkHelper = Injekt.get(),
     private val preferences: AnnouncementsPreferences = Injekt.get(),
 ) {
-    private val client = networkHelper.client
+    // Strip CloudflareInterceptor for AniList's JSON GraphQL POST endpoint to avoid spurious
+    // WebView JS-challenge attempts turning transient HTTP 403/503 responses into failures.
+    private val client = networkHelper.client.newBuilder()
+        .apply { interceptors().removeAll { it is CloudflareInterceptor } }
+        .build()
     private val api = AnnouncementsApi(client)
     private val fallbackApi = AnnouncementsFallbackApi(networkHelper)
     private val libraryScanner = LibraryRelationScanner(context = context, api = api)
@@ -51,6 +57,8 @@ class AnnouncementsRepository(
     data class LoadMoreOutcome(
         val newEntries: List<AnnouncementEntry>,
         val hasNextPage: Boolean,
+        val hasNextPageMain: Boolean = hasNextPage,
+        val hasNextPageAdult: Boolean = false,
         val page: Int,
         val fromCache: Boolean = false,
     )
@@ -63,6 +71,8 @@ class AnnouncementsRepository(
     private data class CachedOverflowPage(
         val entries: List<AnnouncementEntry>,
         val hasNextPage: Boolean,
+        val hasNextPageMain: Boolean,
+        val hasNextPageAdult: Boolean,
         val includeAdult: Boolean,
         val savedAt: Long,
     )
@@ -195,14 +205,22 @@ class AnnouncementsRepository(
         tempOverflowPages[targetPage]?.let { cachedPage ->
             val coversAdult = !includeAdult || cachedPage.includeAdult
             if (coversAdult && System.currentTimeMillis() - cachedPage.savedAt <= TEMP_CACHE_TTL_MS) {
+                val hasNext = cachedPage.hasNextPageMain || (includeAdult && cachedPage.hasNextPageAdult)
                 return@withIOContext LoadMoreOutcome(
                     newEntries = cachedPage.entries,
-                    hasNextPage = cachedPage.hasNextPage,
+                    hasNextPage = hasNext,
+                    hasNextPageMain = cachedPage.hasNextPageMain,
+                    hasNextPageAdult = cachedPage.hasNextPageAdult,
                     page = targetPage,
                     fromCache = true,
                 )
             }
         }
+
+        // Enforce gentle pacing so continuous scrolling never trips AniList's rate limit.
+        val waitMs = MIN_LOAD_MORE_INTERVAL_MS - (System.currentTimeMillis() - lastLoadMoreRequestAt)
+        if (waitMs > 0L) delay(waitMs)
+        lastLoadMoreRequestAt = System.currentTimeMillis()
 
         val scope = preferences.fetchScope().get()
         val mainPage = api.fetchUpcomingPage(page = targetPage, isAdult = false, scope = scope)
@@ -215,7 +233,9 @@ class AnnouncementsRepository(
         }
         val combined = pruneAired(mainPage.entries + adultPage?.entries.orEmpty())
             .distinctBy { it.mediaId }
-        val hasNext = mainPage.hasNextPage || (adultPage?.hasNextPage == true)
+        val hasNextMain = mainPage.hasNextPage
+        val hasNextAdult = includeAdult && (adultPage?.hasNextPage == true)
+        val hasNext = hasNextMain || hasNextAdult
         val now = System.currentTimeMillis()
         val pinnedIds = preferences.watchlistMediaIds().get()
 
@@ -254,6 +274,8 @@ class AnnouncementsRepository(
         tempOverflowPages[targetPage] = CachedOverflowPage(
             entries = resolvedEntries,
             hasNextPage = hasNext,
+            hasNextPageMain = hasNextMain,
+            hasNextPageAdult = hasNextAdult,
             includeAdult = includeAdult,
             savedAt = now,
         )
@@ -261,6 +283,8 @@ class AnnouncementsRepository(
         LoadMoreOutcome(
             newEntries = resolvedEntries,
             hasNextPage = hasNext,
+            hasNextPageMain = hasNextMain,
+            hasNextPageAdult = hasNextAdult,
             page = targetPage,
             fromCache = false,
         )
@@ -825,7 +849,11 @@ class AnnouncementsRepository(
         if (feedMemoryLoaded) return
         synchronized(feedLock) {
             if (feedMemoryLoaded) return
-            // Remove any legacy persisted rich-detail file from older builds.
+            // Remove legacy cache directories/files (v5 contained falsely classified 18+ flags).
+            val legacyV5 = File(context.cacheDir, LEGACY_CACHE_DIR_V5)
+            if (legacyV5.exists()) {
+                runCatching { legacyV5.deleteRecursively() }
+            }
             val legacyDetails = File(cacheDir(), LEGACY_DETAIL_CACHE_FILE)
             if (legacyDetails.exists()) {
                 runCatching { legacyDetails.delete() }
@@ -1002,7 +1030,9 @@ class AnnouncementsRepository(
     }
 
     companion object {
-        private const val CACHE_DIR_NAME = "announcements_cache_v5"
+        private const val CACHE_DIR_NAME = "announcements_cache_v6"
+        private const val LEGACY_CACHE_DIR_V5 = "announcements_cache_v5"
+        private const val MIN_LOAD_MORE_INTERVAL_MS = 1_200L
         private const val FEED_CACHE_FILE = "entries.json.gz"
         private const val NOTES_CACHE_FILE = "notes.json.gz"
         private const val LEGACY_DETAIL_CACHE_FILE = "details.json.gz"
@@ -1024,6 +1054,8 @@ class AnnouncementsRepository(
         private val tempOverflowById = ConcurrentHashMap<Int, AnnouncementEntry>()
         private val tempOverflowTimestamps = ConcurrentHashMap<Int, Long>()
         private val tempOverflowPages = ConcurrentHashMap<Int, CachedOverflowPage>()
+        @Volatile
+        private var lastLoadMoreRequestAt = 0L
 
         fun getTempDetail(mediaId: Int): AnnouncementDetail? {
             val detail = tempDetailsById[mediaId] ?: return null

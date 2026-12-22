@@ -465,6 +465,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             val result = GRAPHQL_SEMAPHORE.withPermit {
                 val httpReq = Request.Builder()
                     .url(ANILIST_GRAPHQL_URL)
+                    .header("Accept", "application/json")
                     .post(payload.toRequestBody(mediaType))
                     .build()
                 client.newCall(httpReq).await().use { response ->
@@ -489,6 +490,8 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             if (err is RetryableHttpException && attempt < GRAPHQL_MAX_ATTEMPTS - 1) {
                 lastError = err
                 delay(err.waitMs)
+            } else if (err is RetryableHttpException && err.code == HTTP_TOO_MANY_REQUESTS) {
+                throw RateLimitedException(err.waitMs)
             } else {
                 throw err ?: IllegalStateException("AniList request failed")
             }
@@ -1813,6 +1816,9 @@ private data class JikanTrailerImagesDto(
     @SerialName("maximum_image_url") val maximumImageUrl: String? = null,
 )
 
+
+class RateLimitedException(val retryAfterMs: Long) :
+    IllegalStateException("AniList rate limit reached (HTTP 429)")
 
 private class RetryableHttpException(val code: Int, val waitMs: Long) :
     IllegalStateException("AniList HTTP $code")

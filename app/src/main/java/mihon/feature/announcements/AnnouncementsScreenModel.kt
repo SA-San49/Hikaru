@@ -108,13 +108,29 @@ class AnnouncementsScreenModel(
 
     fun refreshAutoRefreshStatus() {
         val current = mutableState.value as? State.Success ?: return
+        val stats = repository.cacheStats()
+        val reconciledEntries = if (!current.fullCacheLoadedTitles && stats.tempCount == 0 &&
+            current.allEntries.size > stats.savedCount
+        ) {
+            repository.getCached()?.toImmutableList() ?: current.allEntries
+        } else {
+            current.allEntries
+        }
+        val resetPagination = reconciledEntries.size < current.allEntries.size
+        if (resetPagination) {
+            nextExtraPage = repository.getNextUnloadedPage(7)
+        }
         mutableState.value = current.copy(
+            allEntries = reconciledEntries,
             lastAutoRefreshAt = preferences.lastAutoRefreshAt().get(),
             lastAutoRefreshNewCount = preferences.lastAutoRefreshNewCount().get(),
             lastAutoRefreshSucceeded = preferences.lastAutoRefreshSucceeded().get(),
             fullCacheLoadedTitles = preferences.fullCacheLoadedTitles().get(),
-            cachedSavedCount = repository.cacheStats().savedCount,
-            cachedTempCount = repository.cacheStats().tempCount,
+            cachedSavedCount = stats.savedCount,
+            cachedTempCount = stats.tempCount,
+            hasMorePages = if (resetPagination) true else current.hasMorePages,
+            loadMoreStatus = if (resetPagination) LoadMoreStatus.IDLE else current.loadMoreStatus,
+            loadMoreMessage = if (resetPagination) null else current.loadMoreMessage,
         )
     }
 
@@ -143,6 +159,14 @@ class AnnouncementsScreenModel(
             get() = items.count { !it.isRead && it.id.toString() !in readIds }
     }
 
+    enum class LoadMoreStatus {
+        IDLE,
+        LOADING,
+        ERROR,
+        RATE_LIMITED,
+        END_REACHED,
+    }
+
     sealed interface State {
         data object Loading : State
 
@@ -169,6 +193,9 @@ class AnnouncementsScreenModel(
             val cachedTempCount: Int = 0,
             val isLoadingMore: Boolean = false,
             val hasMorePages: Boolean = true,
+            val loadMoreStatus: LoadMoreStatus = LoadMoreStatus.IDLE,
+            val loadMoreMessage: String? = null,
+            val lastLoadedBatchCount: Int = 0,
             val fromCache: Boolean,
         ) : State {
 
@@ -266,37 +293,100 @@ class AnnouncementsScreenModel(
 
     private var nextExtraPage = repository.getNextUnloadedPage(7)
     private var loadMoreInFlight = false
+    private var hasMoreSfw = true
+    private var hasMoreAdult = true
+    private var rateLimitRetryAtMs = 0L
 
-    fun loadMoreAnnouncements() {
+    fun loadMoreAnnouncements(forceRecheck: Boolean = false) {
         val current = mutableState.value as? State.Success ?: return
-        if (loadMoreInFlight || !current.hasMorePages || isRefreshing) return
+        if (loadMoreInFlight || isRefreshing) return
+        if (!forceRecheck && (!current.hasMorePages || current.loadMoreStatus != LoadMoreStatus.IDLE)) return
+        val now = System.currentTimeMillis()
+        if (now < rateLimitRetryAtMs) {
+            val waitSec = ((rateLimitRetryAtMs - now + 999L) / 1000L).coerceAtLeast(1L)
+            mutableState.value = current.copy(
+                loadMoreStatus = LoadMoreStatus.RATE_LIMITED,
+                loadMoreMessage = "AniList rate limit protection — try again in ${waitSec}s",
+            )
+            return
+        }
+        val targetPage = if (forceRecheck && !current.hasMorePages) {
+            (nextExtraPage - 1).coerceAtLeast(7)
+        } else {
+            nextExtraPage
+        }
         loadMoreInFlight = true
-        mutableState.value = current.copy(isLoadingMore = true)
+        mutableState.value = current.copy(
+            isLoadingMore = true,
+            loadMoreStatus = LoadMoreStatus.LOADING,
+            loadMoreMessage = null,
+        )
         screenModelScope.launch {
             try {
-                val outcome = runCatching {
+                val result = runCatching {
                     repository.loadMorePage(
-                        page = nextExtraPage,
+                        page = targetPage,
                         includeAdult = current.includeAdult,
                     )
-                }.getOrNull()
+                }
                 val latest = mutableState.value as? State.Success ?: return@launch
-                if (outcome == null) {
-                    mutableState.value = latest.copy(isLoadingMore = false)
+                val outcome = result.getOrElse { err ->
+                    val isRateLimited = err is RateLimitedException ||
+                        err.message?.contains("429") == true
+                    if (isRateLimited) {
+                        val waitMs = (err as? RateLimitedException)?.retryAfterMs ?: 10_000L
+                        rateLimitRetryAtMs = System.currentTimeMillis() + waitMs
+                        val waitSec = ((waitMs + 999L) / 1000L).coerceAtLeast(1L)
+                        mutableState.value = latest.copy(
+                            isLoadingMore = false,
+                            loadMoreStatus = LoadMoreStatus.RATE_LIMITED,
+                            loadMoreMessage = "AniList rate limit hit — retry in ${waitSec}s",
+                        )
+                    } else {
+                        rateLimitRetryAtMs = System.currentTimeMillis() + 3_000L
+                        mutableState.value = latest.copy(
+                            isLoadingMore = false,
+                            loadMoreStatus = LoadMoreStatus.ERROR,
+                            loadMoreMessage = "Couldn't load more titles from AniList. Tap to retry.",
+                        )
+                    }
                     return@launch
                 }
-                nextExtraPage = outcome.page + 1
+                hasMoreSfw = outcome.hasNextPageMain
+                if (current.includeAdult) {
+                    hasMoreAdult = outcome.hasNextPageAdult
+                }
+                val stillHasMore = hasMoreSfw || (latest.includeAdult && hasMoreAdult)
+                nextExtraPage = if (stillHasMore) outcome.page + 1 else outcome.page
                 val existingIds = latest.allEntries.asSequence().map { it.mediaId }.toHashSet()
                 val appended = outcome.newEntries.filter { it.mediaId !in existingIds }
                 val merged = (latest.allEntries + appended).toImmutableList()
                 val stats = repository.cacheStats()
+                val status = if (stillHasMore) LoadMoreStatus.IDLE else LoadMoreStatus.END_REACHED
+                val message = when {
+                    !stillHasMore && appended.isNotEmpty() ->
+                        "Loaded +${appended.size} more titles. No more left from AniList."
+                    !stillHasMore ->
+                        "All ${merged.size} loaded titles reached — no more titles left from AniList."
+                    appended.isNotEmpty() ->
+                        "Loaded +${appended.size} more titles (${merged.size} loaded)"
+                    else -> null
+                }
                 mutableState.value = latest.copy(
                     allEntries = merged,
                     isLoadingMore = false,
-                    hasMorePages = outcome.hasNextPage,
+                    hasMorePages = stillHasMore,
+                    loadMoreStatus = status,
+                    loadMoreMessage = message,
+                    lastLoadedBatchCount = appended.size,
                     cachedSavedCount = stats.savedCount,
                     cachedTempCount = stats.tempCount,
                 )
+                if (forceRecheck && !stillHasMore && appended.isEmpty()) {
+                    _snackbarMessages.tryEmit("No more new titles left from AniList (${merged.size} loaded)")
+                } else if (forceRecheck && appended.isNotEmpty()) {
+                    _snackbarMessages.tryEmit("Loaded ${appended.size} new title(s) from AniList")
+                }
                 if (appended.isNotEmpty()) {
                     refreshLibraryMatches(merged, forceRefresh = false)
                 }
@@ -768,6 +858,9 @@ class AnnouncementsScreenModel(
         val latest = mutableState.value as? State.Success ?: previous
         when (result) {
             is AnnouncementsRepository.Result.Success -> {
+                hasMoreSfw = true
+                hasMoreAdult = true
+                nextExtraPage = repository.getNextUnloadedPage(7)
                 mutableState.value = State.Success(
                     allEntries = result.entries.toImmutableList(),
                     selectedCategory = latest?.selectedCategory
@@ -859,7 +952,13 @@ class AnnouncementsScreenModel(
     fun setIncludeAdult(include: Boolean) {
         val current = mutableState.value as? State.Success ?: return
         preferences.includeAdult().set(include)
-        mutableState.value = current.copy(includeAdult = include)
+        val moreForMode = hasMoreSfw || (include && hasMoreAdult)
+        mutableState.value = current.copy(
+            includeAdult = include,
+            hasMorePages = moreForMode,
+            loadMoreStatus = if (moreForMode) LoadMoreStatus.IDLE else LoadMoreStatus.END_REACHED,
+            loadMoreMessage = if (moreForMode) null else "No more titles left from AniList.",
+        )
     }
 
     fun setLockBanner(locked: Boolean) {

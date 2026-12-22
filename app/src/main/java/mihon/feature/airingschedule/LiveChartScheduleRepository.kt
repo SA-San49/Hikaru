@@ -18,7 +18,6 @@ import uy.kohesive.injekt.injectLazy
 import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneId
 import java.time.ZoneOffset
 
 class LiveChartScheduleRepository {
@@ -29,28 +28,35 @@ class LiveChartScheduleRepository {
         weekStart: Long,
         weekEnd: Long,
     ): List<AiringScheduleEntry> {
-        val zone = ZoneId.systemDefault()
-        val startDate = Instant.ofEpochSecond(weekStart).atZone(zone).toLocalDate()
-        val endDate = Instant.ofEpochSecond((weekEnd - 1).coerceAtLeast(weekStart))
-            .atZone(zone)
+        // Always query LiveChart using UTC calendar dates derived from UTC epoch bounds.
+        // LiveChart's data-timestamp values are strictly UTC Unix epoch seconds; converting to
+        // device-local timezone happens only after fetching/filtering.
+        val startDateUtc = Instant.ofEpochSecond(weekStart).atZone(ZoneOffset.UTC).toLocalDate()
+        val endDateUtc = Instant.ofEpochSecond((weekEnd - 1).coerceAtLeast(weekStart))
+            .atZone(ZoneOffset.UTC)
             .toLocalDate()
 
         val isSingleWeekWindow = (weekEnd - weekStart) <= SEVEN_DAYS_SECONDS
-        val datesToFetch = buildList {
+        val datesToFetch = linkedSetOf<LocalDate>().apply {
             if (isSingleWeekWindow) {
-                add(startDate)
+                add(startDateUtc)
+                // LiveChart's 7-day UTC page starts ~16:00 UTC the previous day, so include the
+                // next week anchor when endDateUtc could extend past the first page's UTC tail.
+                if (endDateUtc.isAfter(startDateUtc.plusDays(DAYS_PER_WEEK - 2))) {
+                    add(endDateUtc)
+                }
             } else {
-                var cursor: LocalDate = startDate
-                while (!cursor.isAfter(endDate)) {
+                var cursor: LocalDate = startDateUtc
+                while (!cursor.isAfter(endDateUtc)) {
                     add(cursor)
                     cursor = cursor.plusDays(DAYS_PER_WEEK)
                 }
                 val last = lastOrNull()
-                if (last != null && last.plusDays(DAYS_PER_WEEK - 1).isBefore(endDate)) {
-                    add(endDate)
+                if (last != null && last.plusDays(DAYS_PER_WEEK - 2).isBefore(endDateUtc)) {
+                    add(endDateUtc)
                 }
             }
-        }
+        }.toList()
 
         val allEntries = if (datesToFetch.size <= 1) {
             datesToFetch.flatMap { date ->

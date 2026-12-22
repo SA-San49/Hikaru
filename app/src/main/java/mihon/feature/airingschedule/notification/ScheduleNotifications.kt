@@ -53,8 +53,14 @@ object ScheduleNotifications {
 
     fun requestCode(mediaId: Int, episode: Int): Int = alarmKey(mediaId, episode).hashCode()
 
+    private fun backupRequestCode(mediaId: Int, episode: Int): Int =
+        "${alarmKey(mediaId, episode)}:exact".hashCode()
+
     private fun alarmDataUri(mediaId: Int, episode: Int): Uri =
         Uri.parse("hikaru://schedule-alarm/$mediaId/$episode")
+
+    private fun backupAlarmDataUri(mediaId: Int, episode: Int): Uri =
+        Uri.parse("hikaru://schedule-alarm/$mediaId/$episode?mirror=exact")
 
     fun canScheduleExactAlarms(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
@@ -285,13 +291,23 @@ object ScheduleNotifications {
     }
 
     private fun isAlarmPendingInSystem(context: Context, mediaId: Int, episode: Int): Boolean {
-        val intent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
+        val primaryIntent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
             data = alarmDataUri(mediaId, episode)
+        }
+        val primaryExists = PendingIntent.getBroadcast(
+            context,
+            requestCode(mediaId, episode),
+            primaryIntent,
+            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+        ) != null
+        if (primaryExists) return true
+        val backupIntent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
+            data = backupAlarmDataUri(mediaId, episode)
         }
         return PendingIntent.getBroadcast(
             context,
-            requestCode(mediaId, episode),
-            intent,
+            backupRequestCode(mediaId, episode),
+            backupIntent,
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
         ) != null
     }
@@ -390,10 +406,36 @@ object ScheduleNotifications {
             showIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val backupIntent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
+            data = backupAlarmDataUri(entry.mediaId, entry.episode)
+            putExtra(ScheduleAlarmReceiver.EXTRA_MEDIA_ID, payload.mediaId)
+            putExtra(ScheduleAlarmReceiver.EXTRA_EPISODE, payload.episode)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE, payload.title)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE_ENGLISH, payload.titleEnglish)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE_ROMAJI, payload.titleRomaji)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TITLE_NATIVE, payload.titleNative)
+            putExtra(ScheduleAlarmReceiver.EXTRA_COVER_URL, payload.coverUrl)
+            putExtra(ScheduleAlarmReceiver.EXTRA_TOTAL_EPISODES, payload.totalEpisodes ?: -1)
+        }
+        val backupPendingIntent = PendingIntent.getBroadcast(
+            context,
+            backupRequestCode(entry.mediaId, entry.episode),
+            backupIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return runCatching {
             if (canScheduleExactAlarms(context)) {
                 val alarmClockInfo = AlarmManager.AlarmClockInfo(triggerAtMillis, showPendingIntent)
                 alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
+                // Secondary Doze-capable mirror (distinct requestCode) coordinated by
+                // ScheduleAlarmReceiver's inFlight/delivered/activeNotifications guard.
+                runCatching {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        triggerAtMillis + BACKUP_ALARM_OFFSET_MS,
+                        backupPendingIntent,
+                    )
+                }
             } else {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
             }
@@ -418,6 +460,19 @@ object ScheduleNotifications {
         runCatching {
             alarmManager.cancel(pendingIntent)
             pendingIntent.cancel()
+        }
+        val backupIntent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
+            data = backupAlarmDataUri(mediaId, episode)
+        }
+        val backupPendingIntent = PendingIntent.getBroadcast(
+            context,
+            backupRequestCode(mediaId, episode),
+            backupIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        runCatching {
+            alarmManager.cancel(backupPendingIntent)
+            backupPendingIntent.cancel()
         }
     }
 
@@ -624,6 +679,7 @@ object ScheduleNotifications {
 
     private const val NEXT_EPISODE_LOOKUP_DELAY_MIN = 3L
     private const val MILLIS_PER_SECOND = 1000L
+    private const val BACKUP_ALARM_OFFSET_MS = 15_000L
     private const val MAX_DELIVERED_KEYS = 200
     private const val NOTIFICATION_ID_SPAN = 10000
 }

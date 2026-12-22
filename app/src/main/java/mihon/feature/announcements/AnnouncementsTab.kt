@@ -169,7 +169,7 @@ object AnnouncementsTab {
                             onToggleLibraryRadar = { screenModel.setLibraryRadarOnly(!current.libraryRadarOnly) },
                             onOpenFilters = screenModel::openFilters,
                             onClearFilters = screenModel::clearFilters,
-                            onLoadMore = screenModel::loadMoreAnnouncements,
+                            onLoadMore = { force -> screenModel.loadMoreAnnouncements(forceRecheck = force) },
                         )
                     }
                 } else {
@@ -318,7 +318,7 @@ object AnnouncementsTab {
         onToggleLibraryRadar: () -> Unit,
         onOpenFilters: () -> Unit,
         onClearFilters: () -> Unit,
-        onLoadMore: () -> Unit,
+        onLoadMore: (Boolean) -> Unit,
     ) {
         val entries = state.filteredEntries
         val carouselSource = remember(state.allEntries, entries, state.includeAdult, state.hasContentFilters) {
@@ -422,24 +422,81 @@ object AnnouncementsTab {
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                         )
                     }
-                    if (state.hasMorePages && rest.isNotEmpty()) {
+                    if (rest.isNotEmpty()) {
                         item(key = "load_more_footer", contentType = "footer") {
-                            LaunchedEffect(rest.size, state.isLoadingMore) {
-                                if (!state.isLoadingMore) {
-                                    onLoadMore()
+                            LaunchedEffect(rest.size, state.loadMoreStatus, state.hasMorePages) {
+                                if (state.hasMorePages &&
+                                    state.loadMoreStatus == AnnouncementsScreenModel.LoadMoreStatus.IDLE
+                                ) {
+                                    onLoadMore(false)
                                 }
                             }
-                            if (state.isLoadingMore) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 16.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    androidx.compose.material3.CircularProgressIndicator(
-                                        modifier = Modifier.size(24.dp),
-                                        strokeWidth = 2.5.dp,
-                                    )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                when (state.loadMoreStatus) {
+                                    AnnouncementsScreenModel.LoadMoreStatus.LOADING -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(24.dp),
+                                            strokeWidth = 2.5.dp,
+                                        )
+                                        Text(
+                                            text = "Loading more titles from AniList… (${entries.size} shown)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    AnnouncementsScreenModel.LoadMoreStatus.END_REACHED -> {
+                                        Text(
+                                            text = state.loadMoreMessage
+                                                ?: "All ${entries.size} titles loaded — no more left from AniList.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            text = if (state.includeAdult) {
+                                                "Include 18+ is ON · ${state.allEntries.size} total loaded"
+                                            } else {
+                                                "Include 18+ is OFF · ${entries.size} shown (${state.allEntries.size} total loaded)"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        FilledTonalButton(onClick = { onLoadMore(true) }) {
+                                            Text("Check AniList again")
+                                        }
+                                    }
+                                    AnnouncementsScreenModel.LoadMoreStatus.RATE_LIMITED,
+                                    AnnouncementsScreenModel.LoadMoreStatus.ERROR,
+                                    -> {
+                                        Text(
+                                            text = state.loadMoreMessage
+                                                ?: "Couldn't load more titles from AniList.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                        FilledTonalButton(onClick = { onLoadMore(true) }) {
+                                            Text("Retry")
+                                        }
+                                    }
+                                    AnnouncementsScreenModel.LoadMoreStatus.IDLE -> {
+                                        if (!state.loadMoreMessage.isNullOrBlank()) {
+                                            Text(
+                                                text = state.loadMoreMessage,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        if (state.hasMorePages) {
+                                            TextButton(onClick = { onLoadMore(false) }) {
+                                                Text("Load more from AniList (${entries.size} shown)")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

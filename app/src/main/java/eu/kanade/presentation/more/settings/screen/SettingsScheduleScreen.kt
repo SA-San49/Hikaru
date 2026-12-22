@@ -98,8 +98,14 @@ object SettingsScheduleScreen : SearchableSettings {
             }
         }
 
+        val powerManager = remember(context) {
+            context.getSystemService(android.os.PowerManager::class.java)
+        }
         var exactAlarmsAllowed by remember {
             mutableStateOf(ScheduleNotifications.canScheduleExactAlarms(context))
+        }
+        var ignoringBatteryOpt by remember {
+            mutableStateOf(powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true)
         }
         var isTestingSource by remember { mutableStateOf(false) }
         val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -107,6 +113,7 @@ object SettingsScheduleScreen : SearchableSettings {
             val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
                 if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                     exactAlarmsAllowed = ScheduleNotifications.canScheduleExactAlarms(context)
+                    ignoringBatteryOpt = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -116,6 +123,7 @@ object SettingsScheduleScreen : SearchableSettings {
         // Ensure periodic background auto-refresh stays registered without resetting its timer.
         LaunchedEffect(Unit) {
             exactAlarmsAllowed = ScheduleNotifications.canScheduleExactAlarms(context)
+            ignoringBatteryOpt = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
             ScheduleDataRefreshWorker.ensureScheduled(context)
         }
 
@@ -328,6 +336,62 @@ object SettingsScheduleScreen : SearchableSettings {
                         },
                         enabled = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S,
                         onClick = { ScheduleNotifications.requestExactAlarmPermission(context) },
+                    ),
+                    Preference.PreferenceItem.TextPreference(
+                        title = "Unrestricted battery usage",
+                        subtitle = if (ignoringBatteryOpt) {
+                            "Enabled — helps alarms survive overnight sleep"
+                        } else {
+                            "Recommended so Android doesn't pause overnight alarms"
+                        },
+                        onClick = {
+                            val candidates = listOf(
+                                android.content.Intent(
+                                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                ).apply {
+                                    data = android.net.Uri.parse("package:${context.packageName}")
+                                },
+                                android.content.Intent(
+                                    android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS,
+                                ),
+                                android.content.Intent(
+                                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                ).apply {
+                                    data = android.net.Uri.parse("package:${context.packageName}")
+                                },
+                            )
+                            val launched = candidates.any { intent ->
+                                runCatching {
+                                    intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    context.startActivity(intent)
+                                    true
+                                }.getOrDefault(false)
+                            }
+                            if (!launched) {
+                                context.toast("Open system Settings → Apps → Hikaru → Battery")
+                            }
+                        },
+                    ),
+                    Preference.PreferenceItem.InfoPreference(
+                        title = "Note for Vivo / Oppo / Xiaomi / Samsung phones: OEM battery managers (like Vivo iManager) can clear non-system app alarms during overnight sleep until the app is opened again. Open Hikaru's App Info → Battery / Autostart and allow background activity so alarms keep firing while sleeping.",
+                    ),
+                    Preference.PreferenceItem.TextPreference(
+                        title = "Open app info (Autostart & Battery)",
+                        subtitle = "Enable high background power / Autostart if your phone kills alarms overnight",
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    android.content.Intent(
+                                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    ).apply {
+                                        data = android.net.Uri.parse("package:${context.packageName}")
+                                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    },
+                                )
+                            }.onFailure {
+                                context.toast("Unable to open app info settings")
+                            }
+                        },
                     ),
                 ),
             ),

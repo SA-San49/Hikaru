@@ -2,7 +2,7 @@ package mihon.feature.airingschedule
 
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.NetworkHelper
-import eu.kanade.tachiyomi.network.POST
+import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.jsonMime
 import eu.kanade.tachiyomi.network.parseAs
@@ -52,7 +52,14 @@ class AiringScheduleRepository {
     private val networkHelper: NetworkHelper by injectLazy()
     private val json: Json by injectLazy()
     private val liveChartRepository = LiveChartScheduleRepository()
-    private val client get() = networkHelper.client
+    // Strip CloudflareInterceptor for AniList's JSON GraphQL POST endpoint: WebView JS-challenge
+    // bypass only supports GET HTML pages and turns transient HTTP 403/503 responses into
+    // spurious "Failed to bypass Cloudflare" failures.
+    private val client by lazy {
+        networkHelper.client.newBuilder()
+            .apply { interceptors().removeAll { it is CloudflareInterceptor } }
+            .build()
+    }
 
     suspend fun getWeeklySchedule(
         weekStart: Long,
@@ -292,6 +299,7 @@ class AiringScheduleRepository {
             if (!shouldContinue) break
             isFirstBatch = false
             nextPage = endPage + 1
+            delay(INTER_BATCH_DELAY_MS)
         }
 
         return allEntries
@@ -326,6 +334,13 @@ class AiringScheduleRepository {
                 return fetchPage(rangeStart, rangeEnd, page)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: RetryAfterHttpException) {
+                lastError = e
+                if (e.code !in RETRYABLE_HTTP_CODES) throw e
+                attempt++
+                if (attempt < MAX_RETRIES) {
+                    delay(e.retryAfterMs ?: backoffDelayMs(attempt))
+                }
             } catch (e: HttpException) {
                 lastError = e
                 if (e.code !in RETRYABLE_HTTP_CODES) throw e
@@ -367,25 +382,39 @@ class AiringScheduleRepository {
             }
         }
         with(json) {
-            val response = client.newCall(
-                POST(API_URL, body = payload.toString().toRequestBody(jsonMime)),
-            ).await()
+            val request = okhttp3.Request.Builder()
+                .url(API_URL)
+                .header("Accept", "application/json")
+                .post(payload.toString().toRequestBody(jsonMime))
+                .build()
+            val response = client.newCall(request).await()
             response.use { res ->
-                val result = try {
-                    res.parseAs<ALScheduleResponse>()
-                } catch (e: Exception) {
-                    if (!res.isSuccessful) throw HttpException(res.code)
-                    throw e
+                if (!res.isSuccessful) {
+                    val retryAfterSec = res.header("Retry-After")?.toLongOrNull()
+                    val retryAfterMs = retryAfterSec?.takeIf { it > 0L }?.let {
+                        min(it * 1000L, MAX_DELAY_MS)
+                    }
+                    val code = res.code
+                    val rawBody = runCatching { res.body.string() }.getOrDefault("")
+                    val parsedMsg = runCatching {
+                        json.decodeFromString(ALScheduleResponse.serializer(), rawBody)
+                            .errors.orEmpty().mapNotNull { it.message }.joinToString("; ")
+                    }.getOrDefault("")
+                    val isHtmlChallenge = rawBody.contains("cloudflare", ignoreCase = true) ||
+                        rawBody.contains("<html", ignoreCase = true)
+                    val message = when {
+                        parsedMsg.isNotBlank() -> "AniList API error: $parsedMsg"
+                        code == 429 -> "AniList rate limit (HTTP 429)"
+                        code == 403 && isHtmlChallenge -> "AniList blocked request (HTTP 403)"
+                        else -> "AniList HTTP $code"
+                    }
+                    if (code in RETRYABLE_HTTP_CODES) {
+                        throw RetryAfterHttpException(code, retryAfterMs, message)
+                    }
+                    throw IOException(message)
                 }
 
-                if (!res.isSuccessful) {
-                    val errorMsg = result.errors
-                        .orEmpty()
-                        .mapNotNull { it.message }
-                        .joinToString("; ")
-                        .ifBlank { "HTTP error ${res.code}" }
-                    throw IOException("AniList API error: $errorMsg")
-                }
+                val result = res.parseAs<ALScheduleResponse>()
 
                 if (!result.errors.isNullOrEmpty()) {
                     val errorMsg = result.errors.mapNotNull { it.message }.joinToString("; ")
@@ -439,12 +468,19 @@ class AiringScheduleRepository {
                 "{id airingAt episode media{id title{userPreferred english romaji native}" +
                 "coverImage{extraLarge large medium}episodes status averageScore format isAdult genres}}}}"
         private val RETRYABLE_HTTP_CODES = setOf(429, 500, 502, 503, 504, 520, 521, 522, 524)
-        private const val MAX_RETRIES = 5
-        private const val BASE_DELAY_MS = 1000L
+        private const val MAX_RETRIES = 4
+        private const val BASE_DELAY_MS = 1200L
         private const val MAX_DELAY_MS = 20_000L
-        private const val INITIAL_PAGE_BATCH_SIZE = 4
-        private const val PAGE_BATCH_SIZE = 5
+        private const val INTER_BATCH_DELAY_MS = 150L
+        private const val INITIAL_PAGE_BATCH_SIZE = 2
+        private const val PAGE_BATCH_SIZE = 3
     }
+
+    private class RetryAfterHttpException(
+        val code: Int,
+        val retryAfterMs: Long?,
+        override val message: String,
+    ) : IOException(message)
 }
 
 private fun SchedulePreferences.ScheduleSource.displayName(): String = when (this) {
