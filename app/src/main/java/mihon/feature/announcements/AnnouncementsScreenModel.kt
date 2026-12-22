@@ -423,8 +423,15 @@ class AnnouncementsScreenModel(
                     when (result) {
                         is AnnouncementsRepository.Result.Success ->
                             _snackbarMessages.tryEmit("Announcements refreshed (${result.entries.size} titles)")
-                        is AnnouncementsRepository.Result.Failure ->
-                            _snackbarMessages.tryEmit("Couldn't refresh announcements — showing saved data")
+                        is AnnouncementsRepository.Result.Failure -> {
+                            val detail = result.error.message?.take(140)?.takeIf { it.isNotBlank() }
+                            val msg = if (detail != null) {
+                                "Refresh failed ($detail) — showing saved data"
+                            } else {
+                                "Couldn't refresh announcements — showing saved data"
+                            }
+                            _snackbarMessages.tryEmit(msg)
+                        }
                     }
                 }
             } finally {

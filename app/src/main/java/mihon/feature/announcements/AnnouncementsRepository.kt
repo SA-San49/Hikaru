@@ -2,7 +2,6 @@ package mihon.feature.announcements
 
 import android.content.Context
 import eu.kanade.tachiyomi.network.NetworkHelper
-import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -32,11 +31,7 @@ class AnnouncementsRepository(
     networkHelper: NetworkHelper = Injekt.get(),
     private val preferences: AnnouncementsPreferences = Injekt.get(),
 ) {
-    // Strip CloudflareInterceptor for AniList's JSON GraphQL POST endpoint to avoid spurious
-    // WebView JS-challenge attempts turning transient HTTP 403/503 responses into failures.
-    private val client = networkHelper.client.newBuilder()
-        .apply { interceptors().removeAll { it is CloudflareInterceptor } }
-        .build()
+    private val client = mihon.feature.airingschedule.AniListHttpHelper.createDirectClient(networkHelper)
     private val api = AnnouncementsApi(client)
     private val fallbackApi = AnnouncementsFallbackApi(networkHelper)
     private val libraryScanner = LibraryRelationScanner(context = context, api = api)
@@ -130,8 +125,9 @@ class AnnouncementsRepository(
         val scopeExpanded = isScopeExpanded(cachedScopeName, requestedScope)
         val autoDue = isAutoRefreshDue()
 
-        if (!forceRefresh && !scopeExpanded && !autoDue && cached.isNotEmpty()) {
-            // Only enrich titles that haven't been attempted within the cooldown window.
+        if (!forceRefresh && !scopeExpanded && cached.isNotEmpty()) {
+            // Always show cached announcements immediately on cold reopen (never block on AniList).
+            // Background periodic auto-refresh handles scheduled updates without stalling the UI.
             enrichTitlesInBackground(cached)
             return@withIOContext Result.Success(mergeWithActiveOverflow(cached), fromCache = true)
         }
@@ -151,10 +147,6 @@ class AnnouncementsRepository(
                 checkWatchlistForConfirmedDates(diffResult, previousById = previousById)
                 enrichTitlesInBackground(diffResult)
                 return@withIOContext Result.Success(mergeWithActiveOverflow(diffResult), fromCache = false)
-            }
-            if (!forceRefresh && autoDue) {
-                recordAutoRefreshOutcome(succeeded = false, newCount = 0)
-                return@withIOContext Result.Success(mergeWithActiveOverflow(cached), fromCache = true)
             }
         }
 
@@ -556,14 +548,21 @@ class AnnouncementsRepository(
     }
 
     private suspend fun fetchPrimaryOrFallback(scope: AnnouncementFetchScope): List<AnnouncementEntry> {
-        val primary = runCatching { api.fetchUpcoming(scope) }
-            .onFailure { err ->
-                if (err is CancellationException) throw err
-                logcat(LogPriority.WARN, err) { "AniList announcements query failed, falling back to Jikan" }
-            }
-            .getOrNull()
+        var primaryError: Throwable? = null
+        val primary = try {
+            api.fetchUpcoming(scope)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            primaryError = e
+            logcat(LogPriority.WARN, e) { "AniList announcements query failed, falling back to LiveChart/Jikan" }
+            null
+        }
         if (!primary.isNullOrEmpty()) return primary
-        return fallbackApi.fetchAnnouncements()
+        val fallback = fallbackApi.fetchAnnouncements()
+        if (fallback.isNotEmpty()) return fallback
+        if (primaryError != null) throw primaryError
+        return emptyList()
     }
 
     suspend fun getLibraryMatches(
@@ -849,10 +848,23 @@ class AnnouncementsRepository(
         if (feedMemoryLoaded) return
         synchronized(feedLock) {
             if (feedMemoryLoaded) return
-            // Remove legacy cache directories/files (v5 contained falsely classified 18+ flags).
-            val legacyV5 = File(context.cacheDir, LEGACY_CACHE_DIR_V5)
-            if (legacyV5.exists()) {
-                runCatching { legacyV5.deleteRecursively() }
+            // Migrate legacy v5 cache into v6 if v6 is missing so upgrades never leave users at 0 items.
+            val currentFeedFile = File(cacheDir(), FEED_CACHE_FILE)
+            val legacyCandidates = listOf(
+                File(context.filesDir, LEGACY_CACHE_DIR_V5),
+                File(context.cacheDir, LEGACY_CACHE_DIR_V5),
+            )
+            legacyCandidates.forEach { legacyDir ->
+                if (legacyDir.exists()) {
+                    val legacyFeed = File(legacyDir, FEED_CACHE_FILE)
+                    if (!currentFeedFile.exists() && legacyFeed.exists()) {
+                        runCatching {
+                            cacheDir().mkdirs()
+                            legacyFeed.copyTo(currentFeedFile, overwrite = false)
+                        }
+                    }
+                    runCatching { legacyDir.deleteRecursively() }
+                }
             }
             val legacyDetails = File(cacheDir(), LEGACY_DETAIL_CACHE_FILE)
             if (legacyDetails.exists()) {

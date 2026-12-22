@@ -160,7 +160,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             runCatching { mihon.feature.airingschedule.ScheduleDataRefreshWorker.ensureScheduled(this@App) }
             runCatching { mihon.feature.airingschedule.notification.AiringAlertSyncWorker.ensurePeriodic(this@App) }
             runCatching { mihon.feature.announcements.AnnouncementsAutoRefreshWorker.ensureScheduled(this@App) }
-            runCatching { mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.ensureAllScheduled(this@App) }
+            runCatching { mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.cancelAll(this@App) }
             runCatching { eu.kanade.tachiyomi.util.storage.StorageBudgetManager.enforce(this@App) }
 
             // Eagerly initialize expensive singletons on background thread

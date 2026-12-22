@@ -1197,12 +1197,7 @@ class AiringScheduleScreenModel(
                 val matchedIds = ScheduleNotifications.matchingSeriesIds(entry) +
                     ScheduleNotifications.matchingOnceIds(entry)
                 matchedIds.forEach { oldId ->
-                    if (oldId != entry.mediaId) {
-                        ScheduleNotifications.replaceCrossSourceAlarm(application, oldId, entry)
-                    }
-                    if (oldId < 0 && entry.mediaId > 0) {
-                        ScheduleNotifications.updateResolvedAniListId(oldId, entry.mediaId)
-                    }
+                    ScheduleNotifications.migrateCrossSourceAlarm(application, oldId, entry)
                 }
                 ScheduleNotifications.ensureScheduled(application, entry)
             }

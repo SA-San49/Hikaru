@@ -34,24 +34,11 @@ class AnnouncementsAutoRefreshWorker(
             }
             val repository = AnnouncementsRepository(context = applicationContext)
             val outcome = repository.performBackgroundAutoRefresh()
-            if (outcome.succeeded) {
-                mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleAnnouncementsRefresh(
-                    applicationContext,
-                    forceFromNow = true,
-                )
-            } else {
-                mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleAnnouncementsRefreshRetry(
-                    applicationContext,
-                )
-            }
             if (outcome.succeeded || runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.success() else Result.retry()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logcat(LogPriority.WARN, e) { "AnnouncementsAutoRefreshWorker failed" }
-            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleAnnouncementsRefreshRetry(
-                applicationContext,
-            )
             Result.retry()
         }
     }
@@ -92,10 +79,6 @@ class AnnouncementsAutoRefreshWorker(
             }
             WorkManager.getInstance(context)
                 .enqueueUniquePeriodicWork(WORK_NAME, policy, request)
-            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleAnnouncementsRefresh(
-                context,
-                forceFromNow = replaceExisting,
-            )
         }
 
         fun ensureScheduled(context: Context) {
@@ -130,10 +113,6 @@ class AnnouncementsAutoRefreshWorker(
             val wm = WorkManager.getInstance(context)
             wm.cancelUniqueWork(WORK_NAME)
             wm.cancelUniqueWork(ONE_TIME_WORK_NAME)
-            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleAnnouncementsRefresh(
-                context,
-                forceFromNow = false,
-            )
         }
     }
 }

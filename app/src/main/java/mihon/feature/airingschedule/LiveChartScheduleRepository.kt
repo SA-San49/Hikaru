@@ -1,6 +1,5 @@
 package mihon.feature.airingschedule
 
-import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.await
 import kotlinx.coroutines.async
@@ -22,7 +21,8 @@ import java.time.ZoneOffset
 
 class LiveChartScheduleRepository {
     private val networkHelper: NetworkHelper by injectLazy()
-    private val client get() = networkHelper.cloudflareClient
+    private val directClient get() = AniListHttpHelper.createDirectClient(networkHelper)
+    private val cfClient get() = networkHelper.cloudflareClient
 
     suspend fun getWeeklySchedule(
         weekStart: Long,
@@ -105,11 +105,41 @@ class LiveChartScheduleRepository {
             .header("Referer", "https://www.livechart.me/")
             .build()
 
-        val response = client.newCall(request).await()
-        response.use { res ->
-            if (!res.isSuccessful) throw HttpException(res.code)
-            return res.body.string()
+        val directRes = directClient.newCall(request).await()
+        val (code, body, server, cfRay, cfMitigated, ok) = directRes.use { res ->
+            LcResponse(
+                code = res.code,
+                body = res.body.string(),
+                server = res.header("Server"),
+                cfRay = res.header("CF-Ray"),
+                cfMitigated = res.header("cf-mitigated"),
+                isSuccessful = res.isSuccessful,
+            )
         }
+        if (ok) return body
+        if (AniListHttpHelper.isCloudflareOrWafChallenge(code, body, server, cfMitigated)) {
+            val cfRes = cfClient.newCall(request).await()
+            cfRes.use { res ->
+                val cfBody = res.body.string()
+                if (res.isSuccessful) return cfBody
+                throw IOException(
+                    "LiveChart " + AniListHttpHelper.formatRealHttpError(
+                        code = res.code,
+                        rawBody = cfBody,
+                        server = res.header("Server"),
+                        cfRay = res.header("CF-Ray"),
+                    ),
+                )
+            }
+        }
+        throw IOException(
+            "LiveChart " + AniListHttpHelper.formatRealHttpError(
+                code = code,
+                rawBody = body,
+                server = server,
+                cfRay = cfRay,
+            ),
+        )
     }
 
     private suspend fun rateLimit() {
@@ -356,3 +386,13 @@ internal object LiveChartScheduleParser {
         }
     }
 }
+
+
+private data class LcResponse(
+    val code: Int,
+    val body: String,
+    val server: String?,
+    val cfRay: String?,
+    val cfMitigated: String?,
+    val isSuccessful: Boolean,
+)

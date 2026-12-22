@@ -17,6 +17,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.JsonArray
+import mihon.feature.airingschedule.AniListHttpHelper
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -80,155 +82,139 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             val targetCount = scope.maxEntries
             val yearsAhead = scope.yearsAhead
             val maxFuzzyDate = yearsAhead?.let { computeMaxFuzzyDate(it) }
-            val byId = LinkedHashMap<Int, MediaDto>(targetCount)
+            val dateArg = if (maxFuzzyDate != null) ", startDate_lesser: $maxFuzzyDate" else ""
+            val totalPages = ((targetCount + PER_PAGE - 1) / PER_PAGE).coerceIn(1, 6)
 
-            val totalPages = (targetCount + PER_PAGE - 1) / PER_PAGE
-            val popularityQuery = if (maxFuzzyDate != null) QUERY_POPULARITY_WITH_MAX_DATE else QUERY_POPULARITY
-            val firstPage = fetchPage(
-                query = popularityQuery,
-                page = 1,
-                perPage = PER_PAGE,
-                startDateLesser = maxFuzzyDate,
-            )
-            firstPage.media.forEach { byId[it.id] = it }
-
-            val extraPages = if (firstPage.hasNextPage && totalPages > 1) {
-                coroutineScope {
-                    (2..totalPages).map { pageNum ->
-                        async {
-                            runCatching {
-                                fetchPage(
-                                    query = popularityQuery,
-                                    page = pageNum,
-                                    perPage = PER_PAGE,
-                                    startDateLesser = maxFuzzyDate,
-                                )
-                            }.getOrNull()
-                        }
-                    }.awaitAll().filterNotNull()
+            // Batch popularity pages in 1 aliased HTTP call (cuts 6 round-trips to 1).
+            val popQuery = buildString {
+                append("query UpcomingPopBatch {")
+                for (p in 1..totalPages) {
+                    append("p").append(p)
+                        .append(": Page(page: ").append(p).append(", perPage: ").append(PER_PAGE).append(") {")
+                        .append("pageInfo { hasNextPage } ")
+                        .append("media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: false")
+                        .append(dateArg).append(") { ")
+                        .append(FEED_MEDIA_FIELDS)
+                        .append(" } } ")
                 }
-            } else {
-                emptyList()
+                append("}")
             }
-            extraPages.forEach { page ->
-                page.media.forEach { dto ->
-                    if (byId.size < targetCount) {
-                        byId[dto.id] = dto
-                    }
+            val popResults = fetchAliasedMediaMap(popQuery, estimatedCost = totalPages)
+            val byId = LinkedHashMap<Int, MediaDto>(targetCount + 100)
+            for (p in 1..totalPages) {
+                popResults["p$p"]?.forEach { dto ->
+                    if (byId.size < targetCount) byId[dto.id] = dto
                 }
             }
 
-            // Also pull soonest-airing confirmed titles so the 300/50 core prioritizes confirmed
-            // release dates airing soonest-to-latest even for less popular shows.
-            val soonestQuery = if (maxFuzzyDate != null) QUERY_SOONEST_WITH_MAX_DATE else QUERY_SOONEST
-            val soonestPages = coroutineScope {
-                (1..2).map { pageNum ->
-                    async {
-                        runCatching {
-                            fetchPage(
-                                query = soonestQuery,
-                                page = pageNum,
-                                perPage = PER_PAGE,
-                                startDateLesser = maxFuzzyDate,
-                            )
-                        }.getOrNull()
-                    }
-                }.awaitAll().filterNotNull()
+            // Batch soonest-airing SFW (2 pages) + adult popularity (1 page) + adult soonest (1 page)
+            // in a single aliased HTTP call (4 round-trips -> 1).
+            val extraQuery = buildString {
+                append("query UpcomingSoonAdultBatch {")
+                append("s1: Page(page: 1, perPage: ").append(PER_PAGE).append(") { ")
+                    .append("media(status: NOT_YET_RELEASED, sort: [START_DATE], type: ANIME, isAdult: false")
+                    .append(dateArg).append(") { ").append(FEED_MEDIA_FIELDS).append(" } } ")
+                append("s2: Page(page: 2, perPage: ").append(PER_PAGE).append(") { ")
+                    .append("media(status: NOT_YET_RELEASED, sort: [START_DATE], type: ANIME, isAdult: false")
+                    .append(dateArg).append(") { ").append(FEED_MEDIA_FIELDS).append(" } } ")
+                append("a1: Page(page: 1, perPage: ").append(ADULT_PER_PAGE).append(") { ")
+                    .append("media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: true")
+                    .append(dateArg).append(") { ").append(FEED_MEDIA_FIELDS).append(" } } ")
+                append("as1: Page(page: 1, perPage: ").append(ADULT_PER_PAGE).append(") { ")
+                    .append("media(status: NOT_YET_RELEASED, sort: [START_DATE], type: ANIME, isAdult: true")
+                    .append(dateArg).append(") { ").append(FEED_MEDIA_FIELDS).append(" } } ")
+                append("}")
             }
-            soonestPages.forEach { page ->
-                page.media.forEach { dto ->
-                    if (!byId.containsKey(dto.id)) {
-                        byId[dto.id] = dto
-                    }
-                }
-            }
-            if (byId.size < targetCount) {
-                val newestQuery = if (maxFuzzyDate != null) QUERY_NEWEST_WITH_MAX_DATE else QUERY_NEWEST_IDS
-                val newestPage = runCatching {
-                    fetchPage(
-                        query = newestQuery,
-                        page = 1,
-                        perPage = PER_PAGE,
-                        startDateLesser = maxFuzzyDate,
-                    )
-                }.getOrNull()
-                newestPage?.media?.forEach { dto ->
-                    if (byId.size < targetCount && !byId.containsKey(dto.id)) {
-                        byId[dto.id] = dto
-                    }
-                }
-            }
+            val extraResults = runCatching {
+                fetchAliasedMediaMap(extraQuery, estimatedCost = 4)
+            }.getOrDefault(emptyMap())
 
-            val adultQuery = if (maxFuzzyDate != null) {
-                QUERY_POPULARITY_ADULT_WITH_MAX_DATE
-            } else {
-                QUERY_POPULARITY_ADULT
+            listOf("s1", "s2").forEach { key ->
+                extraResults[key].orEmpty().forEach { dto ->
+                    byId.putIfAbsent(dto.id, dto)
+                }
             }
-            val adultPage = runCatching {
-                fetchPage(
-                    query = adultQuery,
-                    page = 1,
-                    perPage = ADULT_PER_PAGE,
-                    startDateLesser = maxFuzzyDate,
-                )
-            }.getOrNull()
             val sfwEntries = byId.values.mapNotNull { it.toAnnouncementEntry() }
-            val resultById = LinkedHashMap<Int, AnnouncementEntry>(sfwEntries.size + (adultPage?.media?.size ?: 0))
+            val resultById = LinkedHashMap<Int, AnnouncementEntry>(sfwEntries.size + 60)
             sfwEntries.forEach { resultById[it.mediaId] = it }
-            adultPage?.media.orEmpty().mapNotNull { it.toAnnouncementEntry() }.forEach { adultEntry ->
-                resultById[adultEntry.mediaId] = adultEntry.copy(isAdult = true)
-            }
-            val adultSoonestQuery = if (maxFuzzyDate != null) QUERY_SOONEST_ADULT_WITH_MAX_DATE else QUERY_SOONEST_ADULT
-            runCatching {
-                fetchPage(
-                    query = adultSoonestQuery,
-                    page = 1,
-                    perPage = ADULT_PER_PAGE,
-                    startDateLesser = maxFuzzyDate,
-                )
-            }.getOrNull()?.media.orEmpty().mapNotNull { it.toAnnouncementEntry() }.forEach { adultEntry ->
-                resultById[adultEntry.mediaId] = adultEntry.copy(isAdult = true)
+            listOf("a1", "as1").forEach { key ->
+                extraResults[key].orEmpty().mapNotNull { it.toAnnouncementEntry() }.forEach { adultEntry ->
+                    resultById[adultEntry.mediaId] = adultEntry.copy(isAdult = true)
+                }
             }
             resultById.values.toList()
         }
 
+    private suspend fun fetchAliasedMediaMap(query: String, estimatedCost: Int): Map<String, List<MediaDto>> {
+        val raw = executeGraphQl(
+            request = GraphQlIntRequest(query = query, variables = emptyMap()),
+            estimatedCost = estimatedCost,
+        ) ?: return emptyMap()
+        val root = apiJson.parseToJsonElement(raw) as? JsonObject ?: return emptyMap()
+        val graphQlError = AniListHttpHelper.parseGraphQlErrors(raw)
+        val dataObj = root["data"] as? JsonObject
+            ?: throw IllegalStateException(graphQlError ?: "AniList response missing data")
+        val out = LinkedHashMap<String, List<MediaDto>>(dataObj.size)
+        for ((alias, elem) in dataObj) {
+            val pageObj = elem as? JsonObject ?: continue
+            val mediaElem = pageObj["media"] as? JsonArray ?: continue
+            val parsed = runCatching {
+                mediaElem.map { item -> apiJson.decodeFromJsonElement(MediaDto.serializer(), item) }
+            }.getOrDefault(emptyList())
+            out[alias] = parsed
+        }
+        return out
+    }
+
     suspend fun fetchUpcomingDigests(scope: AnnouncementFetchScope): List<MediaDigest> = withContext(Dispatchers.IO) {
         val targetCount = scope.maxEntries
         val maxFuzzyDate = scope.yearsAhead?.let { computeMaxFuzzyDate(it) }
-        val query = if (maxFuzzyDate != null) QUERY_IDS_WITH_MAX_DATE else QUERY_IDS_AUTO
-        val totalPages = (targetCount + PER_PAGE - 1) / PER_PAGE
-        val pages = coroutineScope {
-            (1..totalPages).map { pageNum ->
-                async {
-                    runCatching {
-                        fetchDigestPage(
-                            query = query,
-                            page = pageNum,
-                            perPage = PER_PAGE,
-                            startDateLesser = maxFuzzyDate,
-                        )
-                    }.getOrDefault(emptyList())
-                }
-            }.awaitAll()
+        val dateArg = if (maxFuzzyDate != null) ", startDate_lesser: $maxFuzzyDate" else ""
+        val totalPages = ((targetCount + PER_PAGE - 1) / PER_PAGE).coerceIn(1, 6)
+        val digestFields = "id popularity episodes title { english romaji } startDate { year month day } nextAiringEpisode { airingAt }"
+        val batchedQuery = buildString {
+            append("query UpcomingDigestsBatch {")
+            for (p in 1..totalPages) {
+                append("p").append(p)
+                    .append(": Page(page: ").append(p).append(", perPage: ").append(PER_PAGE).append(") { ")
+                    .append("media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: false")
+                    .append(dateArg).append(") { ").append(digestFields).append(" } } ")
+            }
+            append("a1: Page(page: 1, perPage: ").append(ADULT_PER_PAGE).append(") { ")
+                .append("media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: true")
+                .append(dateArg).append(") { ").append(digestFields).append(" } } ")
+            append("}")
         }
-        val adultDigestQuery = if (maxFuzzyDate != null) QUERY_IDS_ADULT_WITH_MAX_DATE else QUERY_IDS_ADULT
-        val adultDigests = runCatching {
-            fetchDigestPage(
-                query = adultDigestQuery,
-                page = 1,
-                perPage = ADULT_PER_PAGE,
-                startDateLesser = maxFuzzyDate,
-            )
-        }.getOrDefault(emptyList())
-        val byId = LinkedHashMap<Int, MediaDigest>(targetCount + adultDigests.size)
-        pages.flatten().forEach { item ->
-            if (byId.size < targetCount && !byId.containsKey(item.id)) {
-                byId[item.id] = item
+        val raw = executeGraphQl(
+            request = GraphQlIntRequest(query = batchedQuery, variables = emptyMap()),
+            estimatedCost = totalPages + 1,
+        ) ?: return@withContext emptyList()
+        val root = apiJson.parseToJsonElement(raw) as? JsonObject ?: return@withContext emptyList()
+        val dataObj = root["data"] as? JsonObject ?: return@withContext emptyList()
+        val byId = LinkedHashMap<Int, MediaDigest>(targetCount + ADULT_PER_PAGE)
+        fun appendAlias(alias: String, respectTarget: Boolean) {
+            val pageObj = dataObj[alias] as? JsonObject ?: return
+            val mediaArr = pageObj["media"] as? JsonArray ?: return
+            mediaArr.forEach { item ->
+                val dto = runCatching {
+                    apiJson.decodeFromJsonElement(DigestMediaDto.serializer(), item)
+                }.getOrNull() ?: return@forEach
+                if (respectTarget && byId.size >= targetCount) return@forEach
+                if (byId.containsKey(dto.id)) return@forEach
+                val dateKey = listOfNotNull(dto.startDate?.year, dto.startDate?.month, dto.startDate?.day)
+                    .joinToString("-")
+                byId[dto.id] = MediaDigest(
+                    id = dto.id,
+                    popularity = dto.popularity,
+                    nextAiringAt = dto.nextAiringEpisode?.airingAt,
+                    startDateKey = dateKey,
+                    episodes = dto.episodes,
+                    titleHash = (dto.title.english ?: dto.title.romaji.orEmpty()).hashCode(),
+                )
             }
         }
-        adultDigests.forEach { item ->
-            byId.putIfAbsent(item.id, item)
-        }
+        for (p in 1..totalPages) appendAlias("p$p", respectTarget = true)
+        appendAlias("a1", respectTarget = false)
         byId.values.toList()
     }
 
@@ -457,46 +443,22 @@ class AnnouncementsApi(private val client: OkHttpClient) {
         }
     }
 
-    private suspend inline fun <reified T> executeGraphQl(request: T): String? {
+    private suspend inline fun <reified T> executeGraphQl(request: T, estimatedCost: Int = 1): String? {
         val payload = apiJson.encodeToString(kotlinx.serialization.serializer<T>(), request)
-        val mediaType = "application/json; charset=utf-8".toMediaType()
-        var lastError: Throwable? = null
-        for (attempt in 0 until GRAPHQL_MAX_ATTEMPTS) {
-            val result = GRAPHQL_SEMAPHORE.withPermit {
-                val httpReq = Request.Builder()
-                    .url(ANILIST_GRAPHQL_URL)
-                    .header("Accept", "application/json")
-                    .post(payload.toRequestBody(mediaType))
-                    .build()
-                client.newCall(httpReq).await().use { response ->
-                    val code = response.code
-                    if (response.isSuccessful) {
-                        Result.success(response.body.string())
-                    } else if (code == HTTP_TOO_MANY_REQUESTS || code in HTTP_SERVER_ERROR_RANGE) {
-                        val retryAfterSec = response.header("Retry-After")?.toLongOrNull() ?: 0L
-                        val waitMs = if (retryAfterSec > 0L) {
-                            (retryAfterSec * MILLIS_PER_SECOND).coerceAtMost(MAX_RETRY_WAIT_MS)
-                        } else {
-                            BASE_RETRY_WAIT_MS * (attempt + 1)
-                        }
-                        Result.failure(RetryableHttpException(code, waitMs))
-                    } else {
-                        throw IllegalStateException("AniList HTTP $code")
-                    }
-                }
+        return try {
+            GRAPHQL_SEMAPHORE.withPermit {
+                AniListHttpHelper.executePost(
+                    client = client,
+                    payloadJson = payload,
+                    estimatedCost = estimatedCost,
+                    allowWebViewFallback = true,
+                    url = ANILIST_GRAPHQL_URL,
+                ).body
             }
-            if (result.isSuccess) return result.getOrNull()
-            val err = result.exceptionOrNull()
-            if (err is RetryableHttpException && attempt < GRAPHQL_MAX_ATTEMPTS - 1) {
-                lastError = err
-                delay(err.waitMs)
-            } else if (err is RetryableHttpException && err.code == HTTP_TOO_MANY_REQUESTS) {
-                throw RateLimitedException(err.waitMs)
-            } else {
-                throw err ?: IllegalStateException("AniList request failed")
-            }
+        } catch (e: AniListHttpHelper.RetryableAniListException) {
+            if (e.code == HTTP_TOO_MANY_REQUESTS) throw RateLimitedException(e.retryAfterMs)
+            throw e
         }
-        throw lastError ?: IllegalStateException("AniList request failed")
     }
 
     suspend fun fetchAniListIdsByMal(malIds: Collection<Int>): Map<Int, Int> = withContext(Dispatchers.IO) {

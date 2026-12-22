@@ -181,27 +181,19 @@ class ScheduleDataRefreshWorker(
                                 )
                     }
                     .forEach { entry ->
-                        if (entry.mediaId > 0) {
-                            ScheduleNotifications.matchingSeriesIds(entry).forEach { id ->
-                                if (id < 0) ScheduleNotifications.updateResolvedAniListId(id, entry.mediaId)
-                            }
-                            ScheduleNotifications.matchingOnceIds(entry).forEach { id ->
-                                if (id < 0) ScheduleNotifications.updateResolvedAniListId(id, entry.mediaId)
-                            }
+                        val matchedIds = ScheduleNotifications.matchingSeriesIds(entry) +
+                            ScheduleNotifications.matchingOnceIds(entry)
+                        matchedIds.forEach { oldId ->
+                            ScheduleNotifications.migrateCrossSourceAlarm(context, oldId, entry)
                         }
                         ScheduleNotifications.ensureScheduled(context, entry)
                     }
             }
 
             schedulePrefs.scheduleLastAutoRefresh().set(System.currentTimeMillis())
-            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleScheduleRefresh(
-                context,
-                forceFromNow = true,
-            )
             Result.success()
         } catch (e: Exception) {
             schedulePrefs.recordFetchFailure(primarySource, e.message)
-            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleScheduleRefreshRetry(context)
             Result.retry()
         }
     }
@@ -287,10 +279,6 @@ class ScheduleDataRefreshWorker(
             }
             WorkManager.getInstance(context)
                 .enqueueUniquePeriodicWork(WORK_NAME, policy, request)
-            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleScheduleRefresh(
-                context,
-                forceFromNow = replaceExisting,
-            )
         }
 
         fun enqueueImmediate(context: Context) {
@@ -359,10 +347,6 @@ class ScheduleDataRefreshWorker(
 
         fun cancel(context: Context) {
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
-            mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.scheduleScheduleRefresh(
-                context,
-                forceFromNow = false,
-            )
         }
 
         suspend fun readCache(context: Context): ScheduleCacheData? = withContext(Dispatchers.IO) {

@@ -41,7 +41,7 @@ class ScheduleBootReceiver : BroadcastReceiver() {
                 runCatching { ScheduleDataRefreshWorker.ensureScheduled(appContext) }
                 runCatching { AiringAlertSyncWorker.ensurePeriodic(appContext) }
                 runCatching { mihon.feature.announcements.AnnouncementsAutoRefreshWorker.ensureScheduled(appContext) }
-                runCatching { AutoRefreshAlarmReceiver.ensureAllScheduled(appContext) }
+                runCatching { AutoRefreshAlarmReceiver.cancelAll(appContext) }
             } finally {
                 pendingResult.finish()
             }

@@ -108,17 +108,20 @@ class AutoRefreshAlarmReceiver : BroadcastReceiver() {
             }
         }
 
-        fun ensureAllScheduled(context: Context) {
+        /**
+         * Cancels all legacy duplicate RTC background wakeups so WorkManager (with
+         * NetworkType.CONNECTED) is the sole scheduler for background refreshes — cutting
+         * offline wakeups and PARTIAL_WAKE_LOCK battery drain.
+         */
+        fun cancelAll(context: Context) {
             val appContext = context.applicationContext
-            runCatching { scheduleScheduleRefresh(appContext, forceFromNow = false) }
-            runCatching { scheduleAnnouncementsRefresh(appContext, forceFromNow = false) }
-            runCatching {
-                if (ScheduleNotifications.seriesMediaIds().isNotEmpty()) {
-                    scheduleAlertSync(appContext, forceFromNow = false)
-                } else {
-                    cancelAlarm(appContext, REQUEST_ALERT_SYNC, ACTION_ALERT_SYNC)
-                }
-            }
+            runCatching { cancelAlarm(appContext, REQUEST_SCHEDULE, ACTION_SCHEDULE_REFRESH) }
+            runCatching { cancelAlarm(appContext, REQUEST_ANNOUNCEMENTS, ACTION_ANNOUNCEMENTS_REFRESH) }
+            runCatching { cancelAlarm(appContext, REQUEST_ALERT_SYNC, ACTION_ALERT_SYNC) }
+        }
+
+        fun ensureAllScheduled(context: Context) {
+            cancelAll(context)
         }
 
         fun scheduleScheduleRefresh(context: Context, forceFromNow: Boolean = false) {

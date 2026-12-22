@@ -355,11 +355,15 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             val subtitle = context.stringResource(MR.strings.notification_episode_aired, payload.episode)
             val totalLabel = payload.totalEpisodes?.let { "Episode ${payload.episode} of $it" }
                 ?: "Episode ${payload.episode}"
-            val actionHint = if (matchedAnimeId != null) {
+            val altTitle = listOfNotNull(payload.titleEnglish, payload.titleRomaji)
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && !it.equals(payload.title.trim(), ignoreCase = true) }
+            val statusPart = if (matchedAnimeId != null) {
                 "$totalLabel • In your library"
             } else {
                 "$totalLabel • Tap to find sources"
             }
+            val actionHint = if (altTitle != null) "$altTitle • $statusPart" else statusPart
 
             return runCatching {
                 context.notify(notificationId, Notifications.CHANNEL_AIRING_SCHEDULE) {

@@ -143,7 +143,7 @@ object ScheduleNotifications {
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()
-            .take(8)
+            .take(12)
         val aniListId = if (entry.mediaId > 0) entry.mediaId else existing?.resolvedAniListId
         metaMap[key] = SubscriptionMeta(
             mediaId = entry.mediaId,
@@ -376,8 +376,13 @@ object ScheduleNotifications {
         val triggerAtMillis = triggerAtSeconds * MILLIS_PER_SECOND
         val delayMillis = (triggerAtMillis - System.currentTimeMillis()).coerceAtLeast(0L)
 
-        // Schedule resilient WorkManager mirror even if AlarmManager exact permission was revoked.
-        ScheduleBackupAlertWorker.enqueue(context, payload, delayMillis)
+        // Only schedule a WorkManager backup if exact alarms aren't permitted (saves wakeups/battery).
+        val exactAllowed = canScheduleExactAlarms(context)
+        if (!exactAllowed) {
+            ScheduleBackupAlertWorker.enqueue(context, payload, delayMillis)
+        } else {
+            ScheduleBackupAlertWorker.cancel(context, entry.mediaId, entry.episode)
+        }
 
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return true
         val intent = Intent(context, ScheduleAlarmReceiver::class.java).apply {
@@ -424,17 +429,13 @@ object ScheduleNotifications {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         return runCatching {
-            if (canScheduleExactAlarms(context)) {
+            if (exactAllowed) {
                 val alarmClockInfo = AlarmManager.AlarmClockInfo(triggerAtMillis, showPendingIntent)
                 alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
-                // Secondary Doze-capable mirror (distinct requestCode) coordinated by
-                // ScheduleAlarmReceiver's inFlight/delivered/activeNotifications guard.
+                // Cancel any legacy +15s duplicate mirror alarm left over from older versions.
                 runCatching {
-                    alarmManager.setExactAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP,
-                        triggerAtMillis + BACKUP_ALARM_OFFSET_MS,
-                        backupPendingIntent,
-                    )
+                    alarmManager.cancel(backupPendingIntent)
+                    backupPendingIntent.cancel()
                 }
             } else {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent)
@@ -547,9 +548,18 @@ object ScheduleNotifications {
         val legacy = schedulePreferences.scheduledAlarmKeys().get()
         val armedMedia = updated.values.map { it.entry.mediaId.toString() }.toSet() +
             legacy.map { it.substringBefore(':') }.toSet()
+        val armedEntries = updated.values.map { it.entry }
+        val metaMap = readMetaLocked()
         val oncePref = schedulePreferences.notifyOnceMediaIds()
         val once = oncePref.get()
-        val stillArmed = once.filter { it in armedMedia }.toSet()
+        val stillArmed = once.filter { rawId ->
+            if (rawId in armedMedia) return@filter true
+            val meta = metaMap[rawId] ?: return@filter false
+            armedEntries.any { armed ->
+                (armed.mediaId > 0 && meta.resolvedAniListId == armed.mediaId) ||
+                    (meta.titles.isNotEmpty() && candidateTitles(armed).any { ScheduleTitleMatcher.matchesAny(it, meta.titles) })
+            }
+        }.toSet()
         if (stillArmed.size != once.size) {
             oncePref.set(stillArmed)
             pruneUnusedMetaLocked()
@@ -567,10 +577,70 @@ object ScheduleNotifications {
         return locked { readPending().size } + overdue.size
     }
 
-    /** Cancels any stale alarm held under a different mediaId (e.g. LiveChart vs AniList). */
-    fun replaceCrossSourceAlarm(context: Context, staleMediaId: Int, newEntry: AiringScheduleEntry) = locked {
+    /**
+     * Migrates a once/series bell subscription and its metadata from [staleMediaId] to
+     * [newEntry.mediaId] when switching between LiveChart and AniList, then cancels any stale
+     * pending alarm under the old id so the bell UI stays synced and cancellable.
+     */
+    fun migrateCrossSourceAlarm(context: Context, staleMediaId: Int, newEntry: AiringScheduleEntry) = locked {
+        val oldKey = staleMediaId.toString()
+        val newKey = newEntry.mediaId.toString()
+        val metaMap = readMetaLocked()
+        val oldMeta = metaMap[oldKey]
+        val newMeta = metaMap[newKey]
+        val mergedTitles = ((oldMeta?.titles.orEmpty()) + (newMeta?.titles.orEmpty()) + candidateTitles(newEntry))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(12)
+        val resolvedAniListId = when {
+            newEntry.mediaId > 0 -> newEntry.mediaId
+            oldMeta?.resolvedAniListId != null && oldMeta.resolvedAniListId > 0 -> oldMeta.resolvedAniListId
+            newMeta?.resolvedAniListId != null && newMeta.resolvedAniListId > 0 -> newMeta.resolvedAniListId
+            else -> null
+        }
+        metaMap[newKey] = SubscriptionMeta(
+            mediaId = newEntry.mediaId,
+            titles = mergedTitles,
+            resolvedAniListId = resolvedAniListId,
+        )
         if (staleMediaId != newEntry.mediaId) {
+            val oncePref = schedulePreferences.notifyOnceMediaIds()
+            val onceSet = oncePref.get()
+            if (oldKey in onceSet) {
+                oncePref.set((onceSet - oldKey) + newKey)
+            }
+            val seriesPref = schedulePreferences.notifySeriesMediaIds()
+            val seriesSet = seriesPref.get()
+            if (oldKey in seriesSet) {
+                seriesPref.set((seriesSet - oldKey) + newKey)
+            }
+            metaMap.remove(oldKey)
+            writeMetaLocked(metaMap)
             cancelAllForMediaLocked(context, staleMediaId)
+        } else {
+            writeMetaLocked(metaMap)
+        }
+    }
+
+    /** Cancels any stale alarm held under a different mediaId (e.g. LiveChart vs AniList). */
+    fun replaceCrossSourceAlarm(context: Context, staleMediaId: Int, newEntry: AiringScheduleEntry) {
+        migrateCrossSourceAlarm(context, staleMediaId, newEntry)
+    }
+
+    private fun hasUnarmedSeriesLocked(): Boolean {
+        val seriesIds = seriesMediaIds()
+        if (seriesIds.isEmpty()) return false
+        val now = nowSeconds()
+        val pendingValues = readPending().values.filter { it.triggerAtSeconds > now }
+        val metaMap = readMetaLocked()
+        return seriesIds.any { id ->
+            val meta = metaMap[id.toString()]
+            pendingValues.none { p ->
+                p.entry.mediaId == id ||
+                    (p.entry.mediaId > 0 && meta?.resolvedAniListId == p.entry.mediaId) ||
+                    (meta != null && meta.titles.isNotEmpty() && candidateTitles(p.entry).any { ScheduleTitleMatcher.matchesAny(it, meta.titles) })
+            }
         }
     }
 
@@ -578,8 +648,9 @@ object ScheduleNotifications {
         rearmAll(context)
         if (seriesMediaIds().isNotEmpty()) {
             AiringAlertSyncWorker.ensurePeriodic(context)
-            AiringAlertSyncWorker.enqueueNow(context)
-            AutoRefreshAlarmReceiver.scheduleAlertSync(context)
+            if (locked { hasUnarmedSeriesLocked() }) {
+                AiringAlertSyncWorker.enqueueNow(context)
+            }
         } else {
             AiringAlertSyncWorker.cancelAll(context)
         }
@@ -592,8 +663,9 @@ object ScheduleNotifications {
         }
         if (seriesMediaIds().isNotEmpty()) {
             AiringAlertSyncWorker.ensurePeriodic(context)
-            AiringAlertSyncWorker.enqueueNow(context)
-            AutoRefreshAlarmReceiver.scheduleAlertSync(context)
+            if (locked { hasUnarmedSeriesLocked() }) {
+                AiringAlertSyncWorker.enqueueNow(context)
+            }
         } else {
             AiringAlertSyncWorker.cancelAll(context)
         }
@@ -644,7 +716,6 @@ object ScheduleNotifications {
                 if (mediaId !in matchingSeries) cancelAllForMedia(context, mediaId)
             } else {
                 AiringAlertSyncWorker.enqueueNow(context, initialDelayMinutes = NEXT_EPISODE_LOOKUP_DELAY_MIN)
-                AutoRefreshAlarmReceiver.scheduleAlertSyncSoon(context)
             }
         }
     }
@@ -679,7 +750,6 @@ object ScheduleNotifications {
 
     private const val NEXT_EPISODE_LOOKUP_DELAY_MIN = 3L
     private const val MILLIS_PER_SECOND = 1000L
-    private const val BACKUP_ALARM_OFFSET_MS = 15_000L
     private const val MAX_DELIVERED_KEYS = 200
     private const val NOTIFICATION_ID_SPAN = 10000
 }
