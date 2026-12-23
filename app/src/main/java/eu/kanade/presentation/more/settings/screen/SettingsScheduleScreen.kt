@@ -25,6 +25,8 @@ import mihon.feature.airingschedule.ScheduleDataRefreshWorker
 import coil3.imageLoader
 import mihon.feature.airingschedule.SchedulePosterCacheManager
 import mihon.feature.airingschedule.SchedulePreferences
+import mihon.feature.airingschedule.notification.ScheduleAutoStartHelper
+import mihon.feature.airingschedule.notification.ScheduleDirectBootStore
 import mihon.feature.airingschedule.notification.ScheduleNotifications
 import tachiyomi.domain.library.model.PosterResolutionPreset
 import tachiyomi.i18n.MR
@@ -108,12 +110,17 @@ object SettingsScheduleScreen : SearchableSettings {
             mutableStateOf(powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true)
         }
         var isTestingSource by remember { mutableStateOf(false) }
+        var bootStatus by remember(context) {
+            mutableStateOf(ScheduleDirectBootStore.getStatusSnapshot(context))
+        }
+        val oemName = remember { ScheduleAutoStartHelper.oemDisplayName() }
         val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
         androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
             val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
                 if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                     exactAlarmsAllowed = ScheduleNotifications.canScheduleExactAlarms(context)
                     ignoringBatteryOpt = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
+                    bootStatus = ScheduleDirectBootStore.getStatusSnapshot(context)
                 }
             }
             lifecycleOwner.lifecycle.addObserver(observer)
@@ -125,6 +132,10 @@ object SettingsScheduleScreen : SearchableSettings {
             exactAlarmsAllowed = ScheduleNotifications.canScheduleExactAlarms(context)
             ignoringBatteryOpt = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
             ScheduleDataRefreshWorker.ensureScheduled(context)
+            withContext(Dispatchers.IO) {
+                runCatching { ScheduleNotifications.syncDirectBootMirror(context) }
+            }
+            bootStatus = ScheduleDirectBootStore.getStatusSnapshot(context)
         }
 
         val titleLanguageOptions = mapOf(
@@ -246,6 +257,12 @@ object SettingsScheduleScreen : SearchableSettings {
                                 SchedulePosterCacheManager.shared(context).invalidateForSourceChange(
                                     newSource = newSource,
                                     imageLoader = context.imageLoader,
+                                )
+                                ScheduleDirectBootStore.syncPreferences(
+                                    context = context,
+                                    delayMinutes = schedulePreferences.customUploadDelayMinutes().get().trim().toLongOrNull() ?: 0L,
+                                    primarySource = newSource.name,
+                                    titleLanguage = schedulePreferences.titleLanguage().get().name,
                                 )
                                 ScheduleDataRefreshWorker.refreshNow(context)
                             }
@@ -375,21 +392,40 @@ object SettingsScheduleScreen : SearchableSettings {
                     Preference.PreferenceItem.InfoPreference(
                         title = "Note for Vivo / Oppo / Xiaomi / Samsung phones: OEM battery managers (like Vivo iManager) can clear non-system app alarms during overnight sleep until the app is opened again. Open Hikaru's App Info → Battery / Autostart and allow background activity so alarms keep firing while sleeping.",
                     ),
+                    Preference.PreferenceItem.InfoPreference(
+                        title = buildString {
+                            append("Reboot recovery: ${bootStatus.protectedAlarmCount} upcoming alarm(s) mirrored to Direct Boot storage.")
+                            if (bootStatus.lastBootRestoreMs > 0L) {
+                                val fmt = DateTimeFormatter.ofPattern("MMM d, HH:mm")
+                                val whenText = Instant.ofEpochMilli(bootStatus.lastBootRestoreMs)
+                                    .atZone(ZoneId.systemDefault())
+                                    .format(fmt)
+                                append(" Last auto-restore: $whenText (${bootStatus.lastBootRestoreCount} armed via ${bootStatus.lastBootAction.ifBlank { "boot" }}).")
+                            }
+                        },
+                    ),
                     Preference.PreferenceItem.TextPreference(
-                        title = "Open app info (Autostart & Battery)",
-                        subtitle = "Enable high background power / Autostart if your phone kills alarms overnight",
+                        title = "Verify & re-arm alarms now",
+                        subtitle = "Sync reboot protection mirror and confirm every bell is registered with Android AlarmManager",
                         onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    android.content.Intent(
-                                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                    ).apply {
-                                        data = android.net.Uri.parse("package:${context.packageName}")
-                                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    },
-                                )
-                            }.onFailure {
-                                context.toast("Unable to open app info settings")
+                            scope.launch {
+                                val count = withContext(Dispatchers.IO) {
+                                    ScheduleNotifications.rearmAll(context).also {
+                                        ScheduleNotifications.syncDirectBootMirror(context)
+                                    }
+                                }
+                                bootStatus = ScheduleDirectBootStore.getStatusSnapshot(context)
+                                context.toast("Verified $count schedule alarm(s) & updated reboot backup")
+                            }
+                        },
+                    ),
+                    Preference.PreferenceItem.TextPreference(
+                        title = if (oemName != null) "Allow Autostart after reboot ($oemName)" else "Open app info (Autostart & Battery)",
+                        subtitle = "Required on OEM phones so Android delivers the boot signal after a restart without opening Hikaru",
+                        onClick = {
+                            val opened = ScheduleAutoStartHelper.openAutoStartSettings(context)
+                            if (!opened) {
+                                context.toast("Open system Settings → Apps → Hikaru → Autostart / Battery")
                             }
                         },
                     ),
@@ -403,6 +439,15 @@ object SettingsScheduleScreen : SearchableSettings {
                         title = "Preferred title language",
                         subtitle = "%s",
                         entries = titleLanguageOptions,
+                        onValueChanged = { newLang ->
+                            ScheduleDirectBootStore.syncPreferences(
+                                context = context,
+                                delayMinutes = schedulePreferences.customUploadDelayMinutes().get().trim().toLongOrNull() ?: 0L,
+                                primarySource = schedulePreferences.primarySource().get().name,
+                                titleLanguage = newLang.name,
+                            )
+                            true
+                        },
                     ),
                     Preference.PreferenceItem.SwitchPreference(
                         pref = schedulePreferences.showAdultContent(),

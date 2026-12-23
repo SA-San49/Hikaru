@@ -9,6 +9,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.PowerManager
+import android.os.UserManager
+import eu.kanade.tachiyomi.App
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import eu.kanade.tachiyomi.R
@@ -76,7 +78,13 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         val wakeLock = acquireWakeLock(appContext)
         receiverScope.launch {
             try {
-                deliverScheduleAlert(appContext, payload)
+                val userManager = appContext.getSystemService(Context.USER_SERVICE) as? UserManager
+                if (userManager != null && !userManager.isUserUnlocked) {
+                    deliverDirectBootAlert(appContext, payload)
+                } else {
+                    runCatching { (appContext as? App)?.ensureFullInitialized() }
+                    deliverScheduleAlert(appContext, payload)
+                }
             } finally {
                 releaseWakeLock(wakeLock)
                 pendingResult.finish()
@@ -184,6 +192,71 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             return runCatching {
                 nm.activeNotifications.any { it.id == notificationId }
             }.getOrDefault(true)
+        }
+
+        private fun deliverDirectBootAlert(appContext: Context, payload: AlertPayload) {
+            val allTitles = listOfNotNull(
+                payload.title,
+                payload.titleEnglish,
+                payload.titleRomaji,
+                payload.titleNative,
+            )
+            if (ScheduleDirectBootStore.isDeliveredDirectBoot(appContext, payload.mediaId, payload.episode, allTitles)) {
+                return
+            }
+            val titleSpec = ScheduleDirectBootStore.resolveDirectBootTitle(
+                context = appContext,
+                title = payload.title,
+                titleEnglish = payload.titleEnglish,
+                titleRomaji = payload.titleRomaji,
+                titleNative = payload.titleNative,
+            )
+            val totalLabel = payload.totalEpisodes?.let { "Episode ${payload.episode} of $it" }
+                ?: "Episode ${payload.episode}"
+            val detail = if (!titleSpec.englishOnlyCentered && titleSpec.altEnglishBelow != null) {
+                "${titleSpec.altEnglishBelow} • $totalLabel • Tap to open"
+            } else {
+                "$totalLabel • Tap to open"
+            }
+            val notificationId = Notifications.ID_AIRING_SCHEDULE_BASE -
+                (("${payload.mediaId}:${payload.episode}".hashCode() and Int.MAX_VALUE) % 10000)
+            val openIntent = Intent(appContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentIntent = PendingIntent.getActivity(
+                appContext,
+                "${payload.mediaId}:${payload.episode}".hashCode(),
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val posted = runCatching {
+                appContext.notify(notificationId, Notifications.CHANNEL_AIRING_SCHEDULE) {
+                    setSmallIcon(R.drawable.ic_splash_logo)
+                    setPriority(NotificationCompat.PRIORITY_HIGH)
+                    setCategory(NotificationCompat.CATEGORY_REMINDER)
+                    setAutoCancel(true)
+                    setOnlyAlertOnce(true)
+                    setContentIntent(contentIntent)
+                    HikaruNotificationStyler.applyRichPosterNotification(
+                        builder = this,
+                        context = appContext,
+                        title = titleSpec.primaryTitle,
+                        subtitle = "Episode ${payload.episode} has aired!",
+                        detailText = detail,
+                        badgeText = "EPISODE ${payload.episode} AIRED",
+                        posterBitmap = null,
+                        subText = "Airing Schedule",
+                    )
+                }
+            }.isSuccess
+            if (posted) {
+                ScheduleDirectBootStore.markDeliveredDirectBoot(
+                    appContext,
+                    payload.mediaId,
+                    payload.episode,
+                    allTitles,
+                )
+            }
         }
 
         suspend fun deliverScheduleAlert(appContext: Context, payload: AlertPayload) {

@@ -8,7 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
+import android.os.UserManager
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import android.webkit.WebView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -113,17 +117,98 @@ import okio.Path.Companion.toPath
 
 class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factory {
 
+    companion object {
+        private val workManagerLock = Any()
+
+        fun ensureWorkManagerInitialized(context: Context) {
+            synchronized(workManagerLock) {
+                if (!WorkManager.isInitialized()) {
+                    runCatching {
+                        WorkManager.initialize(context.applicationContext, Configuration.Builder().build())
+                    }
+                }
+            }
+        }
+    }
+
     private val basePreferences: BasePreferences by injectLazy()
     private val privacyPreferences: PrivacyPreferences by injectLazy()
     private val networkPreferences: NetworkPreferences by injectLazy()
 
     private val disableIncognitoReceiver = DisableIncognitoReceiver()
+    private val initLock = Any()
+    @Volatile
+    private var fullInitialized = false
+    private var unlockReceiver: BroadcastReceiver? = null
 
     @SuppressLint("LaunchActivityFromNotification")
     override fun onCreate() {
         registerActivityLifecycleCallbacks(eu.kanade.tachiyomi.network.interceptor.ActivityTracker)
 
         super<Application>.onCreate()
+        // Direct Boot guard: when Android delivers LOCKED_BOOT_COMPLETED before the user enters
+        // their PIN, Credential-Encrypted (CE) storage (SharedPreferences, SQLite, Injekt prefs)
+        // is locked and throws IllegalStateException. Defer full app init until USER_UNLOCKED so
+        // ScheduleBootReceiver can safely re-arm AlarmManager alarms from Device-Encrypted storage.
+        val userManager = getSystemService(UserManager::class.java)
+        if (userManager != null && !userManager.isUserUnlocked) {
+            registerDirectBootUnlockReceiver()
+            return
+        }
+        ensureFullInitialized()
+    }
+
+    private fun registerDirectBootUnlockReceiver() {
+        if (unlockReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != Intent.ACTION_USER_UNLOCKED) return
+                val um = context.getSystemService(UserManager::class.java)
+                if (um != null && !um.isUserUnlocked) return
+                runCatching { unregisterReceiver(this) }
+                unlockReceiver = null
+                ensureFullInitialized()
+            }
+        }
+        unlockReceiver = receiver
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_USER_UNLOCKED),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
+    }
+
+    fun ensureFullInitialized() {
+        if (fullInitialized) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            synchronized(initLock) {
+                if (fullInitialized) return
+                fullInitialized = true
+                performFullInitialization()
+            }
+            return
+        }
+        val latch = CountDownLatch(1)
+        Handler(Looper.getMainLooper()).post {
+            try {
+                synchronized(initLock) {
+                    if (!fullInitialized) {
+                        fullInitialized = true
+                        performFullInitialization()
+                    }
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+        runCatching { latch.await(5L, TimeUnit.SECONDS) }
+    }
+
+    @SuppressLint("LaunchActivityFromNotification")
+    private fun performFullInitialization() {
         patchInjekt()
 
         Injekt.importModule(PreferenceModule(this))
@@ -150,9 +235,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
 
         // Startup Optimization: Initialize non-critical components on background thread
         ProcessLifecycleOwner.get().lifecycleScope.launch(Dispatchers.IO) {
-            if (!WorkManager.isInitialized()) {
-                WorkManager.initialize(this@App, Configuration.Builder().build())
-            }
+            ensureWorkManagerInitialized(this@App)
             initializeMigrator()
             setupNotificationChannels()
 

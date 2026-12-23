@@ -34,6 +34,68 @@ object ScheduleNotifications {
 
     private val lock = Any()
 
+    @Volatile
+    private var lastAppContext: Context? = null
+
+    private fun rememberContext(context: Context) {
+        lastAppContext = context.applicationContext
+    }
+
+    private fun syncDirectBootMirrorLocked(
+        context: Context?,
+        pendingMap: Map<String, PendingAlarm>? = null,
+        replaceDelivered: Boolean = false,
+    ) {
+        val ctx = context?.applicationContext ?: lastAppContext ?: return
+        val map = pendingMap ?: readPending()
+        val langEnum = runCatching { schedulePreferences.titleLanguage().get() }
+            .getOrDefault(SchedulePreferences.TitleLanguage.USER_PREFERRED)
+        val alarms = map.values.map { p ->
+            val e = p.entry
+            ScheduleDirectBootStore.DirectBootAlarm(
+                mediaId = e.mediaId,
+                episode = e.episode,
+                airingAt = e.airingAt,
+                totalEpisodes = e.totalEpisodes,
+                title = e.displayTitle(langEnum).ifBlank { e.titleUserPreferred },
+                titleEnglish = e.titleEnglish,
+                titleRomaji = e.titleRomaji,
+                titleNative = e.titleNative,
+                coverUrl = e.coverImageUrl,
+            )
+        }
+        val source = runCatching { schedulePreferences.primarySource().get().name }
+            .getOrDefault(SchedulePreferences.ScheduleSource.ANILIST.name)
+        val delivered = runCatching { schedulePreferences.deliveredScheduleAlarmKeys().get() }
+            .getOrDefault(emptySet())
+        ScheduleDirectBootStore.saveSnapshot(
+            context = ctx,
+            alarms = alarms,
+            delayMinutes = currentDelayMinutes(),
+            primarySource = source,
+            titleLanguage = langEnum.name,
+            deliveredKeys = delivered,
+            replaceDelivered = replaceDelivered,
+        )
+    }
+
+    fun syncDirectBootMirror(context: Context) = locked {
+        rememberContext(context)
+        syncDirectBootMirrorLocked(context)
+    }
+
+    private fun mergeDirectBootDeliveredLocked(context: Context) {
+        val deDelivered = ScheduleDirectBootStore.readDeliveredKeys(context)
+        if (deDelivered.isEmpty()) return
+        val pref = schedulePreferences.deliveredScheduleAlarmKeys()
+        val existing = pref.get()
+        if (deDelivered.all { it in existing }) return
+        val merged = LinkedHashSet<String>(existing.size + deDelivered.size)
+        merged.addAll(existing)
+        merged.addAll(deDelivered)
+        pref.set(merged.toList().takeLast(MAX_DELIVERED_KEYS).toSet())
+    }
+
     private inline fun <T> locked(crossinline block: () -> T): T = synchronized(lock) { block() }
 
     @Serializable
@@ -281,6 +343,7 @@ object ScheduleNotifications {
     }
 
     fun cancelMatching(context: Context, entry: AiringScheduleEntry) = locked {
+        rememberContext(context)
         val oncePref = schedulePreferences.notifyOnceMediaIds()
         val seriesPref = schedulePreferences.notifySeriesMediaIds()
         val entryTitles = candidateTitles(entry)
@@ -312,6 +375,7 @@ object ScheduleNotifications {
             if (filtered.size != delPref.get().size) delPref.set(filtered)
         }
         pruneUnusedMetaLocked()
+        syncDirectBootMirrorLocked(context, replaceDelivered = true)
     }
 
     // endregion
@@ -324,6 +388,7 @@ object ScheduleNotifications {
 
     private fun writePending(map: Map<String, PendingAlarm>) {
         schedulePreferences.pendingScheduleAlarms().set(json.encodeToString(map))
+        syncDirectBootMirrorLocked(null, map)
     }
 
     fun isDelivered(
@@ -352,6 +417,9 @@ object ScheduleNotifications {
         merged.addAll(keys)
         val trimmed = merged.toList().takeLast(MAX_DELIVERED_KEYS).toSet()
         pref.set(trimmed)
+        lastAppContext?.let { ctx ->
+            ScheduleDirectBootStore.markDeliveredDirectBoot(ctx, mediaId, episode, titles)
+        }
         true
     }
 
@@ -413,6 +481,7 @@ object ScheduleNotifications {
     // region Arming / cancelling
 
     fun ensureScheduled(context: Context, entry: AiringScheduleEntry): Boolean = locked {
+        rememberContext(context)
         val triggerAt = notifyAtSeconds(entry)
         if (triggerAt <= nowSeconds()) return@locked false
 
@@ -576,6 +645,7 @@ object ScheduleNotifications {
     }
 
     fun cancel(context: Context, entry: AiringScheduleEntry) = locked {
+        rememberContext(context)
         cancelAlarm(context, entry.mediaId, entry.episode)
         removeKeysLocked(entry.mediaId, entry.episode)
     }
@@ -613,6 +683,8 @@ object ScheduleNotifications {
     }
 
     private fun rearmAndCollectOverdueLocked(context: Context): List<ScheduleAlarmReceiver.AlertPayload> {
+        rememberContext(context)
+        mergeDirectBootDeliveredLocked(context)
         val pending = readPending()
         val delay = currentDelayMinutes()
         val now = nowSeconds()
@@ -666,6 +738,7 @@ object ScheduleNotifications {
             }
         }
         writePending(updated)
+        syncDirectBootMirrorLocked(context, updated)
 
         val legacy = schedulePreferences.scheduledAlarmKeys().get()
         val armedMedia = updated.values.map { it.entry.mediaId.toString() }.toSet() +

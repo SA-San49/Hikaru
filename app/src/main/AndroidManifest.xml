@@ -426,6 +426,7 @@
 
         <receiver
             android:name="mihon.feature.airingschedule.notification.ScheduleAlarmReceiver"
+            android:directBootAware="true"
             android:exported="false" />
 
         <!-- Restores Schedule tab alerts after reboot, app update, clock change or exact-alarm
@@ -436,11 +437,15 @@
 
         <receiver
             android:name="mihon.feature.airingschedule.notification.ScheduleBootReceiver"
+            android:directBootAware="true"
+            android:enabled="true"
             android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            <intent-filter android:priority="999">
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.REBOOT" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
