@@ -71,7 +71,7 @@ object ScheduleNotifications {
         ScheduleDirectBootStore.saveSnapshot(
             context = ctx,
             alarms = alarms,
-            delayMinutes = currentDelayMinutes(),
+            delayMinutes = currentDelayMinutes() ?: 0L,
             primarySource = source,
             titleLanguage = langEnum.name,
             deliveredKeys = delivered,
