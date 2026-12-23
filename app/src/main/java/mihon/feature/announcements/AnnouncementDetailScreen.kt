@@ -140,8 +140,10 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
         val placeholder = entry.coverTint() ?: MaterialTheme.colorScheme.surfaceContainerHighest
         val displayTitle = detail.title.ifBlank { entry.title }
         val displayRomaji = detail.romajiTitle ?: entry.romajiTitle
-        val displayBanner = detail.bannerImageUrl ?: entry.bannerImageUrl ?: entry.coverImageUrl
+        val rawBanner = (detail.bannerImageUrl ?: entry.bannerImageUrl)?.takeIf { it.isNotBlank() }
         val displayCover = detail.coverImageUrl ?: entry.coverImageUrl
+        val hasRealBanner = rawBanner != null
+        val displayBanner = rawBanner ?: displayCover
         val displayDescription = detail.description.ifBlank { entry.description }
         val displayGenres = detail.genres.ifEmpty { entry.genres }.toImmutableList()
         val displayStudios = detail.studios.ifEmpty {
@@ -165,6 +167,7 @@ data class AnnouncementDetailScreen(private val entry: AnnouncementEntry) : Scre
                         romajiTitle = displayRomaji,
                         studioLine = mainStudioText,
                         bannerUrl = displayBanner,
+                        hasRealBanner = hasRealBanner,
                         coverUrl = displayCover,
                         placeholder = placeholder,
                         topInset = contentPadding.calculateTopPadding(),
@@ -445,6 +448,7 @@ private fun DetailHeroHeader(
     romajiTitle: String?,
     studioLine: String?,
     bannerUrl: String?,
+    hasRealBanner: Boolean = true,
     coverUrl: String?,
     placeholder: Color,
     topInset: Dp,
@@ -478,6 +482,7 @@ private fun DetailHeroHeader(
             contentDescription = null,
             placeholder = placeholder,
             shape = RoundedCornerShape(0.dp),
+            blurBackdrop = !hasRealBanner,
             modifier = Modifier.fillMaxSize(),
         )
         Box(

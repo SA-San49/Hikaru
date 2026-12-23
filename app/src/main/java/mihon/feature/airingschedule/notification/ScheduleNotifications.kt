@@ -51,6 +51,46 @@ object ScheduleNotifications {
 
     fun alarmKey(mediaId: Int, episode: Int): String = "$mediaId:$episode"
 
+    /**
+     * Compact alphanumeric key that ignores spaces, punctuation, and case so LiveChart variants
+     * like "Tantei wa Mou, Shindeiru. Season2" match AniList "Tantei wa Mou, Shindeiru. Season 2".
+     */
+    fun compactTitleKey(title: String?): String {
+        if (title.isNullOrBlank()) return ""
+        val sb = StringBuilder(title.length)
+        for (ch in title) {
+            if (ch.isLetterOrDigit()) sb.append(ch.lowercaseChar())
+        }
+        return sb.toString()
+    }
+
+    fun canonicalDedupKeys(
+        mediaId: Int,
+        episode: Int,
+        titles: Collection<String> = emptyList(),
+        resolvedAniListId: Int? = null,
+    ): Set<String> {
+        val keys = LinkedHashSet<String>(titles.size + 2)
+        keys += alarmKey(mediaId, episode)
+        if (resolvedAniListId != null && resolvedAniListId > 0) {
+            keys += alarmKey(resolvedAniListId, episode)
+        }
+        titles.forEach { raw ->
+            val compact = compactTitleKey(raw)
+            if (compact.length >= 3) {
+                keys += "t:$compact:$episode"
+            }
+        }
+        return keys
+    }
+
+    private fun entriesReferToSameTitle(a: Collection<String>, b: Collection<String>): Boolean {
+        if (a.isEmpty() || b.isEmpty()) return false
+        val aCompact = a.mapNotNull { compactTitleKey(it).takeIf { k -> k.length >= 3 } }.toSet()
+        if (aCompact.isNotEmpty() && b.any { compactTitleKey(it) in aCompact }) return true
+        return a.any { ScheduleTitleMatcher.matchesAny(it, b) }
+    }
+
     fun requestCode(mediaId: Int, episode: Int): Int = alarmKey(mediaId, episode).hashCode()
 
     private fun backupRequestCode(mediaId: Int, episode: Int): Int =
@@ -193,7 +233,7 @@ object ScheduleNotifications {
             val meta = metaMap[rawId] ?: return@forEach
             if (entry.mediaId > 0 && meta.resolvedAniListId == entry.mediaId) {
                 matched += id
-            } else if (meta.titles.isNotEmpty() && entryTitles.any { ScheduleTitleMatcher.matchesAny(it, meta.titles) }) {
+            } else if (meta.titles.isNotEmpty() && entriesReferToSameTitle(entryTitles, meta.titles)) {
                 matched += id
             }
         }
@@ -243,14 +283,33 @@ object ScheduleNotifications {
     fun cancelMatching(context: Context, entry: AiringScheduleEntry) = locked {
         val oncePref = schedulePreferences.notifyOnceMediaIds()
         val seriesPref = schedulePreferences.notifySeriesMediaIds()
+        val entryTitles = candidateTitles(entry)
+        val pendingSnapshot = readPending()
+        // Catch any orphaned pending alarms under another ID (e.g. legacy negative LiveChart ID)
+        // that refer to the exact same anime title even if metaMap did not link them yet.
+        val orphanPendingIds = pendingSnapshot.values
+            .filter { p -> entriesReferToSameTitle(entryTitles, candidateTitles(p.entry)) }
+            .map { it.entry.mediaId }
+            .toSet()
         val ids = matchingSubscribedIdsLocked(entry, oncePref.get()) +
             matchingSubscribedIdsLocked(entry, seriesPref.get()) +
+            orphanPendingIds +
             entry.mediaId
         val keySet = ids.map { it.toString() }.toSet()
         oncePref.set(oncePref.get() - keySet)
         seriesPref.set(seriesPref.get() - keySet)
         ids.forEach { id ->
             cancelAllForMediaLocked(context, id)
+        }
+        // Also clear title-scoped delivered keys for this entry so an explicit cancel + re-add
+        // of an upcoming episode never gets suppressed as already delivered.
+        val entryCompactSet = entryTitles.mapNotNull { compactTitleKey(it).takeIf { k -> k.length >= 3 } }.toSet()
+        if (entryCompactSet.isNotEmpty()) {
+            val delPref = schedulePreferences.deliveredScheduleAlarmKeys()
+            val filtered = delPref.get().filterNot { k ->
+                k.startsWith("t:") && k.substringAfter("t:").substringBeforeLast(':') in entryCompactSet
+            }.toSet()
+            if (filtered.size != delPref.get().size) delPref.set(filtered)
         }
         pruneUnusedMetaLocked()
     }
@@ -267,17 +326,32 @@ object ScheduleNotifications {
         schedulePreferences.pendingScheduleAlarms().set(json.encodeToString(map))
     }
 
-    fun isDelivered(mediaId: Int, episode: Int): Boolean = locked {
-        alarmKey(mediaId, episode) in schedulePreferences.deliveredScheduleAlarmKeys().get()
+    fun isDelivered(
+        mediaId: Int,
+        episode: Int,
+        titles: Collection<String> = emptyList(),
+        resolvedAniListId: Int? = null,
+    ): Boolean = locked {
+        val existing = schedulePreferences.deliveredScheduleAlarmKeys().get()
+        val keys = canonicalDedupKeys(mediaId, episode, titles, resolvedAniListId)
+        keys.any { it in existing }
     }
 
-    fun markDeliveredIfNew(mediaId: Int, episode: Int): Boolean = locked {
-        val key = alarmKey(mediaId, episode)
+    fun markDeliveredIfNew(
+        mediaId: Int,
+        episode: Int,
+        titles: Collection<String> = emptyList(),
+        resolvedAniListId: Int? = null,
+    ): Boolean = locked {
         val pref = schedulePreferences.deliveredScheduleAlarmKeys()
         val existing = pref.get()
-        if (key in existing) return@locked false
-        val updated = (existing.toList().takeLast(MAX_DELIVERED_KEYS - 1) + key).toSet()
-        pref.set(updated)
+        val keys = canonicalDedupKeys(mediaId, episode, titles, resolvedAniListId)
+        if (keys.any { it in existing }) return@locked false
+        val merged = LinkedHashSet<String>(existing.size + keys.size)
+        merged.addAll(existing)
+        merged.addAll(keys)
+        val trimmed = merged.toList().takeLast(MAX_DELIVERED_KEYS).toSet()
+        pref.set(trimmed)
         true
     }
 
@@ -344,6 +418,30 @@ object ScheduleNotifications {
 
         val key = alarmKey(entry.mediaId, entry.episode)
         val pending = readPending()
+        val entryTitles = candidateTitles(entry)
+        val metaMap = readMetaLocked()
+
+        // Cancel ANY duplicate pending alarm for the exact same (anime, episode) under another ID
+        // (e.g. rapid AniList <-> LiveChart switching or cancel/re-add race conditions).
+        val duplicateKeys = pending.entries.filter { (otherKey, otherAlarm) ->
+            if (otherKey == key || otherAlarm.entry.episode != entry.episode) return@filter false
+            val otherAniId = metaMap[otherAlarm.entry.mediaId.toString()]?.resolvedAniListId
+                ?: otherAlarm.entry.mediaId.takeIf { it > 0 }
+            val sameAniId = entry.mediaId > 0 && otherAniId == entry.mediaId
+            sameAniId || entriesReferToSameTitle(entryTitles, candidateTitles(otherAlarm.entry))
+        }.map { it.key }
+        var removedDuplicates = false
+        duplicateKeys.forEach { dupKey ->
+            pending.remove(dupKey)?.let { dup ->
+                cancelAlarm(context, dup.entry.mediaId, dup.entry.episode)
+                removeKeysLocked(dup.entry.mediaId, dup.entry.episode)
+                removedDuplicates = true
+            }
+        }
+        if (removedDuplicates) {
+            writePending(pending)
+        }
+
         if (pending[key]?.triggerAtSeconds == triggerAt && isAlarmPendingInSystem(context, entry.mediaId, entry.episode)) {
             return@locked true
         }
@@ -521,6 +619,8 @@ object ScheduleNotifications {
         val updated = mutableMapOf<String, PendingAlarm>()
         val overdue = mutableListOf<ScheduleAlarmReceiver.AlertPayload>()
         val delivered = schedulePreferences.deliveredScheduleAlarmKeys().get()
+        val rearmMeta = readMetaLocked()
+        fun metaMapForRearm(id: Int): Int? = rearmMeta[id.toString()]?.resolvedAniListId
 
         pending.forEach { (key, alarm) ->
             val triggerAt = AiringAlertPolicy.notifyAtSeconds(alarm.entry.airingAt, delay)
@@ -533,10 +633,32 @@ object ScheduleNotifications {
                         updated[key] = PendingAlarm(alarm.entry, triggerAt)
                     }
                 }
-                AiringAlertPolicy.isWithinMissedGrace(triggerAt, now) && key !in delivered -> {
+                AiringAlertPolicy.isWithinMissedGrace(triggerAt, now) &&
+                    key !in delivered &&
+                    canonicalDedupKeys(
+                        alarm.entry.mediaId,
+                        alarm.entry.episode,
+                        candidateTitles(alarm.entry),
+                        metaMapForRearm(alarm.entry.mediaId),
+                    ).none { it in delivered } -> {
                     // Cancel stale future alarm in case delay was shortened past now.
                     cancelAlarm(context, alarm.entry.mediaId, alarm.entry.episode)
-                    overdue.add(toPayload(alarm.entry))
+                    val payload = toPayload(alarm.entry)
+                    val payloadKeys = canonicalDedupKeys(
+                        payload.mediaId,
+                        payload.episode,
+                        listOfNotNull(payload.title, payload.titleEnglish, payload.titleRomaji, payload.titleNative),
+                    )
+                    if (overdue.none { existing ->
+                            canonicalDedupKeys(
+                                existing.mediaId,
+                                existing.episode,
+                                listOfNotNull(existing.title, existing.titleEnglish, existing.titleRomaji, existing.titleNative),
+                            ).any { it in payloadKeys }
+                        }
+                    ) {
+                        overdue.add(payload)
+                    }
                 }
                 else -> {
                     cancelAlarm(context, alarm.entry.mediaId, alarm.entry.episode)
@@ -750,6 +872,6 @@ object ScheduleNotifications {
 
     private const val NEXT_EPISODE_LOOKUP_DELAY_MIN = 3L
     private const val MILLIS_PER_SECOND = 1000L
-    private const val MAX_DELIVERED_KEYS = 200
+    private const val MAX_DELIVERED_KEYS = 600
     private const val NOTIFICATION_ID_SPAN = 10000
 }

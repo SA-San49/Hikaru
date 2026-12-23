@@ -235,7 +235,8 @@ fun FeaturedAnnouncementCard(
     val release = releaseInfo(entry)
     val placeholder = entry.coverTint() ?: colors.surfaceContainerHighest
     val date = releaseDateText(entry)
-    val showPoster = entry.bannerImageUrl != null && entry.coverImageUrl != null
+    val hasRealBanner = !entry.bannerImageUrl.isNullOrBlank()
+    val showPoster = !entry.coverImageUrl.isNullOrBlank()
     val studioLine = buildString {
         entry.studios.firstOrNull()?.let { append(it) }
         if (entry.episodes != null && entry.episodes > 0) {
@@ -254,10 +255,11 @@ fun FeaturedAnnouncementCard(
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             AnnouncementCover(
-                url = entry.bannerImageUrl ?: entry.coverImageUrl,
+                url = if (hasRealBanner) entry.bannerImageUrl else entry.coverImageUrl,
                 contentDescription = null,
                 placeholder = placeholder,
                 shape = AnnouncementHeroShape,
+                blurBackdrop = !hasRealBanner,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(

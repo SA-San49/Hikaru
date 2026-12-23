@@ -98,6 +98,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         private const val UPGRADE_COVER_WAIT_MS = 3_500L
         private const val WAKE_LOCK_TIMEOUT_MS = 15_000L
         private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val deliveryLock = Any()
         private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
 
         private fun acquireWakeLock(context: Context): PowerManager.WakeLock? = runCatching {
@@ -114,22 +115,53 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             }
         }
 
-        private fun resolveDisplayTitle(payload: AlertPayload): String {
-            val lang = runCatching {
-                Injekt.get<SchedulePreferences>().titleLanguage().get()
-            }.getOrDefault(SchedulePreferences.TitleLanguage.USER_PREFERRED)
-            val chosen = when (lang) {
-                SchedulePreferences.TitleLanguage.ENGLISH -> payload.titleEnglish
-                SchedulePreferences.TitleLanguage.ROMAJI -> payload.titleRomaji
-                SchedulePreferences.TitleLanguage.NATIVE -> payload.titleNative
-                SchedulePreferences.TitleLanguage.USER_PREFERRED -> payload.title
+        private data class NotificationTitleSpec(
+            val primaryTitle: String,
+            val altEnglishBelow: String?,
+            val englishOnlyCentered: Boolean,
+        )
+
+        /**
+         * Resolves notification title strictly from CURRENT primary source & preferred language:
+         *  - LiveChart (English hardcoded) -> English title ONLY (no Romaji below).
+         *  - AniList + English -> English title ONLY (no Romaji below).
+         *  - AniList + Romaji / User Preferred / Native -> chosen title first, English subtitle below.
+         */
+        private fun resolveNotificationTitleSpec(payload: AlertPayload): NotificationTitleSpec {
+            val prefs = runCatching { Injekt.get<SchedulePreferences>() }.getOrNull()
+            val source = runCatching { prefs?.primarySource()?.get() }.getOrNull()
+                ?: SchedulePreferences.ScheduleSource.ANILIST
+            val lang = runCatching { prefs?.titleLanguage()?.get() }.getOrNull()
+                ?: SchedulePreferences.TitleLanguage.USER_PREFERRED
+
+            val english = payload.titleEnglish?.trim()?.takeIf { it.isNotEmpty() }
+            val romaji = payload.titleRomaji?.trim()?.takeIf { it.isNotEmpty() }
+            val native = payload.titleNative?.trim()?.takeIf { it.isNotEmpty() }
+            val fallback = payload.title.trim().takeIf { it.isNotEmpty() } ?: "Anime"
+
+            val useEnglishOnly = source == SchedulePreferences.ScheduleSource.LIVECHART ||
+                lang == SchedulePreferences.TitleLanguage.ENGLISH
+            if (useEnglishOnly) {
+                val chosenEn = english ?: fallback
+                return NotificationTitleSpec(
+                    primaryTitle = chosenEn,
+                    altEnglishBelow = null,
+                    englishOnlyCentered = true,
+                )
             }
-            return chosen?.takeIf { it.isNotBlank() }
-                ?: payload.title.takeIf { it.isNotBlank() }
-                ?: payload.titleEnglish
-                ?: payload.titleRomaji
-                ?: payload.titleNative
-                ?: "Anime"
+
+            val chosen = when (lang) {
+                SchedulePreferences.TitleLanguage.ROMAJI -> romaji ?: fallback
+                SchedulePreferences.TitleLanguage.NATIVE -> native ?: fallback
+                SchedulePreferences.TitleLanguage.USER_PREFERRED -> romaji ?: fallback
+                SchedulePreferences.TitleLanguage.ENGLISH -> english ?: fallback
+            }
+            val altBelow = english?.takeIf { !it.equals(chosen, ignoreCase = true) }
+            return NotificationTitleSpec(
+                primaryTitle = chosen,
+                altEnglishBelow = altBelow,
+                englishOnlyCentered = false,
+            )
         }
 
         private fun canPostToChannel(context: Context): Boolean {
@@ -155,11 +187,32 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         }
 
         suspend fun deliverScheduleAlert(appContext: Context, payload: AlertPayload) {
-            val key = ScheduleNotifications.alarmKey(payload.mediaId, payload.episode)
-            // Guard against concurrent AlarmManager + WorkManager double-posts.
-            if (!inFlightKeys.add(key)) return
+            val allTitles = listOfNotNull(
+                payload.title,
+                payload.titleEnglish,
+                payload.titleRomaji,
+                payload.titleNative,
+            )
+            val resolvedAniId = ScheduleNotifications.getMeta(payload.mediaId)?.resolvedAniListId
+                ?: payload.mediaId.takeIf { it > 0 }
+            val dedupKeys = ScheduleNotifications.canonicalDedupKeys(
+                mediaId = payload.mediaId,
+                episode = payload.episode,
+                titles = allTitles,
+                resolvedAniListId = resolvedAniId,
+            )
+            // Atomic cross-ID + cross-title guard against rapid switch/cancel/re-add double fires.
+            val acquired = synchronized(deliveryLock) {
+                if (dedupKeys.any { it in inFlightKeys }) {
+                    false
+                } else {
+                    inFlightKeys.addAll(dedupKeys)
+                    true
+                }
+            }
+            if (!acquired) return
             try {
-                if (ScheduleNotifications.isDelivered(payload.mediaId, payload.episode)) {
+                if (ScheduleNotifications.isDelivered(payload.mediaId, payload.episode, allTitles, resolvedAniId)) {
                     ScheduleNotifications.onAlarmFired(
                         appContext,
                         payload.mediaId,
@@ -169,10 +222,11 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                     return
                 }
 
-                val livePayload = payload.copy(title = resolveDisplayTitle(payload))
+                val titleSpec = resolveNotificationTitleSpec(payload)
+                val livePayload = payload.copy(title = titleSpec.primaryTitle)
                 val resolution = resolveLibraryMatchAndSeen(livePayload)
                 if (resolution.shouldSkip) {
-                    ScheduleNotifications.markDeliveredIfNew(payload.mediaId, payload.episode)
+                    ScheduleNotifications.markDeliveredIfNew(payload.mediaId, payload.episode, allTitles, resolvedAniId)
                     ScheduleNotifications.onAlarmFired(
                         appContext,
                         payload.mediaId,
@@ -209,7 +263,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                     } else {
                         null
                     }
-                    val ok = postRichNotification(appContext, livePayload, initialPoster, resolution.matchedAnimeId)
+                    val ok = postRichNotification(appContext, livePayload, titleSpec, initialPoster, resolution.matchedAnimeId)
                     if (ok && initialPoster == null && !livePayload.coverUrl.isNullOrBlank()) {
                         val upgradedPoster = withTimeoutOrNull(UPGRADE_COVER_WAIT_MS) {
                             HikaruNotificationStyler.loadHighResPoster(
@@ -219,7 +273,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                             )
                         }
                         if (upgradedPoster != null) {
-                            postRichNotification(appContext, livePayload, upgradedPoster, resolution.matchedAnimeId)
+                            postRichNotification(appContext, livePayload, titleSpec, upgradedPoster, resolution.matchedAnimeId)
                         }
                     }
                     ok
@@ -227,7 +281,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
 
                 // Verify the notification actually reached NotificationManager before marking delivered.
                 if (posted && isNotificationActive(appContext, notifId)) {
-                    ScheduleNotifications.markDeliveredIfNew(payload.mediaId, payload.episode)
+                    ScheduleNotifications.markDeliveredIfNew(payload.mediaId, payload.episode, allTitles, resolvedAniId)
                     ScheduleNotifications.onAlarmFired(
                         appContext,
                         payload.mediaId,
@@ -236,7 +290,9 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                     )
                 }
             } finally {
-                inFlightKeys.remove(key)
+                synchronized(deliveryLock) {
+                    inFlightKeys.removeAll(dedupKeys)
+                }
             }
         }
 
@@ -347,6 +403,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
         private fun postRichNotification(
             context: Context,
             payload: AlertPayload,
+            titleSpec: NotificationTitleSpec,
             posterBitmap: Bitmap?,
             matchedAnimeId: Long?,
         ): Boolean {
@@ -355,15 +412,16 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             val subtitle = context.stringResource(MR.strings.notification_episode_aired, payload.episode)
             val totalLabel = payload.totalEpisodes?.let { "Episode ${payload.episode} of $it" }
                 ?: "Episode ${payload.episode}"
-            val altTitle = listOfNotNull(payload.titleEnglish, payload.titleRomaji)
-                .map { it.trim() }
-                .firstOrNull { it.isNotEmpty() && !it.equals(payload.title.trim(), ignoreCase = true) }
             val statusPart = if (matchedAnimeId != null) {
                 "$totalLabel • In your library"
             } else {
                 "$totalLabel • Tap to find sources"
             }
-            val actionHint = if (altTitle != null) "$altTitle • $statusPart" else statusPart
+            val actionHint = if (!titleSpec.englishOnlyCentered && titleSpec.altEnglishBelow != null) {
+                "${titleSpec.altEnglishBelow} • $statusPart"
+            } else {
+                statusPart
+            }
 
             return runCatching {
                 context.notify(notificationId, Notifications.CHANNEL_AIRING_SCHEDULE) {

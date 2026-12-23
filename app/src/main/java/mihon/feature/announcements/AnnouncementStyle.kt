@@ -24,7 +24,9 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -304,7 +306,8 @@ internal fun ReleasePill(
 
 private const val ANNOUNCEMENT_CROSSFADE_MS = 120
 private const val MIN_DECODE_PX = 96
-private const val MAX_DECODE_PX = 1080
+private const val MAX_DECODE_PX = 2160
+private const val BACKDROP_MAX_LONG_EDGE_PX = 360
 
 @Composable
 internal fun AnnouncementCover(
@@ -315,6 +318,7 @@ internal fun AnnouncementCover(
     shape: Shape = AnnouncementCoverShape,
     outlined: Boolean = false,
     borderColor: Color? = null,
+    blurBackdrop: Boolean = false,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -325,39 +329,71 @@ internal fun AnnouncementCover(
     val containerModifier = if (stroke != null) base.border(1.dp, stroke, shape) else base
 
     BoxWithConstraints(modifier = containerModifier) {
-        val targetWidthPx = remember(maxWidth, density) {
+        val maxEdge = if (blurBackdrop) BACKDROP_MAX_LONG_EDGE_PX else MAX_DECODE_PX
+        val rawW = remember(maxWidth, density) {
             if (maxWidth.value.isFinite() && maxWidth.value > 0f) {
-                with(density) { maxWidth.roundToPx() }.coerceIn(MIN_DECODE_PX, MAX_DECODE_PX)
+                with(density) { maxWidth.roundToPx() }.coerceAtLeast(MIN_DECODE_PX)
             } else {
                 0
             }
         }
-        val targetHeightPx = remember(maxHeight, density) {
+        val rawH = remember(maxHeight, density) {
             if (maxHeight.value.isFinite() && maxHeight.value > 0f) {
-                with(density) { maxHeight.roundToPx() }.coerceIn(MIN_DECODE_PX, MAX_DECODE_PX)
+                with(density) { maxHeight.roundToPx() }.coerceAtLeast(MIN_DECODE_PX)
             } else {
                 0
             }
         }
-        val request = remember(context, url, targetWidthPx, targetHeightPx) {
-            url?.let {
+        // Preserve exact aspect ratio when clamping to display/backdrop max long edge.
+        val (targetWidthPx, targetHeightPx) = remember(rawW, rawH, maxEdge) {
+            if (rawW <= 0 || rawH <= 0) {
+                0 to 0
+            } else {
+                val longest = maxOf(rawW, rawH)
+                if (longest <= maxEdge) {
+                    rawW to rawH
+                } else {
+                    val scale = maxEdge.toFloat() / longest.toFloat()
+                    (rawW * scale).toInt().coerceAtLeast(MIN_DECODE_PX) to
+                        (rawH * scale).toInt().coerceAtLeast(MIN_DECODE_PX)
+                }
+            }
+        }
+        val request = remember(context, url, targetWidthPx, targetHeightPx, blurBackdrop) {
+            url?.takeIf { it.isNotBlank() }?.let { imgUrl ->
+                val model: Any = if (targetWidthPx > 0 && targetHeightPx > 0) {
+                    AnnouncementImageRequest(
+                        url = imgUrl,
+                        targetWidthPx = targetWidthPx,
+                        targetHeightPx = targetHeightPx,
+                        backdrop = blurBackdrop,
+                    )
+                } else {
+                    imgUrl
+                }
                 ImageRequest.Builder(context)
-                    .data(it)
+                    .data(model)
                     .apply {
                         if (targetWidthPx > 0 && targetHeightPx > 0) {
                             size(targetWidthPx, targetHeightPx)
                         }
                     }
-                    .precision(Precision.INEXACT)
+                    .precision(Precision.EXACT)
                     .crossfade(ANNOUNCEMENT_CROSSFADE_MS)
                     .build()
             }
+        }
+        val imageModifier = if (blurBackdrop) {
+            Modifier.fillMaxSize().blur(18.dp)
+        } else {
+            Modifier.fillMaxSize()
         }
         AsyncImage(
             model = request,
             contentDescription = contentDescription,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
+            filterQuality = FilterQuality.High,
+            modifier = imageModifier,
         )
     }
 }

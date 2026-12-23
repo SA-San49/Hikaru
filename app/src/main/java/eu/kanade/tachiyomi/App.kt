@@ -47,6 +47,8 @@ import eu.kanade.tachiyomi.crash.CrashActivity
 import eu.kanade.tachiyomi.crash.GlobalExceptionHandler
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterFetcher
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterKeyer
+import mihon.feature.announcements.AnnouncementImageFetcher
+import mihon.feature.announcements.AnnouncementImageKeyer
 import mihon.feature.airingschedule.SchedulePosterCacheManager
 import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
 import eu.kanade.tachiyomi.data.coil.AnimeCoverFetcher
@@ -300,6 +302,13 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
                     ),
                 )
                 add(AdaptivePosterKeyer())
+                add(
+                    AnnouncementImageFetcher.Factory(
+                        callFactoryLazy = callFactoryLazy,
+                        executor = posterResampleExecutor,
+                    ),
+                )
+                add(AnnouncementImageKeyer())
                 add(OkHttpNetworkFetcherFactory(callFactoryLazy::value))
                 add(LocalVideoThumbnailFetcher.Factory(this@App, isLowRamDevice || isLowCoreDevice))
                 add(TachiyomiImageDecoder.Factory())
