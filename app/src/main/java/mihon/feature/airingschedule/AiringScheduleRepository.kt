@@ -209,7 +209,9 @@ class AiringScheduleRepository {
                             emptyList()
                         }
                     }
-                    (liveChartDeferred.await() + adultDeferred.await()).sortedBy { it.airingAt }
+                    (liveChartDeferred.await() + adultDeferred.await())
+                        .distinctBy { "${it.mediaId}:${it.episode}:${it.airingAt}" }
+                        .sortedBy { it.airingAt }
                 }
             }
         }

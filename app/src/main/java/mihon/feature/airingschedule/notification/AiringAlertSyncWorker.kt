@@ -12,6 +12,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
+import mihon.feature.airingschedule.LiveChartAniListIdMap
 import mihon.feature.airingschedule.ScheduleDataRefreshWorker
 import java.util.concurrent.TimeUnit
 
@@ -101,6 +102,9 @@ class AiringAlertSyncWorker(
                     } else if (!meta?.titles.isNullOrEmpty()) {
                         lookup.resolveByTitle(meta!!.titles)?.also { found ->
                             ScheduleNotifications.updateResolvedAniListId(localId, found.mediaId)
+                            if (localId < 0 && found.mediaId > 0) {
+                                LiveChartAniListIdMap.put(context, -localId, found.mediaId)
+                            }
                         }
                     } else {
                         null
@@ -110,7 +114,9 @@ class AiringAlertSyncWorker(
                 if (info != null) {
                     when (AiringAlertPolicy.seriesDecision(info.status, info.nextEpisode?.episode)) {
                         AiringAlertPolicy.SeriesDecision.SCHEDULE -> {
-                            ScheduleNotifications.ensureScheduled(context, info.nextEpisode!!)
+                            val nextEp = info.nextEpisode!!
+                            ScheduleNotifications.migrateCrossSourceAlarm(context, localId, nextEp)
+                            ScheduleNotifications.ensureScheduled(context, nextEp)
                         }
                         AiringAlertPolicy.SeriesDecision.END -> {
                             if (!ScheduleNotifications.hasPendingAlarm(localId) &&

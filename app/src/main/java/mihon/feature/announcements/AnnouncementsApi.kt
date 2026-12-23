@@ -18,7 +18,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.JsonArray
+import logcat.LogPriority
 import mihon.feature.airingschedule.AniListHttpHelper
+import tachiyomi.core.common.util.system.logcat
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -85,25 +87,29 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             val dateArg = if (maxFuzzyDate != null) ", startDate_lesser: $maxFuzzyDate" else ""
             val totalPages = ((targetCount + PER_PAGE - 1) / PER_PAGE).coerceIn(1, 6)
 
-            // Batch popularity pages in 1 aliased HTTP call (cuts 6 round-trips to 1).
-            val popQuery = buildString {
-                append("query UpcomingPopBatch {")
-                for (p in 1..totalPages) {
-                    append("p").append(p)
-                        .append(": Page(page: ").append(p).append(", perPage: ").append(PER_PAGE).append(") {")
-                        .append("pageInfo { hasNextPage } ")
-                        .append("media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: false")
-                        .append(dateArg).append(") { ")
-                        .append(FEED_MEDIA_FIELDS)
-                        .append(" } } ")
-                }
-                append("}")
-            }
-            val popResults = fetchAliasedMediaMap(popQuery, estimatedCost = totalPages)
+            // AniList enforces max query complexity 500; each full FEED_MEDIA_FIELDS page costs ~90.
+            // Batch at most 3 pages per aliased call (complexity ~270 <= 500) — cuts 6 round-trips to 2.
             val byId = LinkedHashMap<Int, MediaDto>(targetCount + 100)
-            for (p in 1..totalPages) {
-                popResults["p$p"]?.forEach { dto ->
-                    if (byId.size < targetCount) byId[dto.id] = dto
+            val pageChunks = (1..totalPages).chunked(MAX_POP_PAGES_PER_BATCH)
+            for (chunk in pageChunks) {
+                val popQuery = buildString {
+                    append("query UpcomingPopBatch {")
+                    for (p in chunk) {
+                        append("p").append(p)
+                            .append(": Page(page: ").append(p).append(", perPage: ").append(PER_PAGE).append(") {")
+                            .append("pageInfo { hasNextPage } ")
+                            .append("media(status: NOT_YET_RELEASED, sort: [POPULARITY_DESC], type: ANIME, isAdult: false")
+                            .append(dateArg).append(") { ")
+                            .append(FEED_MEDIA_FIELDS)
+                            .append(" } } ")
+                    }
+                    append("}")
+                }
+                val popResults = fetchAliasedMediaMap(popQuery, estimatedCost = chunk.size)
+                for (p in chunk) {
+                    popResults["p$p"]?.forEach { dto ->
+                        if (byId.size < targetCount) byId[dto.id] = dto
+                    }
                 }
             }
 
@@ -127,6 +133,11 @@ class AnnouncementsApi(private val client: OkHttpClient) {
             }
             val extraResults = runCatching {
                 fetchAliasedMediaMap(extraQuery, estimatedCost = 4)
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                logcat(LogPriority.WARN, e) {
+                    "AnnouncementsApi: extra soonest/adult batch failed"
+                }
             }.getOrDefault(emptyMap())
 
             listOf("s1", "s2").forEach { key ->
@@ -142,7 +153,10 @@ class AnnouncementsApi(private val client: OkHttpClient) {
                     resultById[adultEntry.mediaId] = adultEntry.copy(isAdult = true)
                 }
             }
-            resultById.values.toList()
+            resultById.values.filter { entry ->
+                val st = entry.status?.uppercase()
+                st == null || st == "NOT_YET_RELEASED"
+            }
         }
 
     private suspend fun fetchAliasedMediaMap(query: String, estimatedCost: Int): Map<String, List<MediaDto>> {
@@ -944,6 +958,7 @@ class AnnouncementsApi(private val client: OkHttpClient) {
     companion object {
         private const val ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
         private const val PER_PAGE = 50
+        private const val MAX_POP_PAGES_PER_BATCH = 3
         private const val BATCH_DETAIL_LIMIT = 10
         private const val FUZZY_YEAR_MULTIPLIER = 10000
         private const val FUZZY_END_MONTH_DAY = 1231

@@ -152,7 +152,24 @@ class AnnouncementsRepository(
 
         try {
             val fetched = fetchPrimaryOrFallback(requestedScope)
-            val cleaned = storeCoreAndRecordNotes(fetched, requestedScope)
+            if (fetched.isFallback) {
+                // Never overwrite AniList's persistent cache with fallback (LiveChart/Jikan) entries.
+                val cleanedFallback = sortCoreDisplay(pruneAired(fetched.entries))
+                if (cached.isNotEmpty()) {
+                    if (!forceRefresh && autoDue) {
+                        recordAutoRefreshOutcome(succeeded = false, newCount = 0)
+                    }
+                    val err = fetched.primaryError ?: IllegalStateException("AniList unavailable")
+                    return@withIOContext Result.Failure(err, mergeWithActiveOverflow(cached))
+                }
+                writeFallbackEnvelope(cleanedFallback)
+                if (!forceRefresh && autoDue) {
+                    recordAutoRefreshOutcome(succeeded = false, newCount = 0)
+                }
+                return@withIOContext Result.Success(cleanedFallback, fromCache = false)
+            }
+            clearFallbackEnvelope()
+            val cleaned = storeCoreAndRecordNotes(fetched.entries, requestedScope)
             if (!forceRefresh && autoDue) {
                 val newCount = countNewEntries(previousById, cleaned)
                 recordAutoRefreshOutcome(succeeded = true, newCount = newCount)
@@ -167,7 +184,12 @@ class AnnouncementsRepository(
                 recordAutoRefreshOutcome(succeeded = false, newCount = 0)
             }
             logcat(LogPriority.WARN, e) { "Failed to refresh announcements" }
-            Result.Failure(e, mergeWithActiveOverflow(cached))
+            val fallbackCached = if (cached.isEmpty()) readFallbackEnvelope() else emptyList()
+            if (fallbackCached.isNotEmpty()) {
+                Result.Success(fallbackCached, fromCache = true)
+            } else {
+                Result.Failure(e, mergeWithActiveOverflow(cached))
+            }
         }
     }
 
@@ -310,9 +332,21 @@ class AnnouncementsRepository(
         try {
             val refreshed = if (!scopeExpanded && previousById.isNotEmpty()) {
                 performIncrementalAutoRefresh(requestedScope)
-                    ?: storeCoreAndRecordNotes(fetchPrimaryOrFallback(requestedScope), requestedScope)
+                    ?: run {
+                        val fetched = fetchPrimaryOrFallback(requestedScope)
+                        if (fetched.isFallback) {
+                            throw (fetched.primaryError ?: IllegalStateException("AniList unavailable during auto-refresh"))
+                        }
+                        clearFallbackEnvelope()
+                        storeCoreAndRecordNotes(fetched.entries, requestedScope)
+                    }
             } else {
-                storeCoreAndRecordNotes(fetchPrimaryOrFallback(requestedScope), requestedScope)
+                val fetched = fetchPrimaryOrFallback(requestedScope)
+                if (fetched.isFallback) {
+                    throw (fetched.primaryError ?: IllegalStateException("AniList unavailable during auto-refresh"))
+                }
+                clearFallbackEnvelope()
+                storeCoreAndRecordNotes(fetched.entries, requestedScope)
             }
             val newCount = countNewEntries(previousById, refreshed)
             val confirmedCount = checkWatchlistForConfirmedDates(refreshed, previousById = previousById)
@@ -547,7 +581,13 @@ class AnnouncementsRepository(
         return kept
     }
 
-    private suspend fun fetchPrimaryOrFallback(scope: AnnouncementFetchScope): List<AnnouncementEntry> {
+    private data class FetchedAnnouncements(
+        val entries: List<AnnouncementEntry>,
+        val isFallback: Boolean,
+        val primaryError: Throwable? = null,
+    )
+
+    private suspend fun fetchPrimaryOrFallback(scope: AnnouncementFetchScope): FetchedAnnouncements {
         var primaryError: Throwable? = null
         val primary = try {
             api.fetchUpcoming(scope)
@@ -555,14 +595,18 @@ class AnnouncementsRepository(
             throw e
         } catch (e: Throwable) {
             primaryError = e
-            logcat(LogPriority.WARN, e) { "AniList announcements query failed, falling back to LiveChart/Jikan" }
+            logcat(LogPriority.WARN, e) { "AniList announcements query failed, checking isolated fallback" }
             null
         }
-        if (!primary.isNullOrEmpty()) return primary
+        if (!primary.isNullOrEmpty()) {
+            return FetchedAnnouncements(entries = primary, isFallback = false)
+        }
         val fallback = fallbackApi.fetchAnnouncements()
-        if (fallback.isNotEmpty()) return fallback
+        if (fallback.isNotEmpty()) {
+            return FetchedAnnouncements(entries = fallback, isFallback = true, primaryError = primaryError)
+        }
         if (primaryError != null) throw primaryError
-        return emptyList()
+        return FetchedAnnouncements(entries = emptyList(), isFallback = false)
     }
 
     suspend fun getLibraryMatches(
@@ -848,21 +892,32 @@ class AnnouncementsRepository(
         if (feedMemoryLoaded) return
         synchronized(feedLock) {
             if (feedMemoryLoaded) return
-            // Migrate legacy v5 cache into v6 if v6 is missing so upgrades never leave users at 0 items.
+            // Migrate clean AniList-only upcoming entries from v6 -> v7, purging polluted LiveChart/RELEASING rows.
             val currentFeedFile = File(cacheDir(), FEED_CACHE_FILE)
-            val legacyCandidates = listOf(
-                File(context.filesDir, LEGACY_CACHE_DIR_V5),
-                File(context.cacheDir, LEGACY_CACHE_DIR_V5),
-            )
-            legacyCandidates.forEach { legacyDir ->
-                if (legacyDir.exists()) {
-                    val legacyFeed = File(legacyDir, FEED_CACHE_FILE)
-                    if (!currentFeedFile.exists() && legacyFeed.exists()) {
-                        runCatching {
-                            cacheDir().mkdirs()
-                            legacyFeed.copyTo(currentFeedFile, overwrite = false)
+            val legacyV6Dir = File(context.filesDir, LEGACY_CACHE_DIR_V6)
+            if (legacyV6Dir.exists()) {
+                val legacyFeed = File(legacyV6Dir, FEED_CACHE_FILE)
+                if (!currentFeedFile.exists() && legacyFeed.exists()) {
+                    val oldEnv = CompressedJsonCache.readGzip(legacyFeed, CompressedFeedEnvelope.serializer())
+                    if (oldEnv != null) {
+                        val cleanOnly = pruneAired(oldEnv.entries.filter { !isFallbackEntry(it) })
+                        if (cleanOnly.isNotEmpty()) {
+                            val cleanMap = LinkedHashMap<Int, AnnouncementEntry>(cleanOnly.size)
+                            cleanOnly.forEach { cleanMap[it.mediaId] = it }
+                            val migratedScope = runCatching {
+                                AnnouncementFetchScope.valueOf(oldEnv.scopeName)
+                            }.getOrDefault(AnnouncementFetchScope.AUTO)
+                            writeFeedEnvelope(cleanMap, migratedScope, updateTimestamp = false)
                         }
                     }
+                }
+                runCatching { legacyV6Dir.deleteRecursively() }
+            }
+            listOf(
+                File(context.filesDir, LEGACY_CACHE_DIR_V5),
+                File(context.cacheDir, LEGACY_CACHE_DIR_V5),
+            ).forEach { legacyDir ->
+                if (legacyDir.exists()) {
                     runCatching { legacyDir.deleteRecursively() }
                 }
             }
@@ -872,7 +927,7 @@ class AnnouncementsRepository(
             }
             val envelope = readFeedEnvelope()
             if (envelope != null) {
-                val pruned = pruneAired(envelope.entries)
+                val pruned = pruneAired(envelope.entries.filter { !isFallbackEntry(it) })
                 pruned.forEach { entriesByIdCache[it.mediaId] = it }
                 signaturesByIdCache.putAll(envelope.signaturesById)
                 persistedOverflowPages.clear()
@@ -1007,11 +1062,45 @@ class AnnouncementsRepository(
         return previous != requested && requested.ordinal > previous.ordinal
     }
 
+    private fun isFallbackEntry(entry: AnnouncementEntry): Boolean {
+        val src = entry.fetchedFrom.lowercase()
+        return "fallback" in src || "livechart" in src || "jikan" in src
+    }
+
     private fun pruneAired(entries: List<AnnouncementEntry>): List<AnnouncementEntry> {
         val now = System.currentTimeMillis()
+        val cutoff = now - GRACE_AFTER_AIRING_MILLIS
         return entries.filter { entry ->
-            entry.exactReleaseDate == null || entry.exactReleaseDate >= now - GRACE_AFTER_AIRING_MILLIS
+            val upperStatus = entry.status?.uppercase()
+            if (upperStatus != null && upperStatus in NON_UPCOMING_STATUSES) {
+                return@filter false
+            }
+            entry.exactReleaseDate == null || entry.exactReleaseDate >= cutoff
         }
+    }
+
+    private fun writeFallbackEnvelope(entries: List<AnnouncementEntry>) {
+        if (entries.isEmpty()) return
+        runCatching {
+            val dir = cacheDir().apply { mkdirs() }
+            val file = File(dir, FALLBACK_CACHE_FILE)
+            val env = CompressedFeedEnvelope(
+                fetchedAt = System.currentTimeMillis(),
+                scopeName = AnnouncementFetchScope.AUTO.name,
+                entries = entries,
+            )
+            CompressedJsonCache.writeGzip(file, CompressedFeedEnvelope.serializer(), env)
+        }
+    }
+
+    private fun readFallbackEnvelope(): List<AnnouncementEntry> {
+        val file = File(cacheDir(), FALLBACK_CACHE_FILE)
+        val env = CompressedJsonCache.readGzip(file, CompressedFeedEnvelope.serializer()) ?: return emptyList()
+        return sortCoreDisplay(pruneAired(env.entries))
+    }
+
+    private fun clearFallbackEnvelope() {
+        runCatching { File(cacheDir(), FALLBACK_CACHE_FILE).delete() }
     }
 
     private fun checkWatchlistForConfirmedDates(
@@ -1042,10 +1131,13 @@ class AnnouncementsRepository(
     }
 
     companion object {
-        private const val CACHE_DIR_NAME = "announcements_cache_v6"
+        private const val CACHE_DIR_NAME = "announcements_cache_v7"
+        private const val LEGACY_CACHE_DIR_V6 = "announcements_cache_v6"
         private const val LEGACY_CACHE_DIR_V5 = "announcements_cache_v5"
         private const val MIN_LOAD_MORE_INTERVAL_MS = 1_200L
         private const val FEED_CACHE_FILE = "entries.json.gz"
+        private const val FALLBACK_CACHE_FILE = "fallback_entries.json.gz"
+        private val NON_UPCOMING_STATUSES = setOf("RELEASING", "FINISHED", "CANCELLED", "HIATUS")
         private const val NOTES_CACHE_FILE = "notes.json.gz"
         private const val LEGACY_DETAIL_CACHE_FILE = "details.json.gz"
 

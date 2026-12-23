@@ -249,8 +249,8 @@ class AiringScheduleScreenModel(
                                 error = null,
                             )
                         }
+                        // Per-source caches stay isolated on disk (AniList vs LiveChart never overwrite each other).
                         withIOContext {
-                            ScheduleDataRefreshWorker.clearAllScheduleDataCaches(application)
                             posterCacheManager.invalidateForSourceChange(
                                 newSource = primarySource,
                                 imageLoader = application.imageLoader,
@@ -327,7 +327,7 @@ class AiringScheduleScreenModel(
             var selectedMonthCache: ScheduleMonthCacheData? = null
             for (month in monthsToPrewarm) {
                 val monthKey = MonthCacheKey(month, requestedTitleLanguage, requestedPrimarySource)
-                val disk = ScheduleDataRefreshWorker.readMonthCache(application, month)
+                val disk = ScheduleDataRefreshWorker.readMonthCache(application, month, requestedPrimarySource)
                     ?.takeIf {
                         it.entries.isNotEmpty() &&
                             it.titleLanguage == requestedTitleLanguage.name &&
@@ -388,7 +388,7 @@ class AiringScheduleScreenModel(
     private suspend fun reloadWeeklyFromDiskCache() {
         val requestedTitleLanguage = schedulePrefs.titleLanguage().get()
         val requestedPrimarySource = schedulePrefs.primarySource().get()
-        val cache = ScheduleDataRefreshWorker.readCache(application)
+        val cache = ScheduleDataRefreshWorker.readCache(application, requestedPrimarySource)
             ?.takeIf {
                 it.entries.isNotEmpty() &&
                     it.titleLanguage == requestedTitleLanguage.name &&
@@ -496,7 +496,7 @@ class AiringScheduleScreenModel(
                         executor = executor,
                     )
                     if (preloadEnabled) {
-                        val existingNext = ScheduleDataRefreshWorker.readNextWeekCache(application)
+                        val existingNext = ScheduleDataRefreshWorker.readNextWeekCache(application, requestedPrimarySource)
                         val nextReady = ScheduleDataRefreshWorker.isNextWeekCacheReady(
                             cache = existingNext,
                             nextWeekStartEpoch = nextWeekStart,
@@ -513,16 +513,7 @@ class AiringScheduleScreenModel(
                 }
             }
 
-            val rawDiskCache = ScheduleDataRefreshWorker.readCache(application)
-            if (rawDiskCache != null && rawDiskCache.primarySource != requestedPrimarySource.name) {
-                withIOContext {
-                    ScheduleDataRefreshWorker.clearAllScheduleDataCaches(application)
-                    posterCacheManager.invalidateForSourceChange(
-                        newSource = requestedPrimarySource,
-                        imageLoader = application.imageLoader,
-                    )
-                }
-            }
+            val rawDiskCache = ScheduleDataRefreshWorker.readCache(application, requestedPrimarySource)
             var cache = rawDiskCache?.takeIf {
                 it.titleLanguage == requestedTitleLanguage.name &&
                     it.primarySource == requestedPrimarySource.name &&
@@ -541,7 +532,7 @@ class AiringScheduleScreenModel(
                 }
             }
             val nextWeekCache = if (preloadEnabled) {
-                ScheduleDataRefreshWorker.readNextWeekCache(application)
+                ScheduleDataRefreshWorker.readNextWeekCache(application, requestedPrimarySource)
             } else {
                 null
             }
@@ -767,7 +758,7 @@ class AiringScheduleScreenModel(
         monthlyLoadJob?.cancel()
         monthlyLoadJob = screenModelScope.launch {
             // 2. Separate monthly disk cache (independent from weekly schedule_cache.json)
-            val diskCache = ScheduleDataRefreshWorker.readMonthCache(application, yearMonth)
+            val diskCache = ScheduleDataRefreshWorker.readMonthCache(application, yearMonth, requestedPrimarySource)
                 ?.takeIf {
                     it.entries.isNotEmpty() &&
                         it.titleLanguage == requestedTitleLanguage.name &&
@@ -1074,7 +1065,21 @@ class AiringScheduleScreenModel(
         }
         val wasSeries = matchedSeries
         screenModelScope.launch {
-            val target = resolveNextAlertTarget(entry)
+            val mappedAniListId = if (entry.mediaId < 0) {
+                LiveChartAniListIdMap.resolveAndPersist(
+                    context = application,
+                    liveChartId = -entry.mediaId,
+                    titleCandidates = mihon.feature.airingschedule.util.ScheduleTitleMatcher.candidateTitlesFromEntry(entry),
+                )
+            } else {
+                null
+            }
+            val canonicalEntry = if (mappedAniListId != null && mappedAniListId > 0) {
+                entry.copy(mediaId = mappedAniListId)
+            } else {
+                entry
+            }
+            val target = resolveNextAlertTarget(canonicalEntry)
             if (wasSeries) {
                 ScheduleNotifications.matchingSeriesIds(entry).forEach { id ->
                     ScheduleNotifications.setSeries(id, false)
@@ -1112,10 +1117,21 @@ class AiringScheduleScreenModel(
     }
 
     fun toggleNotifySeries(entry: AiringScheduleEntry) {
-        val mediaId = entry.mediaId
-        val title = entry.displayTitle(schedulePrefs.titleLanguage().get())
-        if (ScheduleNotifications.matchesSubscribedSeries(entry)) {
+        val cachedAniListId = if (entry.mediaId < 0) LiveChartAniListIdMap.get(-entry.mediaId) else null
+        val canonicalEntry = if (cachedAniListId != null && cachedAniListId > 0) {
+            entry.copy(mediaId = cachedAniListId)
+        } else {
+            entry
+        }
+        val mediaId = canonicalEntry.mediaId
+        val title = canonicalEntry.displayTitle(schedulePrefs.titleLanguage().get())
+        if (ScheduleNotifications.matchesSubscribedSeries(entry) ||
+            ScheduleNotifications.matchesSubscribedSeries(canonicalEntry)
+        ) {
             ScheduleNotifications.cancelMatching(application, entry)
+            if (canonicalEntry.mediaId != entry.mediaId) {
+                ScheduleNotifications.cancelMatching(application, canonicalEntry)
+            }
             if (ScheduleNotifications.seriesMediaIds().isEmpty()) {
                 AiringAlertSyncWorker.cancelAll(application)
             }
@@ -1126,6 +1142,7 @@ class AiringScheduleScreenModel(
         }
         ScheduleNotifications.cancelMatching(application, entry)
         ScheduleNotifications.rememberMeta(entry)
+        ScheduleNotifications.rememberMeta(canonicalEntry)
         ScheduleNotifications.setOnce(mediaId, false)
         ScheduleNotifications.setSeries(mediaId, true)
         val delay = ScheduleNotifications.currentDelayMinutes()
@@ -1136,7 +1153,32 @@ class AiringScheduleScreenModel(
                 ScheduleNotifications.isUpcoming(it, delay) &&
                     (it.mediaId == mediaId || ScheduleNotifications.matchesSubscribedSeries(it))
             }
-            .forEach { ScheduleNotifications.ensureScheduled(application, it) }
+            .forEach {
+                val target = if (it.mediaId != mediaId && mediaId > 0) it.copy(mediaId = mediaId) else it
+                ScheduleNotifications.ensureScheduled(application, target)
+            }
+        if (mediaId < 0) {
+            screenModelScope.launch {
+                val resolvedId = withIOContext {
+                    runCatching {
+                        LiveChartAniListIdMap.resolveAndPersist(
+                            context = application,
+                            liveChartId = -mediaId,
+                            titleCandidates = mihon.feature.airingschedule.util.ScheduleTitleMatcher.candidateTitlesFromEntry(entry),
+                        )
+                    }.getOrNull()
+                }
+                if (resolvedId != null && resolvedId > 0) {
+                    val upgraded = entry.copy(mediaId = resolvedId)
+                    ScheduleNotifications.migrateCrossSourceAlarm(application, mediaId, upgraded)
+                    if (ScheduleNotifications.isUpcoming(upgraded, delay)) {
+                        ScheduleNotifications.ensureScheduled(application, upgraded)
+                    }
+                    applyWeeklyFilters()
+                    applyMonthlyFilters()
+                }
+            }
+        }
         AiringAlertSyncWorker.ensurePeriodic(application)
         AiringAlertSyncWorker.enqueueNow(application)
         val seriesMsg = if (ScheduleNotifications.canScheduleExactAlarms(application)) {

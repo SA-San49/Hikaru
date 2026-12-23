@@ -242,7 +242,7 @@ object SettingsScheduleScreen : SearchableSettings {
                             schedulePreferences.lastActiveScheduleSource().set(newSource.name)
                             schedulePreferences.lastScheduleSourceStatus().set("Switched — refreshing…")
                             scope.launch(Dispatchers.IO) {
-                                ScheduleDataRefreshWorker.clearAllScheduleDataCaches(context)
+                                // Per-source caches stay isolated on disk (AniList vs LiveChart never overwrite each other).
                                 SchedulePosterCacheManager.shared(context).invalidateForSourceChange(
                                     newSource = newSource,
                                     imageLoader = context.imageLoader,

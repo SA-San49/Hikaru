@@ -1,5 +1,6 @@
 package mihon.feature.airingschedule
 
+import android.content.Context
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.await
 import kotlinx.coroutines.async
@@ -13,6 +14,8 @@ import kotlinx.coroutines.sync.withPermit
 import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import java.io.IOException
 import java.time.Instant
@@ -85,8 +88,39 @@ class LiveChartScheduleRepository {
             }
         }
 
-        val deduped = allEntries
+        val filteredEntries = allEntries
             .filter { it.airingAt in weekStart until weekEnd }
+
+        val appContext = runCatching { Injekt.get<Context>() }.getOrNull()
+        val canonicalized = if (appContext != null && filteredEntries.isNotEmpty()) {
+            val missingLcIds = filteredEntries
+                .mapNotNull { entry -> (-entry.mediaId).takeIf { entry.mediaId < 0 } }
+                .distinct()
+            runCatching {
+                LiveChartAniListIdMap.ensureSeasonalMappingsLoaded(
+                    context = appContext,
+                    directClient = directClient,
+                    cfClient = cfClient,
+                    missingLiveChartIds = missingLcIds,
+                )
+            }
+            filteredEntries.map { entry ->
+                if (entry.mediaId < 0) {
+                    val aniListId = LiveChartAniListIdMap.get(-entry.mediaId)
+                    if (aniListId != null && aniListId > 0) {
+                        entry.copy(mediaId = aniListId)
+                    } else {
+                        entry
+                    }
+                } else {
+                    entry
+                }
+            }
+        } else {
+            filteredEntries
+        }
+
+        val deduped = canonicalized
             .distinctBy { "${it.mediaId}:${it.episode}:${it.airingAt}" }
             .sortedBy { it.airingAt }
 

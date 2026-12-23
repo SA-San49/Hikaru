@@ -5,7 +5,9 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
+import android.content.Context
 import mihon.feature.airingschedule.AniListHttpHelper
+import mihon.feature.airingschedule.LiveChartAniListIdMap
 import okhttp3.Request
 import org.json.JSONArray
 import org.jsoup.Jsoup
@@ -57,6 +59,9 @@ class AnnouncementsFallbackApi(
                     if (!res.isSuccessful) null else res.body.string()
                 }
             }.getOrNull() ?: continue
+            runCatching { Injekt.get<Context>() }.getOrNull()?.let { ctx ->
+                runCatching { LiveChartAniListIdMap.recordFromHtml(ctx, html) }
+            }
             parseLiveChartUpcoming(html).forEach { entry ->
                 byId.putIfAbsent(entry.mediaId, entry)
             }
@@ -137,6 +142,18 @@ class AnnouncementsFallbackApi(
         }
 
         val releaseState = card.selectFirst("div.lc-anime-details-card__poster-overlays__release-state")?.text().orEmpty()
+        val allOverlayText = card.select("div.lc-anime-details-card__poster-overlays").text()
+        // Reject cards that are already airing (EP 2+ or premiere more than 12h in the past).
+        if (ALREADY_AIRING_EP_REGEX.containsMatchIn(allOverlayText) ||
+            ALREADY_AIRING_EP_REGEX.containsMatchIn(releaseState)
+        ) {
+            return null
+        }
+        if (premiereEpochSec != null && premierePrecision >= 3 &&
+            premiereEpochSec * 1000L < nowMs - GRACE_PAST_MILLIS
+        ) {
+            return null
+        }
         val formatGuess = when {
             releaseState.contains("Movie", ignoreCase = true) -> "MOVIE"
             releaseState.contains("OVA", ignoreCase = true) -> "OVA"
@@ -162,6 +179,7 @@ class AnnouncementsFallbackApi(
             ),
             format = formatGuess,
             source = sourceText,
+            status = "NOT_YET_RELEASED",
             description = AnnouncementTextBuilder.cleanDescription(synopsis),
             adaptationSourceType = AnnouncementTextBuilder.sourceLabel(sourceText?.uppercase()?.replace(' ', '_')),
             expectedYear = expectedYear,
@@ -246,6 +264,7 @@ class AnnouncementsFallbackApi(
         private val ANILIST_ID_REGEX = Regex("""anilist\.co/anime/(\d+)""")
         private val MAL_ID_REGEX = Regex("""myanimelist\.net/anime/(\d+)""")
         private val EP_COUNT_REGEX = Regex("""(\d+)\s*eps?\b""", RegexOption.IGNORE_CASE)
+        private val ALREADY_AIRING_EP_REGEX = Regex("""\bEP\s*([2-9]|\d{2,})\b""", RegexOption.IGNORE_CASE)
         private val fallbackJson = Json {
             ignoreUnknownKeys = true
             coerceInputValues = true
