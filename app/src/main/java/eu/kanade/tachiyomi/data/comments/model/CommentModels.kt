@@ -309,6 +309,7 @@ data class CommentAnnouncement(
     val priority: Int = 0,
     val pinned: Boolean = false,
     val featured: Boolean = false,
+    val appOnly: Boolean = false,
     val authorName: String = "",
     val authorId: String? = null,
     val authorAvatar: String? = null,

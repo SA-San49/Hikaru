@@ -18,6 +18,8 @@ import eu.kanade.tachiyomi.data.comments.model.CommentumRole
 import eu.kanade.tachiyomi.data.comments.model.CommentumRoleState
 import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
 import eu.kanade.tachiyomi.data.comments.model.VoteResult
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -106,8 +108,33 @@ class CommentsRepository(
         val existing = (_roleState.value as? CommentumRoleState.Verified)?.identity
         val sameAccount = existing != null && existing.sessionFingerprint == session.fingerprint
         val now = System.currentTimeMillis()
-        if (!force && sameAccount && now - lastVerifiedAtMs < ROLE_FRESH_WINDOW_MS) {
-            return@withLock CommentumRoleState.Verified(existing!!)
+        if (!force && sameAccount && !existing?.avatarUrl.isNullOrBlank() && now - lastVerifiedAtMs < ROLE_FRESH_WINDOW_MS) {
+            // Still check lightweight live AniList viewer profile once per minute so avatar/name
+            // changes on AniList appear immediately in the composer and across comments.
+            val cachedViewer = AniListProfileCache.getFreshViewer(existing!!.userId)
+            if (cachedViewer != null) {
+                val refreshed = existing.copy(
+                    username = cachedViewer.name.ifBlank { existing.username },
+                    avatarUrl = cachedViewer.avatarUrl ?: existing.avatarUrl,
+                )
+                if (refreshed != existing) {
+                    _roleState.value = CommentumRoleState.Verified(refreshed)
+                }
+                return@withLock CommentumRoleState.Verified(refreshed)
+            }
+            val liveViewer = runCatching { api.fetchViewerAniListProfile(session.accessToken) }.getOrNull()
+            if (liveViewer != null) {
+                AniListProfileCache.putViewer(liveViewer)
+                val updated = existing.copy(
+                    userId = liveViewer.userId.ifBlank { existing.userId },
+                    username = liveViewer.name.ifBlank { existing.username },
+                    avatarUrl = liveViewer.avatarUrl ?: existing.avatarUrl,
+                )
+                val verified = CommentumRoleState.Verified(updated)
+                _roleState.value = verified
+                return@withLock verified
+            }
+            return@withLock CommentumRoleState.Verified(existing)
         }
         if (!sameAccount) {
             // Immediately drop stale role from any previous account before hitting network.
@@ -115,9 +142,22 @@ class CommentsRepository(
         }
         val knownAvatar = existing?.takeIf { sameAccount }?.avatarUrl
         return@withLock runCatching {
-            val baseIdentity = executeWithAuthRecovery(session) { api.getRole(session) }
+            val (baseIdentity, liveViewer) = coroutineScope {
+                val roleDeferred = async { executeWithAuthRecovery(session) { api.getRole(session) } }
+                val viewerDeferred = async {
+                    runCatching { api.fetchViewerAniListProfile(session.accessToken) }.getOrNull()
+                }
+                roleDeferred.await() to viewerDeferred.await()
+            }
+            if (liveViewer != null) {
+                AniListProfileCache.putViewer(liveViewer)
+            }
             val enriched = baseIdentity.copy(
-                avatarUrl = baseIdentity.avatarUrl ?: knownAvatar,
+                userId = liveViewer?.userId?.takeIf { it.isNotBlank() } ?: baseIdentity.userId,
+                username = liveViewer?.name?.takeIf { it.isNotBlank() } ?: baseIdentity.username,
+                avatarUrl = liveViewer?.avatarUrl?.takeIf { it.isNotBlank() }
+                    ?: baseIdentity.avatarUrl?.takeIf { it.isNotBlank() }
+                    ?: knownAvatar,
             )
             lastVerifiedAtMs = System.currentTimeMillis()
             val verified = CommentumRoleState.Verified(enriched)
@@ -145,7 +185,7 @@ class CommentsRepository(
         sort: CommentSort = CommentSort.NEWEST,
     ): CommentsPage {
         val provider = activeOAuthSession()?.provider ?: CommentumProvider.ANILIST
-        return api.getMediaComments(
+        val pageResult = api.getMediaComments(
             mediaId = mediaId,
             clientType = provider.apiValue,
             page = page,
@@ -153,6 +193,12 @@ class CommentsRepository(
             sort = sort,
             currentIdentity = currentIdentity,
         )
+        val liveComments = AniListProfileCache.resolveAndApply(
+            comments = pageResult.comments,
+            viewerIdentity = currentIdentity,
+            fetchBatch = api::fetchAniListProfilesBatch,
+        )
+        return pageResult.copy(comments = liveComments)
     }
 
     suspend fun createComment(

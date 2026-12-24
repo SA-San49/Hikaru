@@ -126,7 +126,15 @@ internal object CommentumApiParser {
         val upvotes = obj.intField("upvotes") ?: 0
         val downvotes = obj.intField("downvotes") ?: 0
         val voteScore = obj.intField("vote_score") ?: (upvotes - downvotes)
-        val username = obj.strField("username").orEmpty()
+        val linkedAnilistUsername = ((obj["linked_accounts"] as? JsonObject)
+            ?.get("anilist") as? JsonObject)
+            ?.strField("username")
+            ?.takeIf { it.isNotBlank() }
+        val username = if (clientType.equals(CommentumProvider.ANILIST.apiValue, ignoreCase = true)) {
+            linkedAnilistUsername ?: obj.strField("username").orEmpty()
+        } else {
+            obj.strField("username").orEmpty()
+        }
         val avatar = obj.strField("user_avatar") ?: obj.strField("profile_picture_url")
         val role = CommentumRole.fromApi(obj.strField("user_role") ?: obj.strField("role"))
         val tagsList = parseTags(obj)
@@ -453,17 +461,29 @@ internal object CommentumApiParser {
         val resolvedRole = rawAuthorRole
             ?.let { CommentumRole.fromApi(it) }
             ?.takeIf { it.isStaff }
+        val rawShort = obj.strField("short_description").orEmpty()
+        val rawFull = obj.strField("full_content").orEmpty()
+        val rawCategory = obj.strField("category") ?: "general"
+        val rawPlacement = obj.strField("placement") ?: obj.strField("scope")
+        val isAppOnly = obj.boolField("app_only") ||
+            rawPlacement.equals("app", ignoreCase = true) ||
+            rawPlacement.equals("app_only", ignoreCase = true) ||
+            rawCategory.equals("app", ignoreCase = true) ||
+            rawCategory.equals("app_only", ignoreCase = true) ||
+            rawShort.contains(CommentumApi.APP_ONLY_MARKER) ||
+            rawFull.contains(CommentumApi.APP_ONLY_MARKER)
         return CommentAnnouncement(
             id = obj.longField("id") ?: 0L,
             appId = obj.strField("app_id") ?: "hikaru",
             title = obj.strField("title").orEmpty(),
-            shortDescription = obj.strField("short_description").orEmpty(),
-            fullContent = obj.strField("full_content").orEmpty(),
-            category = obj.strField("category") ?: "general",
+            shortDescription = rawShort.replace(CommentumApi.APP_ONLY_MARKER, "").trim(),
+            fullContent = rawFull.replace(CommentumApi.APP_ONLY_MARKER, "").trim(),
+            category = rawCategory,
             status = obj.strField("status") ?: inferredStatus,
             priority = obj.intField("priority") ?: 0,
             pinned = obj.boolField("pinned"),
             featured = obj.boolField("featured"),
+            appOnly = isAppOnly,
             authorName = obj.strField("author_name").orEmpty(),
             authorId = obj.strField("author_id")
                 ?: obj.strField("user_id")
