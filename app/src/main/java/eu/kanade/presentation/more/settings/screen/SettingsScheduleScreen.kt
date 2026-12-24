@@ -497,7 +497,7 @@ object SettingsScheduleScreen : SearchableSettings {
             },
             text = {
                 androidx.compose.foundation.layout.Column(
-                    modifier = androidx.compose.foundation.verticalScroll(
+                    modifier = androidx.compose.ui.Modifier.verticalScroll(
                         androidx.compose.foundation.rememberScrollState(),
                     ),
                     verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),

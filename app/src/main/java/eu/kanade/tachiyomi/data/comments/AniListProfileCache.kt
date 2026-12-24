@@ -99,12 +99,12 @@ object AniListProfileCache {
     ): ImmutableList<CommentThreadUi> {
         if (threads.isEmpty()) return threads
         return threads.map { thread ->
-            val updatedParent = applyToComment(thread.parent, viewerIdentity)
+            val updatedRoot = applyToComment(thread.comment, viewerIdentity)
             val updatedReplies = thread.replies.map { applyToComment(it, viewerIdentity) }.toImmutableList()
-            if (updatedParent === thread.parent && updatedReplies == thread.replies) {
+            if (updatedRoot === thread.comment && updatedReplies == thread.replies) {
                 thread
             } else {
-                thread.copy(parent = updatedParent, replies = updatedReplies)
+                thread.copy(comment = updatedRoot, replies = updatedReplies)
             }
         }.toImmutableList()
     }
