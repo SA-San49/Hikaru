@@ -2,12 +2,9 @@
 #
 # Bumps the Hikaru version for the NEXT release.
 #
-# Scheme (soft preference):
-#   versionName = MAJOR.MINOR.PATCH   e.g. 0.5.220
-#   versionCode = PATCH               e.g. 220
-#
-# Only the last number is increased:
-#   0.5.220 (220)  ->  0.5.221 (221)  ->  0.5.222 (222) ...
+# Scheme:
+#   versionName = MAJOR.MINOR.PATCH   e.g. 0.6.001 (preserves zero-padding width)
+#   versionCode = monotonic integer   e.g. 6001 -> 6002 (never decreases!)
 #
 # Output contract:
 #   stderr -> human readable log lines
@@ -19,7 +16,6 @@
 set -euo pipefail
 
 GRADLE_FILE="${1:-app/build.gradle.kts}"
-
 if [[ ! -f "$GRADLE_FILE" ]]; then
     echo "error: $GRADLE_FILE not found" >&2
     exit 1
@@ -39,7 +35,6 @@ fi
 
 # Strip any legacy -MOD suffix before parsing.
 CLEAN_VN="${CURRENT_VN%-MOD}"
-
 MAJOR="${CLEAN_VN%%.*}"
 REMAINDER="${CLEAN_VN#*.}"
 MINOR="${REMAINDER%%.*}"
@@ -52,9 +47,13 @@ for part in "$MAJOR" "$MINOR" "$PATCH"; do
     fi
 done
 
-NEW_PATCH=$((PATCH + 1))
+# Use base-10 arithmetic (10#) so zero-padded values like 008/009 never trigger
+# bash octal parsing errors, and preserve the patch zero-padding width.
+PATCH_WIDTH=${#PATCH}
+NEW_PATCH_NUM=$((10#$PATCH + 1))
+NEW_PATCH=$(printf "%0${PATCH_WIDTH}d" "$NEW_PATCH_NUM")
 NEW_VN="${MAJOR}.${MINOR}.${NEW_PATCH}"
-NEW_VC="$NEW_PATCH"
+NEW_VC=$((10#$CURRENT_VC + 1))
 
 TMP_FILE=$(mktemp)
 sed \
