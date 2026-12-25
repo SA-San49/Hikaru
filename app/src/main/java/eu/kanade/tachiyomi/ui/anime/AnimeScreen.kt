@@ -10,6 +10,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -170,8 +172,12 @@ class AnimeScreen(
 
         val autoExpandDescription by uiPreferences.autoExpandAnimeDescription().collectAsState()
 
-        val vibrantColors by CoverColorObserver.vibrantColors.collectAsState()
-        val vibrantColor = vibrantColors[successState.anime.id] ?: successState.anime.asAnimeCover().vibrantCoverColor
+        val vibrantColorState by remember(successState.anime.id) {
+            CoverColorObserver.vibrantColors
+                .map { it[successState.anime.id] }
+                .distinctUntilChanged()
+        }.collectAsState(initial = CoverColorObserver.get(successState.anime.id))
+        val vibrantColor = vibrantColorState ?: successState.anime.asAnimeCover().vibrantCoverColor
 
         DynamicTachiyomiTheme(colorSeed = vibrantColor) {
             val commentsState by screenModel.commentsController.state.collectAsStateWithLifecycle()

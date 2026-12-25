@@ -63,6 +63,8 @@ fun HistoryItem(
             data = history.coverData,
             onClick = onClickCover,
             ratio = ratio,
+            shouldExtractColor = false,
+            shouldUpdateRatio = usePanorama,
         )
         Column(
             modifier = Modifier

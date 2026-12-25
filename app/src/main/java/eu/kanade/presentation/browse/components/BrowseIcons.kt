@@ -28,6 +28,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.size.Precision
 import eu.kanade.domain.source.model.icon
 import eu.kanade.presentation.util.rememberResourceBitmapPainter
 import eu.kanade.tachiyomi.R
@@ -44,6 +46,7 @@ private val defaultModifier = Modifier
     .aspectRatio(1f)
 
 private val sourceIconCache = LruCache<Long, ImageBitmap>(128)
+private const val EXTENSION_ICON_DECODE_PX = 128
 private val extensionIconCache = LruCache<String, ImageBitmap>(128)
 
 @Composable
@@ -107,8 +110,16 @@ fun ExtensionIcon(
 ) {
     when (extension) {
         is Extension.Available -> {
+            val context = LocalContext.current
+            val request = remember(context, extension.iconUrl) {
+                ImageRequest.Builder(context)
+                    .data(extension.iconUrl)
+                    .size(EXTENSION_ICON_DECODE_PX, EXTENSION_ICON_DECODE_PX)
+                    .precision(Precision.INEXACT)
+                    .build()
+            }
             AsyncImage(
-                model = extension.iconUrl,
+                model = request,
                 contentDescription = null,
                 placeholder = ColorPainter(Color(0x1F888888)),
                 error = rememberResourceBitmapPainter(id = R.drawable.cover_error),
@@ -155,9 +166,15 @@ private fun Extension.getIcon(density: Int = DisplayMetrics.DENSITY_DEFAULT): St
         withIOContext {
             value = try {
                 if (isVirtualExt) {
-                    val drawable = (this@getIcon as? Extension.Installed)?.icon
-                    val bitmap = drawable!!.toBitmap().asImageBitmap()
-                    Result.Success(bitmap)
+                    val cached = extensionIconCache.get(cacheKey)
+                    if (cached != null) {
+                        Result.Success(cached)
+                    } else {
+                        val drawable = (this@getIcon as? Extension.Installed)?.icon
+                        val bitmap = drawable!!.toBitmap().asImageBitmap()
+                        extensionIconCache.put(cacheKey, bitmap)
+                        Result.Success(bitmap)
+                    }
                 } else {
                     val appInfo = ExtensionLoader.getExtensionPackageInfoFromPkgName(context, pkgName)!!
                         .applicationInfo!!

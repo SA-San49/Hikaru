@@ -393,6 +393,7 @@ private val settingScreens = listOf(
     SettingsConnectionsScreen,
     // <-- AM (CONNECTIONS)
     SettingsBrowseScreen,
+    SettingsExtensionsScreen,
     SettingsDataScreen,
     SettingsSecurityScreen,
     SettingsAdvancedScreen,

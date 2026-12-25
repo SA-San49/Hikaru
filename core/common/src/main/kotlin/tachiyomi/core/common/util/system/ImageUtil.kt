@@ -28,8 +28,6 @@ import eu.kanade.tachiyomi.util.system.GLUtil
 import logcat.LogPriority
 import okio.Buffer
 import okio.BufferedSource
-import tachiyomi.decoder.Format
-import tachiyomi.decoder.ImageDecoder
 import java.io.File
 import java.io.InputStream
 import java.security.SecureRandom
@@ -54,18 +52,60 @@ object ImageUtil {
         return openStream().use { findImageType(it) }
     }
 
+    private data class DetectedImage(val type: ImageType, val isAnimated: Boolean = false)
+
+    private const val HEADER_PROBE_SIZE = 32
+    private const val MIN_JPEG_HEADER = 3
+    private const val MIN_PNG_HEADER = 8
+    private const val MIN_GIF_HEADER = 6
+    private const val MIN_WEBP_HEADER = 12
+    private const val MIN_WEBP_VP8X_HEADER = 21
+    private const val MIN_ISOBMFF_HEADER = 12
+    private const val MIN_JXL_CODESTREAM_HEADER = 2
+    private const val MIN_JXL_CONTAINER_HEADER = 12
+    private const val BYTE_MASK = 0xFF
+    private const val WEBP_VP8X_OFFSET = 12
+    private const val WEBP_FLAGS_OFFSET = 20
+    private const val WEBP_ANIM_FLAG = 0x02
+    private const val ISOBMFF_FTYP_OFFSET = 4
+    private const val ISOBMFF_BRAND_OFFSET = 8
+    private const val ISOBMFF_BRAND_END = 12
+    private const val JPEG_B0 = 0xFF
+    private const val JPEG_B1 = 0xD8
+    private const val JPEG_B2 = 0xFF
+    private const val PNG_B0 = 0x89
+    private const val PNG_B1 = 0x50
+    private const val PNG_B2 = 0x4E
+    private const val PNG_B3 = 0x47
+    private const val PNG_B4 = 0x0D
+    private const val PNG_B5 = 0x0A
+    private const val PNG_B6 = 0x1A
+    private const val PNG_B7 = 0x0A
+    private const val JXL_B0 = 0xFF
+    private const val JXL_B1 = 0x0A
+    private const val JXL_CONTAINER_B3 = 0x0C
+    private const val JXL_CONTAINER_B4 = 0x4A
+    private const val JXL_CONTAINER_B5 = 0x58
+    private const val JXL_CONTAINER_B6 = 0x4C
+    private const val JXL_CONTAINER_B7 = 0x20
+    private const val JXL_CONTAINER_B8 = 0x0D
+    private const val JXL_CONTAINER_B9 = 0x0A
+    private const val JXL_CONTAINER_B10 = 0x87
+    private const val JXL_CONTAINER_B11 = 0x0A
+    private const val IDX_2 = 2
+    private const val IDX_3 = 3
+    private const val IDX_4 = 4
+    private const val IDX_5 = 5
+    private const val IDX_6 = 6
+    private const val IDX_7 = 7
+    private const val IDX_8 = 8
+    private const val IDX_9 = 9
+    private const val IDX_10 = 10
+    private const val IDX_11 = 11
+
     fun findImageType(stream: InputStream): ImageType? {
         return try {
-            when (getImageType(stream)?.format) {
-                Format.Avif -> ImageType.AVIF
-                Format.Gif -> ImageType.GIF
-                Format.Heif -> ImageType.HEIF
-                Format.Jpeg -> ImageType.JPEG
-                Format.Jxl -> ImageType.JXL
-                Format.Png -> ImageType.PNG
-                Format.Webp -> ImageType.WEBP
-                else -> null
-            }
+            getImageType(stream)?.type
         } catch (e: Exception) {
             null
         }
@@ -78,14 +118,14 @@ object ImageUtil {
 
     fun isAnimatedAndSupported(source: BufferedSource): Boolean {
         return try {
-            val type = getImageType(source.peek().inputStream()) ?: return false
+            val detected = getImageType(source.peek().inputStream()) ?: return false
             // https://coil-kt.github.io/coil/getting_started/#supported-image-formats
-            when (type.format) {
-                Format.Gif -> true
+            when (detected.type) {
+                ImageType.GIF -> true
                 // Animated WebP on Android 9+
-                Format.Webp -> type.isAnimated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ImageType.WEBP -> detected.isAnimated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                 // Animated Heif on Android 11+
-                Format.Heif -> type.isAnimated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ImageType.HEIF -> detected.isAnimated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
                 else -> false
             }
         } catch (e: Exception) {
@@ -93,8 +133,8 @@ object ImageUtil {
         }
     }
 
-    private fun getImageType(stream: InputStream): tachiyomi.decoder.ImageType? {
-        val bytes = ByteArray(32)
+    private fun getImageType(stream: InputStream): DetectedImage? {
+        val bytes = ByteArray(HEADER_PROBE_SIZE)
 
         val length = if (stream.markSupported()) {
             stream.mark(bytes.size)
@@ -103,11 +143,88 @@ object ImageUtil {
             stream.read(bytes, 0, bytes.size)
         }
 
-        if (length == -1) {
+        if (length <= 0) {
             return null
         }
 
-        return ImageDecoder.findType(bytes)
+        return detectMagicBytes(bytes, length)
+    }
+
+    @Suppress("CyclomaticComplexMethod", "ReturnCount")
+    private fun detectMagicBytes(bytes: ByteArray, length: Int): DetectedImage? {
+        fun u(i: Int): Int = bytes[i].toInt() and BYTE_MASK
+
+        if (length >= MIN_JPEG_HEADER && u(0) == JPEG_B0 && u(1) == JPEG_B1 && u(IDX_2) == JPEG_B2) {
+            return DetectedImage(ImageType.JPEG)
+        }
+        if (
+            length >= MIN_PNG_HEADER &&
+            u(0) == PNG_B0 && u(1) == PNG_B1 && u(IDX_2) == PNG_B2 && u(IDX_3) == PNG_B3 &&
+            u(IDX_4) == PNG_B4 && u(IDX_5) == PNG_B5 && u(IDX_6) == PNG_B6 && u(IDX_7) == PNG_B7
+        ) {
+            return DetectedImage(ImageType.PNG)
+        }
+        if (length >= MIN_GIF_HEADER && bytes.startsWithAscii("GIF87a", length) || bytes.startsWithAscii("GIF89a", length)) {
+            return DetectedImage(ImageType.GIF, isAnimated = true)
+        }
+        if (
+            length >= MIN_WEBP_HEADER &&
+            bytes.startsWithAscii("RIFF", length) &&
+            bytes.matchesAsciiAt("WEBP", WEBP_VP8X_OFFSET - IDX_4, length)
+        ) {
+            val isVp8x = bytes.matchesAsciiAt("VP8X", WEBP_VP8X_OFFSET, length)
+            val isAnimated = isVp8x && length >= MIN_WEBP_VP8X_HEADER && (u(WEBP_FLAGS_OFFSET) and WEBP_ANIM_FLAG) != 0
+            return DetectedImage(ImageType.WEBP, isAnimated = isAnimated)
+        }
+        if (length >= MIN_ISOBMFF_HEADER && bytes.matchesAsciiAt("ftyp", ISOBMFF_FTYP_OFFSET, length)) {
+            val brand = String(bytes, ISOBMFF_BRAND_OFFSET, ISOBMFF_BRAND_END - ISOBMFF_BRAND_OFFSET, Charsets.US_ASCII)
+            return when (brand) {
+                "avif", "avis" -> DetectedImage(ImageType.AVIF, isAnimated = brand == "avis")
+                "heic", "heix", "hevc", "hevx", "mif1", "msf1" ->
+                    DetectedImage(ImageType.HEIF, isAnimated = brand == "msf1" || brand == "hevc")
+                else -> null
+            }
+        }
+        if (length >= MIN_JXL_CODESTREAM_HEADER && u(0) == JXL_B0 && u(1) == JXL_B1) {
+            return DetectedImage(ImageType.JXL)
+        }
+        if (
+            length >= MIN_JXL_CONTAINER_HEADER &&
+            u(0) == 0 && u(1) == 0 && u(IDX_2) == 0 && u(IDX_3) == JXL_CONTAINER_B3 &&
+            u(IDX_4) == JXL_CONTAINER_B4 && u(IDX_5) == JXL_CONTAINER_B5 && u(IDX_6) == JXL_CONTAINER_B6 &&
+            u(IDX_7) == JXL_CONTAINER_B7 && u(IDX_8) == JXL_CONTAINER_B8 && u(IDX_9) == JXL_CONTAINER_B9 &&
+            u(IDX_10) == JXL_CONTAINER_B10 && u(IDX_11) == JXL_CONTAINER_B11
+        ) {
+            return DetectedImage(ImageType.JXL)
+        }
+        return null
+    }
+
+    private fun ByteArray.startsWithAscii(ascii: String, length: Int): Boolean = matchesAsciiAt(ascii, 0, length)
+
+    private fun ByteArray.matchesAsciiAt(ascii: String, offset: Int, length: Int): Boolean {
+        if (offset + ascii.length > length) return false
+        for (i in ascii.indices) {
+            if (this[offset + i].toInt().toChar() != ascii[i]) return false
+        }
+        return true
+    }
+
+    private fun decodeBitmap(stream: InputStream): Bitmap? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val bytes = stream.readBytes()
+                val source = android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes))
+                android.graphics.ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                    decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.isMutableRequired = false
+                }
+            } else {
+                BitmapFactory.decodeStream(stream)
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     enum class ImageType(val mime: String, val extension: String) {
@@ -216,7 +333,7 @@ object ImageUtil {
         viewHeight: Int,
         backgroundContext: Context,
     ): BufferedSource {
-        val imageBitmap = ImageDecoder.newInstance(imageSource.inputStream())?.decode()!!
+        val imageBitmap = decodeBitmap(imageSource.inputStream())!!
         val height = imageBitmap.height
         val width = imageBitmap.width
 
@@ -381,9 +498,7 @@ object ImageUtil {
      * Algorithm for determining what background to accompany a comic/manga page
      */
     fun chooseBackground(context: Context, imageSource: BufferedSource): Drawable {
-        val decoder = ImageDecoder.newInstance(imageSource.inputStream())
-        val image = decoder?.decode()
-        decoder?.recycle()
+        val image = decodeBitmap(imageSource.inputStream())
 
         val whiteColor = Color.WHITE
         if (image == null) return ColorDrawable(whiteColor)

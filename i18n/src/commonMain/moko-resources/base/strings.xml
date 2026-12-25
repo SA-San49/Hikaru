@@ -278,7 +278,7 @@
     <string name="pref_waiting_time_aniskip_8">8 seconds</string>
     <string name="pref_waiting_time_aniskip_9">9 seconds</string>
     <string name="pref_waiting_time_aniskip_10">10 seconds</string>
-    <string name="pref_category_player_aniskip_info">AniSkip requires the anime to be tracked with MAL or Anilist to work</string>
+    <string name="pref_category_player_aniskip_info">Uses linked MAL or AniList trackers, or automatically matches by anime title when untracked</string>
     <string name="pref_enable_aniskip">Enable AniSkip</string>
     <string name="pref_disable_aniskip_chapter">Disable AniSkip if video already contains chapters</string>
 

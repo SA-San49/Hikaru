@@ -34,6 +34,7 @@ import eu.kanade.tachiyomi.ui.browse.source.sourcesTab
 import eu.kanade.tachiyomi.ui.home.FeedManageScreen
 import eu.kanade.tachiyomi.ui.home.FeedTab
 import eu.kanade.tachiyomi.ui.main.MainActivity
+import mihon.feature.announcements.AnnouncementFetchScope
 import mihon.feature.announcements.AnnouncementSort
 import mihon.feature.announcements.AnnouncementsTab
 import mihon.feature.announcements.AnnouncementsScreenModel
@@ -68,7 +69,10 @@ data object BrowseTab : Tab {
         navigator.push(GlobalSearchScreen())
     }
 
-    private val switchToExtensionTabChannel = kotlinx.coroutines.channels.Channel<Unit>(1, kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    private val switchToExtensionTabChannel = kotlinx.coroutines.channels.Channel<Unit>(
+        1,
+        kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+    )
 
     fun showExtension() {
         switchToExtensionTabChannel.trySend(Unit)
@@ -87,10 +91,23 @@ data object BrowseTab : Tab {
             extensionsScreenModel.state.map { it.searchQuery }.distinctUntilChanged()
         }.collectAsStateFlow(initial = extensionsScreenModel.state.value.searchQuery)
         val announcementsScreenModel = rememberScreenModel { AnnouncementsScreenModel() }
+        LaunchedEffect(announcementsScreenModel) {
+            announcementsScreenModel.ensureAppAnnouncementsLoaded()
+        }
+        val hasUnreadAppAnnouncements by remember(announcementsScreenModel) {
+            announcementsScreenModel.appState.map { it.hasUnreadBadge }.distinctUntilChanged()
+        }.collectAsStateFlow(initial = false)
+        val selectedAnnouncementSection = announcementsScreenModel.selectedSectionIndex
         val hasAnnouncementsFilters by remember(announcementsScreenModel) {
             announcementsScreenModel.state.map { state ->
                 val s = state as? AnnouncementsScreenModel.State.Success
-                s != null && (s.selectedCategory != null || s.selectedYear != null || s.includeAdult || s.sort != AnnouncementSort.AIRING_SOON)
+                val scopeFiltered = s != null && (
+                    s.fetchScope != AnnouncementFetchScope.AUTO || s.libraryRadarOnly
+                    )
+                s != null && (
+                    s.selectedCategory != null || scopeFiltered || s.includeAdult ||
+                        s.sort != AnnouncementSort.AIRING_SOON
+                    )
             }.distinctUntilChanged()
         }.collectAsStateFlow(initial = false)
         val activeFilterTint = MaterialTheme.colorScheme.active
@@ -113,6 +130,8 @@ data object BrowseTab : Tab {
             effectivePanorama,
             announcementsScreenModel,
             hasAnnouncementsFilters,
+            hasUnreadAppAnnouncements,
+            selectedAnnouncementSection,
             activeFilterTint,
             filterTitle,
         ) {
@@ -153,22 +172,29 @@ data object BrowseTab : Tab {
                 add(
                     eu.kanade.presentation.components.TabContent(
                         titleRes = MR.strings.announcements,
+                        showDotBadge = hasUnreadAppAnnouncements,
                         searchEnabled = false,
-                        actions = persistentListOf(
-                            AppBar.Action(
-                                title = filterTitle,
-                                icon = Icons.Outlined.FilterList,
-                                iconTint = if (hasAnnouncementsFilters) activeFilterTint else null,
-                                onClick = { announcementsScreenModel.openFilters() },
-                            ),
-                            AppBar.Action(
-                                title = "Reload",
-                                icon = Icons.Outlined.Refresh,
-                                onClick = { announcementsScreenModel.load(forceRefresh = true) },
-                            ),
-                        ),
-                        content = { contentPadding, _ ->
-                            AnnouncementsTab.Content(contentPadding, announcementsScreenModel)
+                        actions = buildList {
+                            if (selectedAnnouncementSection == AnnouncementsScreenModel.SECTION_ANIME) {
+                                add(
+                                    AppBar.Action(
+                                        title = filterTitle,
+                                        icon = Icons.Outlined.FilterList,
+                                        iconTint = if (hasAnnouncementsFilters) activeFilterTint else null,
+                                        onClick = { announcementsScreenModel.openFilters() },
+                                    ),
+                                )
+                            }
+                            add(
+                                AppBar.Action(
+                                    title = "Reload",
+                                    icon = Icons.Outlined.Refresh,
+                                    onClick = { announcementsScreenModel.refreshActiveSection() },
+                                ),
+                            )
+                        }.toPersistentList(),
+                        content = { contentPadding, snackbarHostState ->
+                            AnnouncementsTab.Content(contentPadding, announcementsScreenModel, snackbarHostState)
                         },
                     ),
                 )

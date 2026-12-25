@@ -309,6 +309,7 @@ private fun AnnouncementCard(
                 verticalArrangement = Arrangement.spacedBy(TINY_GAP),
             ) {
                 ManagementStatusBadge(text = item.category.uppercase())
+                if (item.appOnly) ManagementStatusBadge(text = "APP ONLY", isPrimary = true)
                 if (item.pinned) ManagementStatusBadge(text = "PINNED", isPrimary = true)
                 if (item.featured) ManagementStatusBadge(text = "FEATURED", isPrimary = true)
             }
@@ -361,6 +362,7 @@ private fun AnnouncementEditorDialog(
     var priority by remember(existing?.id) { mutableIntStateOf(existing?.priority ?: PRIORITY_NORMAL) }
     var pinned by remember(existing?.id) { mutableStateOf(existing?.pinned == true) }
     var featured by remember(existing?.id) { mutableStateOf(existing?.featured == true) }
+    var appOnly by remember(existing?.id) { mutableStateOf(existing?.appOnly ?: true) }
     var publishNow by remember(existing?.id, canPublish) { mutableStateOf(existing == null && canPublish) }
 
     val hasRequiredFields = title.isNotBlank() && shortDesc.isNotBlank() && fullContent.isNotBlank()
@@ -472,6 +474,31 @@ private fun AnnouncementEditorDialog(
                         Checkbox(checked = featured, onCheckedChange = { featured = it })
                         Text("Featured", style = MaterialTheme.typography.bodyMedium)
                     }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { appOnly = !appOnly }
+                            .padding(horizontal = TINY_GAP / 2),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "App Announcements only",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            )
+                            Text(
+                                text = if (appOnly) {
+                                    "Only shown in Browse → Announcements → App (hidden from comments)"
+                                } else {
+                                    "Shown in both App Announcements and all anime comments"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(checked = appOnly, onCheckedChange = { appOnly = it })
+                    }
                     if (existing == null && canPublish) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -487,7 +514,11 @@ private fun AnnouncementEditorDialog(
                                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                 )
                                 Text(
-                                    text = "Shows across all anime comments right away",
+                                    text = if (appOnly) {
+                                        "Publishes to App Announcements right away"
+                                    } else {
+                                        "Shows across App Announcements and all anime comments right away"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -521,6 +552,7 @@ private fun AnnouncementEditorDialog(
                                     priority = priority,
                                     pinned = pinned,
                                     featured = featured,
+                                    appOnly = appOnly,
                                     publishImmediately = publishNow,
                                 ),
                             )

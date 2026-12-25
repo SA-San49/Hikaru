@@ -426,17 +426,29 @@
 
         <receiver
             android:name="mihon.feature.airingschedule.notification.ScheduleAlarmReceiver"
+            android:directBootAware="true"
             android:exported="false" />
 
         <!-- Restores Schedule tab alerts after reboot, app update, clock change or exact-alarm
              permission re-grant (all of which clear AlarmManager). -->
         <receiver
+            android:name="mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name="mihon.feature.airingschedule.notification.ScheduleBootReceiver"
-            android:exported="false">
-            <intent-filter>
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter android:priority="999">
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.REBOOT" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
                 <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>

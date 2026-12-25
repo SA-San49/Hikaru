@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -206,8 +207,18 @@ data object AiringScheduleTab : Tab {
                                 },
                             )
                         }
-                        IconButton(onClick = { screenModel.refreshCurrentView() }) {
-                            Icon(Icons.Outlined.Refresh, contentDescription = stringResource(MR.strings.cd_refresh_schedule))
+                        IconButton(
+                            onClick = { screenModel.refreshCurrentView() },
+                            enabled = !state.isManualRefreshing,
+                        ) {
+                            if (state.isManualRefreshing) {
+                                androidx.compose.material3.CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Icon(Icons.Outlined.Refresh, contentDescription = stringResource(MR.strings.cd_refresh_schedule))
+                            }
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(

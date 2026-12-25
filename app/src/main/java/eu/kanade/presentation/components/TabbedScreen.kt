@@ -115,6 +115,7 @@ fun TabbedScreen(
                                 text = stringResource(tab.titleRes),
                                 modifier = Modifier.padding(horizontal = 8.dp),
                                 badgeCount = tab.badgeNumber,
+                                showDotBadge = tab.showDotBadge,
                             )
                         },
                         unselectedContentColor = MaterialTheme.colorScheme.onSurface,
@@ -140,6 +141,7 @@ fun TabbedScreen(
 data class TabContent(
     val titleRes: StringResource,
     val badgeNumber: Int? = null,
+    val showDotBadge: Boolean = false,
     val searchEnabled: Boolean = false,
     val actions: ImmutableList<AppBar.AppBarAction> = persistentListOf(),
     val content: @Composable (contentPadding: PaddingValues, snackbarHostState: SnackbarHostState) -> Unit,

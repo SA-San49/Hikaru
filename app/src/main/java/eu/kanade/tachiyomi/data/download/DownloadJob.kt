@@ -8,6 +8,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -62,7 +63,7 @@ class DownloadJob(context: Context, workerParams: WorkerParameters) : CoroutineW
         var active = networkCheck && (downloadManager.downloaderStart() || downloadManager.isRunning)
 
         if (!active) {
-            return Result.failure()
+            return if (!networkCheck) Result.retry() else Result.failure()
         }
 
         setForegroundSafely()
@@ -112,6 +113,7 @@ class DownloadJob(context: Context, workerParams: WorkerParameters) : CoroutineW
 
         fun start(context: Context) {
             val request = OneTimeWorkRequestBuilder<DownloadJob>()
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .addTag(TAG)
                 .build()
             WorkManager.getInstance(context)

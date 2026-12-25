@@ -3,11 +3,13 @@ package eu.kanade.tachiyomi.data.updater
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.net.toUri
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.data.notification.HikaruNotificationStyler
 import eu.kanade.tachiyomi.data.notification.NotificationHandler
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
@@ -20,7 +22,15 @@ import tachiyomi.i18n.kmk.KMR
 
 internal class AppUpdateNotifier(private val context: Context) {
 
-    private val notificationBuilder = context.notificationBuilder(Notifications.CHANNEL_APP_UPDATE)
+    private val roundedLauncherIcon by lazy {
+        BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+            ?.let { HikaruNotificationStyler.toCrispRoundedPoster(it) }
+    }
+
+    private val notificationBuilder = context.notificationBuilder(Notifications.CHANNEL_APP_UPDATE) {
+        roundedLauncherIcon?.let { setLargeIcon(it) }
+        setSubText("App Update")
+    }
 
     /**
      * Call to show notification.
@@ -89,6 +99,7 @@ internal class AppUpdateNotifier(private val context: Context) {
             setContentText(context.stringResource(MR.strings.update_check_notification_download_in_progress))
             setSmallIcon(android.R.drawable.stat_sys_download)
             setOngoing(true)
+            setColorized(true)
 
             clearActions()
             addAction(
@@ -164,6 +175,7 @@ internal class AppUpdateNotifier(private val context: Context) {
                     (": $error".takeIf { error != null } ?: ""),
                 // KMK <--
             )
+            setColor(UPDATE_ERROR_COLOR)
             setSmallIcon(R.drawable.ic_warning_white_24dp)
             setOnlyAlertOnce(false)
             setProgress(0, 0, false)
@@ -222,6 +234,7 @@ internal class AppUpdateNotifier(private val context: Context) {
     /** Call when apk download is finished. */
     fun onInstallFinished() {
         with(notificationBuilder) {
+            setColor(UPDATE_SUCCESS_COLOR)
             setContentTitle(context.stringResource(KMR.strings.update_completed))
             setContentText(context.stringResource(MR.strings.updated_version, BuildConfig.VERSION_NAME))
             setSmallIcon(R.drawable.ic_splash_logo)
@@ -276,6 +289,7 @@ internal class AppUpdateNotifier(private val context: Context) {
         with(notificationBuilder) {
             title?.let { setContentTitle(title) }
             setContentText(context.stringResource(KMR.strings.could_not_install_update))
+            setColor(UPDATE_ERROR_COLOR)
             setSmallIcon(R.drawable.ic_warning_white_24dp)
             setOnlyAlertOnce(false)
             setAutoCancel(false)
@@ -308,3 +322,6 @@ internal class AppUpdateNotifier(private val context: Context) {
     }
     // KMK <--
 }
+
+private const val UPDATE_SUCCESS_COLOR = 0xFF2E7D32.toInt()
+private const val UPDATE_ERROR_COLOR = 0xFFE53935.toInt()

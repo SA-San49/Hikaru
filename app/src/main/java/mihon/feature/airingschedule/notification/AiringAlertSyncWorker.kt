@@ -12,6 +12,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
+import mihon.feature.airingschedule.LiveChartAniListIdMap
 import mihon.feature.airingschedule.ScheduleDataRefreshWorker
 import java.util.concurrent.TimeUnit
 
@@ -31,7 +32,7 @@ class AiringAlertSyncWorker(
     override suspend fun doWork(): Result {
         val context = applicationContext
         // Re-register anything AlarmManager may have lost.
-        runCatching { ScheduleNotifications.rearmAll(context) }
+        runCatching { ScheduleNotifications.restoreAsync(context) }
 
         val seriesIds = ScheduleNotifications.seriesMediaIds()
         if (seriesIds.isEmpty()) {
@@ -69,14 +70,69 @@ class AiringAlertSyncWorker(
             }
         }
 
-        // Entries that only came from the LiveChart fallback have no AniList id; the best we can
-        // do for those is arm whatever the latest cached weekly schedule contains.
+        // LiveChart entries use negative ids; try resolving them to AniList ids via saved title
+        // metadata so weekly follow-ups survive forever even if the user never opens the app.
         val localIds = seriesIds.filter { it < 0 }.toSet()
         if (localIds.isNotEmpty()) {
-            runCatching {
-                ScheduleDataRefreshWorker.readCache(context)?.entries
-                    ?.filter { it.mediaId in localIds }
-                    ?.forEach { ScheduleNotifications.ensureScheduled(context, it) }
+            val lookup = AniListNextEpisodeLookup()
+            val cachedEntries = runCatching {
+                ScheduleDataRefreshWorker.readCache(context)?.entries.orEmpty()
+            }.getOrDefault(emptyList())
+            var needsWeeklyRefresh = false
+            for (localId in localIds) {
+                val meta = ScheduleNotifications.getMeta(localId)
+                val cachedMatch = cachedEntries.filter {
+                    it.mediaId == localId ||
+                        (meta?.titles?.isNotEmpty() == true &&
+                            mihon.feature.airingschedule.util.ScheduleTitleMatcher
+                                .candidateTitlesFromEntry(it)
+                                .any { name ->
+                                    mihon.feature.airingschedule.util.ScheduleTitleMatcher.matchesAny(name, meta.titles)
+                                })
+                }.filter { ScheduleNotifications.isUpcoming(it) }.minByOrNull { it.airingAt }
+                if (cachedMatch != null) {
+                    ScheduleNotifications.ensureScheduled(context, cachedMatch)
+                }
+
+                // Prefer a previously-resolved AniList id, otherwise search by title.
+                val resolvedId = meta?.resolvedAniListId?.takeIf { it > 0 }
+                val info = runCatching {
+                    if (resolvedId != null) {
+                        lookup.fetch(listOf(resolvedId))[resolvedId]
+                    } else if (!meta?.titles.isNullOrEmpty()) {
+                        lookup.resolveByTitle(meta!!.titles)?.also { found ->
+                            ScheduleNotifications.updateResolvedAniListId(localId, found.mediaId)
+                            if (localId < 0 && found.mediaId > 0) {
+                                LiveChartAniListIdMap.put(context, -localId, found.mediaId)
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                }.onFailure { failed = true }.getOrNull()
+
+                if (info != null) {
+                    when (AiringAlertPolicy.seriesDecision(info.status, info.nextEpisode?.episode)) {
+                        AiringAlertPolicy.SeriesDecision.SCHEDULE -> {
+                            val nextEp = info.nextEpisode!!
+                            ScheduleNotifications.migrateCrossSourceAlarm(context, localId, nextEp)
+                            ScheduleNotifications.ensureScheduled(context, nextEp)
+                        }
+                        AiringAlertPolicy.SeriesDecision.END -> {
+                            if (!ScheduleNotifications.hasPendingAlarm(localId) &&
+                                !ScheduleNotifications.hasPendingAlarm(info.mediaId)
+                            ) {
+                                ScheduleNotifications.endSeries(context, localId)
+                            }
+                        }
+                        AiringAlertPolicy.SeriesDecision.WAIT -> Unit
+                    }
+                } else if (cachedMatch == null) {
+                    needsWeeklyRefresh = true
+                }
+            }
+            if (needsWeeklyRefresh) {
+                runCatching { ScheduleDataRefreshWorker.enqueueImmediate(context) }
             }
         }
 
@@ -103,7 +159,7 @@ class AiringAlertSyncWorker(
             runCatching {
                 WorkManager.getInstance(context)
                     .enqueueUniquePeriodicWork(PERIODIC_WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, request)
-            }
+        }
         }
 
         /** Runs a sync as soon as the network allows, optionally after [initialDelayMinutes]. */

@@ -51,4 +51,7 @@ interface DatabaseHandler {
         countQuery: Database.() -> Query<Long>,
         queryProvider: Database.(Long, Long) -> Query<T>,
     ): PagingSource<Long, T>
+
+    suspend fun checkpointWal()
+    suspend fun vacuumIfFragmented() = Unit
 }

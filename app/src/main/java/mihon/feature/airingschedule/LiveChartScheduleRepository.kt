@@ -1,6 +1,6 @@
 package mihon.feature.airingschedule
 
-import eu.kanade.tachiyomi.network.HttpException
+import android.content.Context
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.await
 import kotlinx.coroutines.async
@@ -14,43 +14,52 @@ import kotlinx.coroutines.sync.withPermit
 import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneId
 import java.time.ZoneOffset
 
 class LiveChartScheduleRepository {
     private val networkHelper: NetworkHelper by injectLazy()
-    private val client get() = networkHelper.cloudflareClient
+    private val directClient get() = AniListHttpHelper.createDirectClient(networkHelper)
+    private val cfClient get() = networkHelper.cloudflareClient
 
     suspend fun getWeeklySchedule(
         weekStart: Long,
         weekEnd: Long,
     ): List<AiringScheduleEntry> {
-        val zone = ZoneId.systemDefault()
-        val startDate = Instant.ofEpochSecond(weekStart).atZone(zone).toLocalDate()
-        val endDate = Instant.ofEpochSecond((weekEnd - 1).coerceAtLeast(weekStart))
-            .atZone(zone)
+        // Always query LiveChart using UTC calendar dates derived from UTC epoch bounds.
+        // LiveChart's data-timestamp values are strictly UTC Unix epoch seconds; converting to
+        // device-local timezone happens only after fetching/filtering.
+        val startDateUtc = Instant.ofEpochSecond(weekStart).atZone(ZoneOffset.UTC).toLocalDate()
+        val endDateUtc = Instant.ofEpochSecond((weekEnd - 1).coerceAtLeast(weekStart))
+            .atZone(ZoneOffset.UTC)
             .toLocalDate()
 
         val isSingleWeekWindow = (weekEnd - weekStart) <= SEVEN_DAYS_SECONDS
-        val datesToFetch = buildList {
+        val datesToFetch = linkedSetOf<LocalDate>().apply {
             if (isSingleWeekWindow) {
-                add(startDate)
+                add(startDateUtc)
+                // LiveChart's 7-day UTC page starts ~16:00 UTC the previous day, so include the
+                // next week anchor when endDateUtc could extend past the first page's UTC tail.
+                if (endDateUtc.isAfter(startDateUtc.plusDays(DAYS_PER_WEEK - 2))) {
+                    add(endDateUtc)
+                }
             } else {
-                var cursor: LocalDate = startDate
-                while (!cursor.isAfter(endDate)) {
+                var cursor: LocalDate = startDateUtc
+                while (!cursor.isAfter(endDateUtc)) {
                     add(cursor)
                     cursor = cursor.plusDays(DAYS_PER_WEEK)
                 }
                 val last = lastOrNull()
-                if (last != null && last.plusDays(DAYS_PER_WEEK - 1).isBefore(endDate)) {
-                    add(endDate)
+                if (last != null && last.plusDays(DAYS_PER_WEEK - 2).isBefore(endDateUtc)) {
+                    add(endDateUtc)
                 }
             }
-        }
+        }.toList()
 
         val allEntries = if (datesToFetch.size <= 1) {
             datesToFetch.flatMap { date ->
@@ -79,8 +88,39 @@ class LiveChartScheduleRepository {
             }
         }
 
-        val deduped = allEntries
+        val filteredEntries = allEntries
             .filter { it.airingAt in weekStart until weekEnd }
+
+        val appContext = runCatching { Injekt.get<Context>() }.getOrNull()
+        val canonicalized = if (appContext != null && filteredEntries.isNotEmpty()) {
+            val missingLcIds = filteredEntries
+                .mapNotNull { entry -> (-entry.mediaId).takeIf { entry.mediaId < 0 } }
+                .distinct()
+            runCatching {
+                LiveChartAniListIdMap.ensureSeasonalMappingsLoaded(
+                    context = appContext,
+                    directClient = directClient,
+                    cfClient = cfClient,
+                    missingLiveChartIds = missingLcIds,
+                )
+            }
+            filteredEntries.map { entry ->
+                if (entry.mediaId < 0) {
+                    val aniListId = LiveChartAniListIdMap.get(-entry.mediaId)
+                    if (aniListId != null && aniListId > 0) {
+                        entry.copy(mediaId = aniListId)
+                    } else {
+                        entry
+                    }
+                } else {
+                    entry
+                }
+            }
+        } else {
+            filteredEntries
+        }
+
+        val deduped = canonicalized
             .distinctBy { "${it.mediaId}:${it.episode}:${it.airingAt}" }
             .sortedBy { it.airingAt }
 
@@ -99,11 +139,41 @@ class LiveChartScheduleRepository {
             .header("Referer", "https://www.livechart.me/")
             .build()
 
-        val response = client.newCall(request).await()
-        response.use { res ->
-            if (!res.isSuccessful) throw HttpException(res.code)
-            return res.body.string()
+        val directRes = directClient.newCall(request).await()
+        val (code, body, server, cfRay, cfMitigated, ok) = directRes.use { res ->
+            LcResponse(
+                code = res.code,
+                body = res.body.string(),
+                server = res.header("Server"),
+                cfRay = res.header("CF-Ray"),
+                cfMitigated = res.header("cf-mitigated"),
+                isSuccessful = res.isSuccessful,
+            )
         }
+        if (ok) return body
+        if (AniListHttpHelper.isCloudflareOrWafChallenge(code, body, server, cfMitigated)) {
+            val cfRes = cfClient.newCall(request).await()
+            cfRes.use { res ->
+                val cfBody = res.body.string()
+                if (res.isSuccessful) return cfBody
+                throw IOException(
+                    "LiveChart " + AniListHttpHelper.formatRealHttpError(
+                        code = res.code,
+                        rawBody = cfBody,
+                        server = res.header("Server"),
+                        cfRay = res.header("CF-Ray"),
+                    ),
+                )
+            }
+        }
+        throw IOException(
+            "LiveChart " + AniListHttpHelper.formatRealHttpError(
+                code = code,
+                rawBody = body,
+                server = server,
+                cfRay = cfRay,
+            ),
+        )
     }
 
     private suspend fun rateLimit() {
@@ -350,3 +420,13 @@ internal object LiveChartScheduleParser {
         }
     }
 }
+
+
+private data class LcResponse(
+    val code: Int,
+    val body: String,
+    val server: String?,
+    val cfRay: String?,
+    val cfMitigated: String?,
+    val isSuccessful: Boolean,
+)

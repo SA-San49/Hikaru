@@ -1,31 +1,22 @@
 package mihon.feature.airingschedule
 
-import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.NetworkHelper
-import eu.kanade.tachiyomi.network.POST
-import eu.kanade.tachiyomi.network.await
-import eu.kanade.tachiyomi.network.jsonMime
-import eu.kanade.tachiyomi.network.parseAs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
-import okhttp3.RequestBody.Companion.toRequestBody
 import tachiyomi.core.common.util.lang.withIOContext
 import uy.kohesive.injekt.injectLazy
 import java.io.IOException
 import java.time.YearMonth
 import java.time.ZoneId
-import kotlin.math.min
-import kotlin.math.pow
-import kotlin.random.Random
 
 /**
  * Result of fetching an airing schedule, including live telemetry of which source actually
@@ -43,16 +34,16 @@ data class ScheduleFetchResult(
 /**
  * Fetches weekly or full-month airing schedules from AniList or LiveChart with automatic fallback.
  *
- * Always preserves `isAdult = true` entries in the returned list so the user can toggle
- * "Show 18+ anime" instantaneously without losing entries from the cache. When LiveChart is active
- * (LiveChart's public timetable is SFW-only) and [includeAdult] is requested, AniList's adult
- * airings for the same window are merged in on a best-effort basis so 18+ works on both sources.
+ * Uses aliased multi-page GraphQL requests for AniList (up to 4 pages = 200 episodes in a single
+ * HTTP round-trip) coordinated through [AniListHttpHelper] so both Schedule and Announcements
+ * share dynamic rate-limit tracking (including degraded 30 req/min mode), real unmasked error
+ * reporting, and an on-demand Chromium WebView bridge when Cloudflare blocks OkHttp.
  */
 class AiringScheduleRepository {
     private val networkHelper: NetworkHelper by injectLazy()
     private val json: Json by injectLazy()
     private val liveChartRepository = LiveChartScheduleRepository()
-    private val client get() = networkHelper.client
+    private val client get() = AniListHttpHelper.createDirectClient(networkHelper)
 
     suspend fun getWeeklySchedule(
         weekStart: Long,
@@ -150,13 +141,13 @@ class AiringScheduleRepository {
             requestedSource = primarySource,
             activeSource = fallbackSource,
             usedFallback = true,
-            primaryError = primaryError?.message?.take(120) ?: "Returned no entries",
+            primaryError = primaryError?.message?.take(220) ?: "Returned no entries",
         )
     }
 
     /**
-     * Directly probes [source] without falling back, so Schedule Settings can accurately report
-     * whether the user's selected primary source is working right now.
+     * Directly probes [source] without falling back, so Schedule Settings accurately reports
+     * whether the user's selected primary source is working and shows the real API error if not.
      */
     suspend fun testSource(
         source: SchedulePreferences.ScheduleSource,
@@ -166,7 +157,7 @@ class AiringScheduleRepository {
         try {
             val entries = when (source) {
                 SchedulePreferences.ScheduleSource.ANILIST ->
-                    getAniListSchedule(rangeStart, rangeEnd, maxPages = 2)
+                    getAniListSchedule(rangeStart, rangeEnd, maxPages = 1)
                 SchedulePreferences.ScheduleSource.LIVECHART ->
                     liveChartRepository.getWeeklySchedule(rangeStart, rangeEnd)
             }
@@ -201,8 +192,6 @@ class AiringScheduleRepository {
                     weekEnd = rangeEnd,
                 )
             } else {
-                // LiveChart's timetable is SFW-only; fetch LiveChart and AniList 18+ airings
-                // in parallel so "Show 18+ anime" adds zero extra serial latency.
                 coroutineScope {
                     val liveChartDeferred = async {
                         liveChartRepository.getWeeklySchedule(
@@ -220,7 +209,9 @@ class AiringScheduleRepository {
                             emptyList()
                         }
                     }
-                    (liveChartDeferred.await() + adultDeferred.await()).sortedBy { it.airingAt }
+                    (liveChartDeferred.await() + adultDeferred.await())
+                        .distinctBy { "${it.mediaId}:${it.episode}:${it.airingAt}" }
+                        .sortedBy { it.airingAt }
                 }
             }
         }
@@ -232,69 +223,99 @@ class AiringScheduleRepository {
         maxPages: Int? = null,
     ): List<AiringScheduleEntry> {
         if (maxPages != null && maxPages < 1) return emptyList()
-        if (maxPages == 1) {
-            val firstPage = fetchPageWithRetry(rangeStart, rangeEnd, page = 1)
-            val entries = mutableListOf<AiringScheduleEntry>()
-            appendInRangeEntries(
-                entries = firstPage.entries,
-                rangeStart = rangeStart,
-                rangeEnd = rangeEnd,
-                seenScheduleIds = HashSet(),
-                target = entries,
-            )
-            return entries
-        }
-
         val allEntries = mutableListOf<AiringScheduleEntry>()
         val seenScheduleIds = HashSet<Int>()
         var nextPage = 1
-        var isFirstBatch = true
 
+        // Weekly schedules fit in 1 aliased call (3-4 pages = 150-200 episodes in ~350ms).
         while (maxPages == null || nextPage <= maxPages) {
-            val batchSize = if (isFirstBatch) INITIAL_PAGE_BATCH_SIZE else PAGE_BATCH_SIZE
-            val endPage = maxPages?.let { min(it, nextPage + batchSize - 1) }
-                ?: (nextPage + batchSize - 1)
-            val batchPages = (nextPage..endPage).toList()
-            val batchResults = coroutineScope {
-                batchPages.map { p ->
-                    async {
-                        val outcome = if (p == nextPage) {
-                            Result.success(fetchPageWithRetry(rangeStart, rangeEnd, p))
-                        } else {
-                            try {
-                                Result.success(fetchPageWithRetry(rangeStart, rangeEnd, p))
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                Result.failure(e)
-                            }
-                        }
-                        p to outcome
-                    }
-                }.awaitAll()
-            }.sortedBy { it.first }
+            val remaining = maxPages?.let { (it - nextPage + 1).coerceAtLeast(1) }
+            val chunkSize = when {
+                remaining != null -> remaining.coerceAtMost(ALIASED_PAGES_PER_REQUEST)
+                nextPage == 1 -> INITIAL_ALIASED_PAGES
+                else -> ALIASED_PAGES_PER_REQUEST
+            }
+            val pageNumbers = (nextPage until (nextPage + chunkSize)).toList()
+            val results = fetchAliasedPages(rangeStart, rangeEnd, pageNumbers)
 
-            var shouldContinue = true
-            for ((_, outcome) in batchResults) {
-                val pageResult = outcome.getOrThrow()
-                val addedNew = appendInRangeEntries(
+            var hasMore = true
+            for (pageNum in pageNumbers) {
+                val pageResult = results[pageNum] ?: run {
+                    hasMore = false
+                    break
+                }
+                appendInRangeEntries(
                     entries = pageResult.entries,
                     rangeStart = rangeStart,
                     rangeEnd = rangeEnd,
                     seenScheduleIds = seenScheduleIds,
                     target = allEntries,
                 )
-                if (!pageResult.hasNextPage || (!addedNew && pageResult.entries.isEmpty())) {
-                    shouldContinue = false
+                if (!pageResult.hasNextPage || pageResult.entries.isEmpty()) {
+                    hasMore = false
                     break
                 }
             }
-            if (!shouldContinue) break
-            isFirstBatch = false
-            nextPage = endPage + 1
+            if (!hasMore || pageNumbers.size < 1) break
+            nextPage += pageNumbers.size
         }
 
         return allEntries
+    }
+
+    private suspend fun fetchAliasedPages(
+        rangeStart: Long,
+        rangeEnd: Long,
+        pageNumbers: List<Int>,
+    ): Map<Int, PageResult> {
+        val queryBuilder = StringBuilder("query AiringScheduleBatch(\$weekStart:Int,\$weekEnd:Int){")
+        pageNumbers.forEach { p ->
+            queryBuilder.append("p").append(p)
+                .append(":Page(page:").append(p).append(",perPage:50){")
+                .append(AIRING_SCHEDULE_PAGE_FIELDS)
+                .append("}")
+        }
+        queryBuilder.append("}")
+
+        val payload = buildJsonObject {
+            put("query", queryBuilder.toString())
+            putJsonObject("variables") {
+                put("weekStart", rangeStart.toInt())
+                put("weekEnd", rangeEnd.toInt())
+            }
+        }
+
+        val response = AniListHttpHelper.executePost(
+            client = client,
+            payloadJson = payload.toString(),
+            estimatedCost = pageNumbers.size,
+            allowWebViewFallback = true,
+        )
+
+        val root = json.decodeFromString(JsonElement.serializer(), response.body) as? JsonObject
+            ?: throw IOException("AniList returned invalid JSON")
+
+        val graphQlError = AniListHttpHelper.parseGraphQlErrors(response.body)
+        val dataObj = root["data"] as? JsonObject
+        if (dataObj == null) {
+            throw IOException(graphQlError ?: "AniList response missing data")
+        }
+
+        val mapped = LinkedHashMap<Int, PageResult>(pageNumbers.size)
+        for (p in pageNumbers) {
+            val pageElem = dataObj["p$p"] ?: continue
+            val pageObj = runCatching {
+                json.decodeFromJsonElement(ALPage.serializer(), pageElem)
+            }.getOrNull() ?: continue
+            mapped[p] = PageResult(
+                entries = pageObj.airingSchedules.mapNotNull { it.toEntry() },
+                hasNextPage = pageObj.pageInfo?.hasNextPage ?: false,
+            )
+        }
+        if (mapped.isEmpty() && !graphQlError.isNullOrBlank()) {
+            throw IOException(graphQlError)
+        }
+        return mapped
     }
 
     private fun appendInRangeEntries(
@@ -312,95 +333,6 @@ class AiringScheduleRepository {
             }
         }
         return addedNew
-    }
-
-    private suspend fun fetchPageWithRetry(
-        rangeStart: Long,
-        rangeEnd: Long,
-        page: Int,
-    ): PageResult {
-        var attempt = 0
-        var lastError: Exception? = null
-        while (attempt < MAX_RETRIES) {
-            try {
-                return fetchPage(rangeStart, rangeEnd, page)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: HttpException) {
-                lastError = e
-                if (e.code !in RETRYABLE_HTTP_CODES) throw e
-                attempt++
-                if (attempt < MAX_RETRIES) {
-                    delay(backoffDelayMs(attempt))
-                }
-            } catch (e: IOException) {
-                lastError = e
-                attempt++
-                if (attempt < MAX_RETRIES) {
-                    delay(backoffDelayMs(attempt))
-                }
-            } catch (e: Exception) {
-                lastError = e
-                break
-            }
-        }
-        throw lastError ?: IOException("Failed to fetch airing schedule")
-    }
-
-    private fun backoffDelayMs(attempt: Int): Long {
-        val exponential = BASE_DELAY_MS * 2.0.pow(attempt - 1).toLong()
-        val jitter = Random.nextLong(0, 500)
-        return min(exponential + jitter, MAX_DELAY_MS)
-    }
-
-    private suspend fun fetchPage(
-        rangeStart: Long,
-        rangeEnd: Long,
-        page: Int,
-    ): PageResult {
-        val payload = buildJsonObject {
-            put("query", AIRING_SCHEDULE_QUERY)
-            putJsonObject("variables") {
-                put("weekStart", rangeStart.toInt())
-                put("weekEnd", rangeEnd.toInt())
-                put("page", page)
-            }
-        }
-        with(json) {
-            val response = client.newCall(
-                POST(API_URL, body = payload.toString().toRequestBody(jsonMime)),
-            ).await()
-            response.use { res ->
-                val result = try {
-                    res.parseAs<ALScheduleResponse>()
-                } catch (e: Exception) {
-                    if (!res.isSuccessful) throw HttpException(res.code)
-                    throw e
-                }
-
-                if (!res.isSuccessful) {
-                    val errorMsg = result.errors
-                        .orEmpty()
-                        .mapNotNull { it.message }
-                        .joinToString("; ")
-                        .ifBlank { "HTTP error ${res.code}" }
-                    throw IOException("AniList API error: $errorMsg")
-                }
-
-                if (!result.errors.isNullOrEmpty()) {
-                    val errorMsg = result.errors.mapNotNull { it.message }.joinToString("; ")
-                    throw IOException("AniList GraphQL error: $errorMsg")
-                }
-
-                val pageData = result.data?.page
-                    ?: throw IOException("AniList response missing Page data")
-
-                return PageResult(
-                    entries = pageData.airingSchedules.mapNotNull { it.toEntry() },
-                    hasNextPage = pageData.pageInfo?.hasNextPage ?: false,
-                )
-            }
-        }
     }
 
     private fun ALAiringSchedule.toEntry(): AiringScheduleEntry? {
@@ -425,25 +357,20 @@ class AiringScheduleRepository {
             status = m.status,
             isAdult = m.isAdult ?: false,
             genres = m.genres.orEmpty(),
+            titleAliases = m.synonyms.orEmpty().filter { it.isNotBlank() },
         )
     }
 
     private data class PageResult(val entries: List<AiringScheduleEntry>, val hasNextPage: Boolean)
 
     companion object {
-        private const val API_URL = "https://graphql.anilist.co/"
-        private const val AIRING_SCHEDULE_QUERY =
-            "query AiringSchedule(\$weekStart:Int,\$weekEnd:Int,\$page:Int)" +
-                "{Page(page:\$page,perPage:50){pageInfo{hasNextPage}" +
+        private const val INITIAL_ALIASED_PAGES = 4
+        private const val ALIASED_PAGES_PER_REQUEST = 4
+        private const val AIRING_SCHEDULE_PAGE_FIELDS =
+            "pageInfo{hasNextPage}" +
                 "airingSchedules(airingAt_greater:\$weekStart,airingAt_lesser:\$weekEnd,sort:TIME)" +
-                "{id airingAt episode media{id title{userPreferred english romaji native}" +
-                "coverImage{extraLarge large medium}episodes status averageScore format isAdult genres}}}}"
-        private val RETRYABLE_HTTP_CODES = setOf(429, 500, 502, 503, 504, 520, 521, 522, 524)
-        private const val MAX_RETRIES = 5
-        private const val BASE_DELAY_MS = 1000L
-        private const val MAX_DELAY_MS = 20_000L
-        private const val INITIAL_PAGE_BATCH_SIZE = 4
-        private const val PAGE_BATCH_SIZE = 5
+                "{id airingAt episode media{id title{userPreferred english romaji native}synonyms " +
+                "coverImage{extraLarge large medium}episodes status averageScore format isAdult genres}}"
     }
 }
 
@@ -451,22 +378,6 @@ private fun SchedulePreferences.ScheduleSource.displayName(): String = when (thi
     SchedulePreferences.ScheduleSource.ANILIST -> "AniList"
     SchedulePreferences.ScheduleSource.LIVECHART -> "LiveChart"
 }
-
-@Serializable
-private data class ALScheduleResponse(
-    val data: ALScheduleData? = null,
-    val errors: List<ALGraphQLError>? = null,
-)
-
-@Serializable
-private data class ALGraphQLError(
-    val message: String? = null,
-)
-
-@Serializable
-private data class ALScheduleData(
-    @SerialName("Page") val page: ALPage? = null,
-)
 
 @Serializable
 private data class ALPage(
@@ -491,6 +402,7 @@ private data class ALAiringSchedule(
 private data class ALMedia(
     val id: Int,
     val title: ALTitle? = null,
+    val synonyms: List<String>? = null,
     val coverImage: ALCoverImage? = null,
     val episodes: Int? = null,
     val status: String? = null,

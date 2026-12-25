@@ -33,6 +33,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.AlertDialog
+import tachiyomi.presentation.core.icons.Discord
+import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -344,6 +348,7 @@ class MainActivity : BaseActivity() {
 
                     CheckForUpdates()
                     ShowOnboarding()
+                    ShowDiscordWelcomePrompt()
                 }
 
                 var showChangelog by remember { mutableStateOf(didMigration && !isDebugBuildType) }
@@ -447,6 +452,119 @@ class MainActivity : BaseActivity() {
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e)
             }
+        }
+    }
+
+
+    @Composable
+    private fun ShowDiscordWelcomePrompt() {
+        val navigator = LocalNavigator.currentOrThrow
+        val onboardingDone by preferences.shownOnboardingFlow().collectAsState()
+        val permanentlyDismissed by preferences.discordInvitePromptDismissed().collectAsState()
+        var sessionDismissed by remember { mutableStateOf(false) }
+        var showDialog by remember { mutableStateOf(false) }
+        var doNotShowAgain by remember { mutableStateOf(false) }
+        val inviteUrl = BuildConfig.DISCORD_INVITE_URL
+
+        LaunchedEffect(onboardingDone, permanentlyDismissed, sessionDismissed, navigator.lastItem) {
+            val canShow = inviteUrl.isNotBlank() &&
+                onboardingDone &&
+                !permanentlyDismissed &&
+                !sessionDismissed &&
+                navigator.lastItem !is OnboardingScreen
+            if (canShow) {
+                kotlinx.coroutines.delay(DISCORD_PROMPT_DELAY_MS)
+                showDialog = true
+            } else {
+                showDialog = false
+            }
+        }
+
+        if (showDialog) {
+            val context = LocalContext.current
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = {
+                    if (doNotShowAgain) {
+                        preferences.discordInvitePromptDismissed().set(true)
+                    }
+                    sessionDismissed = true
+                    showDialog = false
+                },
+                icon = {
+                    androidx.compose.foundation.layout.Box(
+                        modifier = androidx.compose.ui.Modifier
+                            .size(48.dp)
+                            .background(
+                                androidx.compose.ui.graphics.Color(0xFF5865F2).copy(alpha = 0.16f),
+                                androidx.compose.foundation.shape.CircleShape,
+                            ),
+                        contentAlignment = androidx.compose.ui.Alignment.Center,
+                    ) {
+                        androidx.compose.material3.Icon(
+                            imageVector = tachiyomi.presentation.core.icons.CustomIcons.Discord,
+                            contentDescription = null,
+                            tint = androidx.compose.ui.graphics.Color(0xFF5865F2),
+                            modifier = androidx.compose.ui.Modifier.size(26.dp),
+                        )
+                    }
+                },
+                title = {
+                    Text(
+                        text = "Join our Discord server",
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    )
+                },
+                text = {
+                    androidx.compose.foundation.layout.Column(
+                        verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = "Get live update alerts, report bugs, share recommendations, and chat with the Hikaru community. You can join anytime later from More → About.",
+                            style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
+                        )
+                        androidx.compose.foundation.layout.Row(
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            modifier = androidx.compose.ui.Modifier
+                                .fillMaxWidth()
+                                .clickable { doNotShowAgain = !doNotShowAgain },
+                        ) {
+                            androidx.compose.material3.Checkbox(
+                                checked = doNotShowAgain,
+                                onCheckedChange = { doNotShowAgain = it },
+                            )
+                            Text(
+                                text = "Do not show again",
+                                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            if (doNotShowAgain) {
+                                preferences.discordInvitePromptDismissed().set(true)
+                            }
+                            sessionDismissed = true
+                            showDialog = false
+                        },
+                    ) {
+                        Text("Maybe later")
+                    }
+                },
+                confirmButton = {
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            preferences.discordInvitePromptDismissed().set(true)
+                            sessionDismissed = true
+                            showDialog = false
+                            context.openInBrowser(inviteUrl)
+                        },
+                    ) {
+                        Text("Join Discord")
+                    }
+                },
+            )
         }
     }
 
@@ -609,6 +727,7 @@ class MainActivity : BaseActivity() {
     }
 
     companion object {
+        private const val DISCORD_PROMPT_DELAY_MS = 900L
         const val INTENT_ANIMESEARCH = "eu.kanade.tachiyomi.ANIMESEARCH"
         const val INTENT_SEARCH_QUERY = "query"
         const val INTENT_SEARCH_FILTER = "filter"

@@ -69,7 +69,7 @@ fun EpisodeBell(
 
     Box(
         modifier = modifier
-            .size(36.dp)
+            .size(44.dp)
             // Keyed on Unit + rememberUpdatedState so recompositions (e.g. the per-minute
             // countdown tick) don't restart the detector mid-press.
             .pointerInput(Unit) {
@@ -126,7 +126,7 @@ fun EpisodeBell(
             modifier = Modifier.size(18.dp),
         )
         if (animatedProgress > 0f) {
-            Canvas(modifier = Modifier.size(30.dp)) {
+            Canvas(modifier = Modifier.size(34.dp)) {
                 drawArc(
                     color = primary,
                     startAngle = -90f,

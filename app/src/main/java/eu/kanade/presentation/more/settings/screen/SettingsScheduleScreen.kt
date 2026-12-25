@@ -9,7 +9,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.presentation.more.settings.widget.SchedulePosterSizePreferenceWidget
 import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
@@ -18,12 +20,14 @@ import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import mihon.feature.airingschedule.AiringScheduleRepository
 import mihon.feature.airingschedule.ScheduleDataRefreshWorker
 import coil3.imageLoader
 import mihon.feature.airingschedule.SchedulePosterCacheManager
 import mihon.feature.airingschedule.SchedulePreferences
+import mihon.feature.airingschedule.notification.ScheduleDirectBootStore
 import mihon.feature.airingschedule.notification.ScheduleNotifications
 import tachiyomi.domain.library.model.PosterResolutionPreset
 import tachiyomi.i18n.MR
@@ -84,16 +88,50 @@ object SettingsScheduleScreen : SearchableSettings {
         val customUploadDelay by customUploadDelayPref.changes().collectAsState(
             initial = customUploadDelayPref.get(),
         )
+        val lastObservedDelay = remember { mutableStateOf(customUploadDelay) }
+        androidx.compose.runtime.LaunchedEffect(customUploadDelay) {
+            if (lastObservedDelay.value != customUploadDelay) {
+                lastObservedDelay.value = customUploadDelay
+                val updatedCount = withContext(Dispatchers.IO) {
+                    ScheduleNotifications.rearmAll(context)
+                }
+                if (updatedCount > 0) {
+                    context.toast("Updated $updatedCount schedule alarm(s) with new delay")
+                }
+            }
+        }
 
+        val powerManager = remember(context) {
+            context.getSystemService(android.os.PowerManager::class.java)
+        }
         var exactAlarmsAllowed by remember {
             mutableStateOf(ScheduleNotifications.canScheduleExactAlarms(context))
         }
+        var ignoringBatteryOpt by remember {
+            mutableStateOf(powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true)
+        }
         var isTestingSource by remember { mutableStateOf(false) }
+        var showTroubleshootDialog by remember { mutableStateOf(false) }
+        val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+        androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+            val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                    exactAlarmsAllowed = ScheduleNotifications.canScheduleExactAlarms(context)
+                    ignoringBatteryOpt = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
 
         // Ensure periodic background auto-refresh stays registered without resetting its timer.
         LaunchedEffect(Unit) {
             exactAlarmsAllowed = ScheduleNotifications.canScheduleExactAlarms(context)
+            ignoringBatteryOpt = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
             ScheduleDataRefreshWorker.ensureScheduled(context)
+            withContext(Dispatchers.IO) {
+                runCatching { ScheduleNotifications.syncDirectBootMirror(context) }
+            }
         }
 
         val titleLanguageOptions = mapOf(
@@ -211,10 +249,16 @@ object SettingsScheduleScreen : SearchableSettings {
                             schedulePreferences.lastActiveScheduleSource().set(newSource.name)
                             schedulePreferences.lastScheduleSourceStatus().set("Switched — refreshing…")
                             scope.launch(Dispatchers.IO) {
-                                ScheduleDataRefreshWorker.clearAllScheduleDataCaches(context)
+                                // Per-source caches stay isolated on disk (AniList vs LiveChart never overwrite each other).
                                 SchedulePosterCacheManager.shared(context).invalidateForSourceChange(
                                     newSource = newSource,
                                     imageLoader = context.imageLoader,
+                                )
+                                ScheduleDirectBootStore.syncPreferences(
+                                    context = context,
+                                    delayMinutes = schedulePreferences.customUploadDelayMinutes().get().trim().toLongOrNull() ?: 0L,
+                                    primarySource = newSource.name,
+                                    titleLanguage = schedulePreferences.titleLanguage().get().name,
                                 )
                                 ScheduleDataRefreshWorker.refreshNow(context)
                             }
@@ -287,16 +331,56 @@ object SettingsScheduleScreen : SearchableSettings {
                 title = "Notifications",
                 preferenceItems = persistentListOf(
                     Preference.PreferenceItem.InfoPreference(
-                        title = if (exactAlarmsAllowed) {
-                            "Exact alarm permission is granted — episode alerts will fire on time, even in the background."
-                        } else {
-                            "Exact alarm permission is not granted. On Android 13+, episode alerts may be delayed without it."
+                        title = when {
+                            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S ->
+                                "Exact alarms are granted automatically on this Android version."
+                            exactAlarmsAllowed ->
+                                "Exact alarm permission is granted — episode alerts will fire on time, even in the background."
+                            else ->
+                                "Exact alarm permission is not granted. On Android 12+, episode alerts may be delayed without it."
                         },
                     ),
                     Preference.PreferenceItem.TextPreference(
                         title = "Grant exact alarm permission",
-                        subtitle = if (exactAlarmsAllowed) "Already granted" else "Required for reliable on-time episode alerts",
+                        subtitle = when {
+                            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S -> "Granted automatically"
+                            exactAlarmsAllowed -> "Already granted — tap to manage in system settings"
+                            else -> "Required for reliable on-time episode alerts"
+                        },
+                        enabled = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S,
                         onClick = { ScheduleNotifications.requestExactAlarmPermission(context) },
+                    ),
+                    Preference.PreferenceItem.TextPreference(
+                        title = "Unrestricted battery usage",
+                        subtitle = if (ignoringBatteryOpt) {
+                            "Enabled — tap to open this app's battery settings"
+                        } else {
+                            "Tap to open this app's battery settings and allow unrestricted usage"
+                        },
+                        onClick = {
+                            openAppBatterySettings(context)
+                        },
+                    ),
+                    Preference.PreferenceItem.TextPreference(
+                        title = "Troubleshoot",
+                        subtitle = "Checklist if scheduled notifications are delayed, missed, or cleared",
+                        onClick = {
+                            showTroubleshootDialog = true
+                        },
+                    ),
+                    Preference.PreferenceItem.CustomPreference(
+                        title = "",
+                        content = {
+                            if (showTroubleshootDialog) {
+                                ScheduleTroubleshootDialog(
+                                    onDismiss = { showTroubleshootDialog = false },
+                                    onOpenAppSettings = {
+                                        showTroubleshootDialog = false
+                                        openAppBatterySettings(context)
+                                    },
+                                )
+                            }
+                        },
                     ),
                 ),
             ),
@@ -308,6 +392,15 @@ object SettingsScheduleScreen : SearchableSettings {
                         title = "Preferred title language",
                         subtitle = "%s",
                         entries = titleLanguageOptions,
+                        onValueChanged = { newLang ->
+                            ScheduleDirectBootStore.syncPreferences(
+                                context = context,
+                                delayMinutes = schedulePreferences.customUploadDelayMinutes().get().trim().toLongOrNull() ?: 0L,
+                                primarySource = schedulePreferences.primarySource().get().name,
+                                titleLanguage = newLang.name,
+                            )
+                            true
+                        },
                     ),
                     Preference.PreferenceItem.SwitchPreference(
                         pref = schedulePreferences.showAdultContent(),
@@ -349,6 +442,94 @@ object SettingsScheduleScreen : SearchableSettings {
                     ),
                 ),
             ),
+        )
+    }
+
+    private fun openAppBatterySettings(context: android.content.Context) {
+        val pkgUri = android.net.Uri.parse("package:${context.packageName}")
+        val candidates = listOf(
+            android.content.Intent("android.settings.APP_BATTERY_USAGE").apply {
+                data = pkgUri
+            },
+            android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = pkgUri
+            },
+            android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            android.content.Intent(android.provider.Settings.ACTION_SETTINGS),
+        )
+        val pm = context.packageManager
+        val launched = candidates.any { intent ->
+            val resolvable = runCatching {
+                pm.queryIntentActivities(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY).isNotEmpty()
+            }.getOrDefault(false)
+            if (!resolvable) return@any false
+            runCatching {
+                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+        }
+        if (!launched) {
+            context.toast("Open system Settings → Apps → Hikaru → Battery")
+        }
+    }
+
+    @Composable
+    private fun ScheduleTroubleshootDialog(
+        onDismiss: () -> Unit,
+        onOpenAppSettings: () -> Unit,
+    ) {
+        val tips = remember {
+            listOf(
+                "Don't force stop the app" to "Force stopping cancels scheduled alarms and pauses automatic recovery until you open the app again.",
+                "Turn on Autostart / background launch" to "If your system includes an Autostart or background-launch toggle, keep it enabled so alarms are restored automatically after a restart.",
+                "Allow Unrestricted battery usage" to "Open this app's battery settings and choose Unrestricted or Not optimized so overnight sleep mode doesn't pause scheduled alerts.",
+                "Check for extra OS restrictions" to "Some devices add another layer of background, deep-sleep, or app-standby limits. Make sure this app isn't paused, restricted, or put to sleep.",
+                "Keep Exact alarm permission allowed" to "Without exact alarm permission, notifications may be delayed instead of firing at the scheduled time.",
+                "Check notifications and Do Not Disturb" to "Confirm app notifications and the Airing Schedule channel are enabled, and allow reminders through Do Not Disturb if needed.",
+                "Avoid clearing app data" to "Clearing app data removes saved alarm subscriptions and reboot recovery backups.",
+            )
+        }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = onDismiss,
+            title = {
+                androidx.compose.material3.Text(text = "Schedule troubleshooting")
+            },
+            text = {
+                androidx.compose.foundation.layout.Column(
+                    modifier = androidx.compose.ui.Modifier.verticalScroll(
+                        androidx.compose.foundation.rememberScrollState(),
+                    ),
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
+                ) {
+                    tips.forEach { (heading, detail) ->
+                        androidx.compose.foundation.layout.Column(
+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(2.dp),
+                        ) {
+                            androidx.compose.material3.Text(
+                                text = heading,
+                                style = androidx.compose.material3.MaterialTheme.typography.titleSmall,
+                                color = androidx.compose.material3.MaterialTheme.colorScheme.onSurface,
+                            )
+                            androidx.compose.material3.Text(
+                                text = detail,
+                                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = onOpenAppSettings) {
+                    androidx.compose.material3.Text("Open app settings")
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = onDismiss) {
+                    androidx.compose.material3.Text("Close")
+                }
+            },
         )
     }
 

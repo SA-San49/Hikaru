@@ -18,6 +18,8 @@ import eu.kanade.tachiyomi.data.comments.model.CommentumRole
 import eu.kanade.tachiyomi.data.comments.model.CommentumRoleState
 import eu.kanade.tachiyomi.data.comments.model.ResolvedCommentMedia
 import eu.kanade.tachiyomi.data.comments.model.VoteResult
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,9 +44,12 @@ class CommentsRepository(
 
     private val roleMutex = Mutex()
     private var lastVerifiedAtMs: Long = 0L
+    private var cachedStaffMembers: List<CommentStaffMember> = emptyList()
+    private var cachedStaffAtMs: Long = 0L
 
     private val _deletedAnnouncementIds = MutableStateFlow<Set<Long>>(emptySet())
     private val _announcementSyncVersion = MutableStateFlow(0L)
+    val announcementSyncVersion: StateFlow<Long> = _announcementSyncVersion.asStateFlow()
 
     fun currentDeletedAnnouncementIds(): Set<Long> = _deletedAnnouncementIds.value
 
@@ -60,7 +65,13 @@ class CommentsRepository(
     }
 
     val currentIdentity: CommentumIdentity?
-        get() = (_roleState.value as? CommentumRoleState.Verified)?.identity
+        get() {
+            val session = authProvider.activeSession() ?: return null
+            val verified = (_roleState.value as? CommentumRoleState.Verified)?.identity ?: return null
+            return verified.takeIf {
+                it.sessionFingerprint.isNotBlank() && it.sessionFingerprint == session.fingerprint
+            }
+        }
 
     val currentRole: CommentumRole
         get() = currentIdentity?.role ?: CommentumRole.USER
@@ -97,8 +108,33 @@ class CommentsRepository(
         val existing = (_roleState.value as? CommentumRoleState.Verified)?.identity
         val sameAccount = existing != null && existing.sessionFingerprint == session.fingerprint
         val now = System.currentTimeMillis()
-        if (!force && sameAccount && now - lastVerifiedAtMs < ROLE_FRESH_WINDOW_MS) {
-            return@withLock CommentumRoleState.Verified(existing!!)
+        if (!force && sameAccount && !existing?.avatarUrl.isNullOrBlank() && now - lastVerifiedAtMs < ROLE_FRESH_WINDOW_MS) {
+            // Still check lightweight live AniList viewer profile once per minute so avatar/name
+            // changes on AniList appear immediately in the composer and across comments.
+            val cachedViewer = AniListProfileCache.getFreshViewer(existing!!.userId)
+            if (cachedViewer != null) {
+                val refreshed = existing.copy(
+                    username = cachedViewer.name.ifBlank { existing.username },
+                    avatarUrl = cachedViewer.avatarUrl ?: existing.avatarUrl,
+                )
+                if (refreshed != existing) {
+                    _roleState.value = CommentumRoleState.Verified(refreshed)
+                }
+                return@withLock CommentumRoleState.Verified(refreshed)
+            }
+            val liveViewer = runCatching { api.fetchViewerAniListProfile(session.accessToken) }.getOrNull()
+            if (liveViewer != null) {
+                AniListProfileCache.putViewer(liveViewer)
+                val updated = existing.copy(
+                    userId = liveViewer.userId.ifBlank { existing.userId },
+                    username = liveViewer.name.ifBlank { existing.username },
+                    avatarUrl = liveViewer.avatarUrl ?: existing.avatarUrl,
+                )
+                val verified = CommentumRoleState.Verified(updated)
+                _roleState.value = verified
+                return@withLock verified
+            }
+            return@withLock CommentumRoleState.Verified(existing)
         }
         if (!sameAccount) {
             // Immediately drop stale role from any previous account before hitting network.
@@ -106,21 +142,23 @@ class CommentsRepository(
         }
         val knownAvatar = existing?.takeIf { sameAccount }?.avatarUrl
         return@withLock runCatching {
-            val baseIdentity = executeWithAuthRecovery(session) { api.getRole(session) }
-            val needsAvatarLookup = baseIdentity.avatarUrl.isNullOrBlank() && knownAvatar.isNullOrBlank()
-            val enriched = if (needsAvatarLookup) {
-                val profile = runCatching { api.getProfile(session, baseIdentity) }.getOrNull()
-                if (profile != null) {
-                    baseIdentity.copy(
-                        avatarUrl = profile.avatarUrl ?: baseIdentity.avatarUrl,
-                        username = profile.username.takeIf { it.isNotBlank() } ?: baseIdentity.username,
-                    )
-                } else {
-                    baseIdentity
+            val (baseIdentity, liveViewer) = coroutineScope {
+                val roleDeferred = async { executeWithAuthRecovery(session) { api.getRole(session) } }
+                val viewerDeferred = async {
+                    runCatching { api.fetchViewerAniListProfile(session.accessToken) }.getOrNull()
                 }
-            } else {
-                baseIdentity.copy(avatarUrl = baseIdentity.avatarUrl ?: knownAvatar)
+                roleDeferred.await() to viewerDeferred.await()
             }
+            if (liveViewer != null) {
+                AniListProfileCache.putViewer(liveViewer)
+            }
+            val enriched = baseIdentity.copy(
+                userId = liveViewer?.userId?.takeIf { it.isNotBlank() } ?: baseIdentity.userId,
+                username = liveViewer?.name?.takeIf { it.isNotBlank() } ?: baseIdentity.username,
+                avatarUrl = liveViewer?.avatarUrl?.takeIf { it.isNotBlank() }
+                    ?: baseIdentity.avatarUrl?.takeIf { it.isNotBlank() }
+                    ?: knownAvatar,
+            )
             lastVerifiedAtMs = System.currentTimeMillis()
             val verified = CommentumRoleState.Verified(enriched)
             _roleState.value = verified
@@ -147,7 +185,7 @@ class CommentsRepository(
         sort: CommentSort = CommentSort.NEWEST,
     ): CommentsPage {
         val provider = activeOAuthSession()?.provider ?: CommentumProvider.ANILIST
-        return api.getMediaComments(
+        val pageResult = api.getMediaComments(
             mediaId = mediaId,
             clientType = provider.apiValue,
             page = page,
@@ -155,6 +193,12 @@ class CommentsRepository(
             sort = sort,
             currentIdentity = currentIdentity,
         )
+        val liveComments = AniListProfileCache.resolveAndApply(
+            comments = pageResult.comments,
+            viewerIdentity = currentIdentity,
+            fetchBatch = api::fetchAniListProfilesBatch,
+        )
+        return pageResult.copy(comments = liveComments)
     }
 
     suspend fun createComment(
@@ -179,8 +223,14 @@ class CommentsRepository(
         }
 
     suspend fun deleteComment(commentId: Long, asModerator: Boolean = false) =
-        withVerifiedSession { session, _ ->
-            api.deleteComment(session, commentId, asModerator = asModerator)
+        if (asModerator) {
+            withStaffSession { session, _ ->
+                api.deleteComment(session, commentId, asModerator = true)
+            }
+        } else {
+            withVerifiedSession { session, _ ->
+                api.deleteComment(session, commentId, asModerator = false)
+            }
         }
 
     suspend fun voteComment(commentId: Long, voteType: Int): VoteResult =
@@ -211,12 +261,13 @@ class CommentsRepository(
             api.getPublishedAnnouncements(session = null)
         }
         val deleted = _deletedAnnouncementIds.value
-        return if (deleted.isEmpty()) list else list.filterNot { it.id in deleted }
+        val visible = if (deleted.isEmpty()) list else list.filterNot { it.id in deleted }
+        return enrichAnnouncementStaffRoles(visible, allowNetworkFetch = session != null)
     }
 
     suspend fun getPublicAnnouncementDetail(announcementId: Long): CommentAnnouncement? {
         val session = authProvider.activeSession()
-        return if (session != null) {
+        val detail = if (session != null) {
             try {
                 api.getPublicAnnouncementDetail(session, announcementId)
             } catch (_: CommentumUnauthorizedException) {
@@ -227,6 +278,7 @@ class CommentsRepository(
         } else {
             api.getPublicAnnouncementDetail(session = null, announcementId = announcementId)
         }
+        return detail?.let { enrichSingleAnnouncementStaffRole(it, allowNetworkFetch = session != null) }
     }
 
     suspend fun markAnnouncementViewed(announcementId: Long) {
@@ -383,10 +435,11 @@ class CommentsRepository(
                 emptySet()
             }
 
-            all.map { item ->
+            val resolved = all.map { item ->
                 val exactStatus = resolveAnnouncementStatus(item, pubIds, draftIds)
                 item.copy(status = exactStatus)
             }
+            enrichAnnouncementStaffRoles(resolved, allowNetworkFetch = true)
         }
 
     private fun resolveAnnouncementStatus(
@@ -403,7 +456,10 @@ class CommentsRepository(
     }
 
     suspend fun getAnnouncementDetail(announcementId: Long): CommentAnnouncement? =
-        withStaffSession { session, _ -> api.getAnnouncementDetail(session, announcementId) }
+        withStaffSession { session, _ ->
+            api.getAnnouncementDetail(session, announcementId)
+                ?.let { enrichSingleAnnouncementStaffRole(it, allowNetworkFetch = true) }
+        }
 
     suspend fun createAnnouncement(draft: AnnouncementDraftPayload): CommentAnnouncement? =
         withStaffSession { session, _ ->
@@ -447,7 +503,88 @@ class CommentsRepository(
         withStaffSession { session, _ -> api.getAnnouncementAnalytics(session, announcementId) }
 
     suspend fun listStaff(): List<CommentStaffMember> =
-        withStaffSession { session, _ -> api.listStaff(session) }
+        withStaffSession { session, _ ->
+            api.listStaff(session).also { members ->
+                cachedStaffMembers = members
+                cachedStaffAtMs = System.currentTimeMillis()
+            }
+        }
+
+    private suspend fun getCachedOrFetchStaff(allowNetworkFetch: Boolean): List<CommentStaffMember> {
+        val now = System.currentTimeMillis()
+        if (cachedStaffMembers.isNotEmpty() && now - cachedStaffAtMs < STAFF_CACHE_TTL_MS) {
+            return cachedStaffMembers
+        }
+        val canFetchStaff = allowNetworkFetch && currentRole.canAccessStaffPanel
+        if (!canFetchStaff) return cachedStaffMembers
+        val session = authProvider.activeSession() ?: return cachedStaffMembers
+        return runCatching { api.listStaff(session) }.getOrNull()?.also { fetched ->
+            cachedStaffMembers = fetched
+            cachedStaffAtMs = now
+        } ?: cachedStaffMembers
+    }
+
+    private suspend fun enrichAnnouncementStaffRoles(
+        announcements: List<CommentAnnouncement>,
+        allowNetworkFetch: Boolean,
+    ): List<CommentAnnouncement> {
+        if (announcements.isEmpty()) return announcements
+        val staff = if (announcements.any { it.authorRole == null }) {
+            getCachedOrFetchStaff(allowNetworkFetch)
+        } else {
+            cachedStaffMembers
+        }
+        val identity = currentIdentity
+        return announcements.map { item ->
+            if (item.authorRole != null) {
+                item
+            } else {
+                val matched = resolveAuthorStaffRole(item, staff, identity)
+                if (matched != null) item.copy(authorRole = matched) else item
+            }
+        }
+    }
+
+    private suspend fun enrichSingleAnnouncementStaffRole(
+        announcement: CommentAnnouncement,
+        allowNetworkFetch: Boolean,
+    ): CommentAnnouncement {
+        if (announcement.authorRole != null) return announcement
+        val staff = getCachedOrFetchStaff(allowNetworkFetch)
+        val matched = resolveAuthorStaffRole(announcement, staff, currentIdentity)
+        return if (matched != null) announcement.copy(authorRole = matched) else announcement
+    }
+
+    private fun resolveAuthorStaffRole(
+        announcement: CommentAnnouncement,
+        staffMembers: List<CommentStaffMember>,
+        identity: CommentumIdentity?,
+    ): CommentumRole? {
+        val authorId = announcement.authorId?.trim()?.takeIf { it.isNotEmpty() }
+        val authorName = announcement.authorName.trim().lowercase()
+
+        if (identity != null && identity.isStaff) {
+            val idMatch = authorId != null &&
+                (authorId == identity.userId || authorId == identity.qualifiedId)
+            val nameMatch = authorName.isNotEmpty() && authorName == identity.username.trim().lowercase()
+            if (idMatch || nameMatch) return identity.role
+        }
+
+        val staffMatch = staffMembers.firstOrNull { member ->
+            val byId = authorId != null && (
+                authorId == member.id.toString() ||
+                    authorId == member.linkedUserId ||
+                    authorId == "${member.linkedClientType}:${member.linkedUserId}"
+                )
+            val byName = authorName.isNotEmpty() && (
+                authorName == member.username.trim().lowercase() ||
+                    authorName == member.displayName.trim().lowercase() ||
+                    authorName == member.linkedUsername?.trim()?.lowercase()
+                )
+            byId || byName
+        }
+        return staffMatch?.role?.takeIf { it.isStaff }
+    }
 
     suspend fun createStaff(payload: StaffCreatePayload): CommentStaffMember? =
         withStaffSession { session, _ -> api.createStaff(session, payload) }
@@ -526,3 +663,5 @@ class CommentsRepository(
         private const val AUTH_RETRY_BASE_DELAY_MS = 650L
     }
 }
+
+private const val STAFF_CACHE_TTL_MS = 10L * 60L * 1000L

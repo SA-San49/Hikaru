@@ -4,6 +4,7 @@ import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.preference.getEnum
 import tachiyomi.domain.library.model.PosterResolutionPreset
 
+@Suppress("TooManyFunctions")
 class SchedulePreferences(
     private val preferenceStore: PreferenceStore,
 ) {
@@ -94,7 +95,7 @@ class SchedulePreferences(
 
     fun scheduleAutoRefreshEnabled() = preferenceStore.getBoolean(
         "schedule_auto_refresh_enabled",
-        false,
+        true,
     )
 
     fun scheduleAutoRefreshFrequency() = preferenceStore.getEnum(
@@ -140,6 +141,24 @@ class SchedulePreferences(
     fun pendingScheduleAlarms() = preferenceStore.getString(
         "schedule_pending_alarms_v2",
         "{}",
+    )
+
+    /**
+     * JSON map of "mediaId" -> title metadata + optional resolved AniList id so single-tap
+     * and long-press bells survive switching primary source between AniList and LiveChart.
+     */
+    fun notifySubscriptionsMeta() = preferenceStore.getString(
+        "schedule_notify_subscriptions_meta_v1",
+        "{}",
+    )
+
+    /**
+     * Tracks "mediaId:episode" keys that already posted a schedule alert so redundant
+     * AlarmManager / WorkManager / overdue-recovery triggers never double-post.
+     */
+    fun deliveredScheduleAlarmKeys() = preferenceStore.getStringSet(
+        "schedule_delivered_alarm_keys_v1",
+        emptySet(),
     )
 
     /**

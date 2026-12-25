@@ -1098,7 +1098,10 @@ class CommentsSessionController(
                             threads = if (step == CommentAuthStep.BANNED) {
                                 persistentListOf()
                             } else {
-                                CommentThreadMutations.reconcileIdentityVotes(st.threads, identity)
+                                AniListProfileCache.applyToThreads(
+                                    CommentThreadMutations.reconcileIdentityVotes(st.threads, identity),
+                                    identity,
+                                )
                             },
                         )
                     }
@@ -1161,7 +1164,11 @@ class CommentsSessionController(
                     _state.update { st ->
                         val previousById = st.announcements.associateBy { it.id }
                         val sorted = list
-                            .filter { it.status.equals("published", ignoreCase = true) && it.id !in deletedIds }
+                            .filter {
+                                it.status.equals("published", ignoreCase = true) &&
+                                    !it.appOnly &&
+                                    it.id !in deletedIds
+                            }
                             .map { fresh ->
                                 val prev = previousById[fresh.id]
                                 if (prev != null) {

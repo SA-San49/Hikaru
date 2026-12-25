@@ -505,8 +505,9 @@ class Downloader(
                 if (!sandboxRoot.exists()) return@launchIO
                 
                 // Map the valid, active download directory names
-                val expectedDirs = activeDownloads.map { 
-                    provider.getEpisodeDirName(it.episode.name, it.episode.scanlator) 
+                val allTracked = (activeDownloads + queueState.value).distinctBy { it.episode.id }
+                val expectedDirs = allTracked.map {
+                    provider.getEpisodeDirName(it.episode.name, it.episode.scanlator)
                 }.toSet()
 
                 // Sweep the sandbox directory
@@ -563,7 +564,7 @@ class Downloader(
         val tmpEpisodeDirname = episodeDirname + TMP_DIR_SUFFIX
         var destDir = animeDir.findFile(tmpEpisodeDirname)
         if (destDir == null) {
-            destDir = animeDir.createDirectory(tmpEpisodeDirname)!!
+            destDir = animeDir.createDirectory(tmpEpisodeDirname) ?: throw IOException("Could not create temporary download folder. Check storage permissions.")
         }
 
         val videoFilename = DiskUtil.buildValidFilename(download.episode.name)
@@ -725,7 +726,7 @@ class Downloader(
         val tmpFilename = filename + TMP_DIR_SUFFIX
         var destDir = publicDir.findFile(tmpFilename)
         if (destDir == null) {
-            destDir = publicDir.createDirectory(tmpFilename)!!
+            destDir = publicDir.createDirectory(tmpFilename) ?: throw IOException("Could not create output download folder. Check storage permissions.")
         }
 
         // Check if the file is already in the destination (e.g. direct merge)
@@ -748,11 +749,11 @@ class Downloader(
                     logcat(LogPriority.INFO) { "Finalize: Instant rename success: ${localSource.name} -> ${localDestFile.name}" }
                 } else {
                     // Fallback to byte copy if rename fails
-                    copyUniFile(videoFile, destDir.createFile(finalName)!!, download)
+                    copyUniFile(videoFile, destDir.createFile(finalName) ?: throw IOException("Could not create output file in storage folder"), download)
                 }
             } else {
                 // SAF Path: Direct byte-by-byte copy
-                copyUniFile(videoFile, destDir.createFile(finalName)!!, download)
+                copyUniFile(videoFile, destDir.createFile(finalName) ?: throw IOException("Could not create output file in storage folder"), download)
             }
         }
 
@@ -858,11 +859,11 @@ class Downloader(
 
     private suspend fun probeRangeSupport(
         client: okhttp3.OkHttpClient,
-        video: Video,
+        url: String,
         headers: Headers,
     ): RangeProbe {
         val request = Request.Builder()
-            .url(video.videoUrl)
+            .url(url)
             .headers(headers)
             .header("Range", "bytes=0-0")
             .build()
@@ -934,7 +935,7 @@ class Downloader(
         var rangeProbe = RangeProbe(supported = false, totalSize = -1L)
         if (size <= 0L || requestedThreads > 1) {
             try {
-                rangeProbe = probeRangeSupport(client, video, headers)
+                rangeProbe = probeRangeSupport(client, downloadUrl, headers)
                 if (rangeProbe.totalSize > 0L) size = rangeProbe.totalSize
             } catch (e: CancellationException) {
                 throw e
@@ -1066,6 +1067,10 @@ class Downloader(
             val coroutineContext = currentCoroutineContext()
 
             executeCancellable(client, requestBuilder.build()) { response ->
+                if (response.code == 416 && start > 0L) {
+                    finalFile.delete()
+                    throw IOException("Range mismatch (HTTP 416); restarting download from byte 0")
+                }
                 if (!response.isSuccessful) throw IOException("Unexpected response code ${response.code}")
                 val responseRange = parseContentRange(response.header("Content-Range"))
                 if (response.code == 206) {
@@ -1172,7 +1177,12 @@ class Downloader(
 
             val isMaster = lines.any { it.startsWith("#EXT-X-STREAM-INF") }
             if (isMaster) {
-                val subUrl = lines.firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                val streamInfIdx = lines.indexOfFirst { it.startsWith("#EXT-X-STREAM-INF") }
+                val subUrl = (if (streamInfIdx >= 0) {
+                    lines.drop(streamInfIdx + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+                } else {
+                    null
+                }) ?: lines.firstOrNull { it.isNotBlank() && !it.startsWith("#") }
                     ?: throw IOException("No variant playlist found in master playlist")
 
                 playlistUrl = resolveHlsUrl(playlistUrl, subUrl)
@@ -1184,6 +1194,7 @@ class Downloader(
 
         val segments = mutableListOf<String>()
         var encryptionKeyUrl: String? = null
+        var encryptionIvHex: String? = null
         var mediaSequence = 0
 
         // Extract correct Media Sequence and AES Key
@@ -1194,6 +1205,7 @@ class Downloader(
                 val match = Regex("URI=\"([^\"]+)\"").find(line)
                 encryptionKeyUrl = match?.groupValues?.get(1)
                 encryptionKeyUrl = encryptionKeyUrl?.let { resolveHlsUrl(playlistUrl, it) }
+                encryptionIvHex = Regex("IV=0[xX]([0-9a-fA-F]+)").find(line)?.groupValues?.get(1)
             } else if (!line.startsWith("#") && line.isNotBlank()) {
                 segments.add(resolveHlsUrl(playlistUrl, line))
             }
@@ -1268,8 +1280,13 @@ class Downloader(
 
                                 // Each worker owns its Cipher instance, so decryption remains thread-safe.
                                 workerCipher?.let { cipher ->
-                                    val sequenceNumber = mediaSequence + segIdx
-                                    val ivBytes = java.nio.ByteBuffer.allocate(16).putLong(8, sequenceNumber.toLong()).array()
+                                    val ivBytes = if (!encryptionIvHex.isNullOrBlank()) {
+                                        val padded = encryptionIvHex!!.padStart(32, '0').takeLast(32)
+                                        ByteArray(16) { i -> padded.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+                                    } else {
+                                        val sequenceNumber = mediaSequence + segIdx
+                                        java.nio.ByteBuffer.allocate(16).putLong(8, sequenceNumber.toLong()).array()
+                                    }
                                     cipher.init(
                                         javax.crypto.Cipher.DECRYPT_MODE,
                                         secretKey,

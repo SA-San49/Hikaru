@@ -23,6 +23,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.CacheControl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -84,6 +86,7 @@ data class AnnouncementDraftPayload(
     val priority: Int = 0,
     val pinned: Boolean = false,
     val featured: Boolean = false,
+    val appOnly: Boolean = false,
     val publishImmediately: Boolean = false,
 )
 
@@ -735,6 +738,11 @@ class CommentumApi(
         CommentumApiParser.parseAnnouncementEnvelope(body, json)
     }
 
+    private fun encodeShortDescription(raw: String, appOnly: Boolean): String {
+        val cleaned = raw.replace(APP_ONLY_MARKER, "").trim()
+        return if (appOnly) "$cleaned$APP_ONLY_MARKER" else cleaned
+    }
+
     suspend fun createAnnouncement(
         session: CommentumOAuthSession,
         draft: AnnouncementDraftPayload,
@@ -743,12 +751,15 @@ class CommentumApi(
             mapOf(
                 "app_id" to JsonPrimitive(HIKARU_APP_ID),
                 "title" to JsonPrimitive(draft.title.trim()),
-                "short_description" to JsonPrimitive(draft.shortDescription.trim()),
-                "full_content" to JsonPrimitive(draft.fullContent.trim()),
+                "short_description" to JsonPrimitive(encodeShortDescription(draft.shortDescription, draft.appOnly)),
+                "full_content" to JsonPrimitive(draft.fullContent.replace(APP_ONLY_MARKER, "").trim()),
                 "category" to JsonPrimitive(draft.category),
                 "priority" to JsonPrimitive(draft.priority),
                 "pinned" to JsonPrimitive(draft.pinned),
                 "featured" to JsonPrimitive(draft.featured),
+                "app_only" to JsonPrimitive(draft.appOnly),
+                "placement" to JsonPrimitive(if (draft.appOnly) "app" else "all"),
+                "scope" to JsonPrimitive(if (draft.appOnly) "app" else "all"),
                 "publish" to JsonPrimitive(draft.publishImmediately),
             ),
         )
@@ -764,12 +775,15 @@ class CommentumApi(
         val payload = JsonObject(
             mapOf(
                 "title" to JsonPrimitive(draft.title.trim()),
-                "short_description" to JsonPrimitive(draft.shortDescription.trim()),
-                "full_content" to JsonPrimitive(draft.fullContent.trim()),
+                "short_description" to JsonPrimitive(encodeShortDescription(draft.shortDescription, draft.appOnly)),
+                "full_content" to JsonPrimitive(draft.fullContent.replace(APP_ONLY_MARKER, "").trim()),
                 "category" to JsonPrimitive(draft.category),
                 "priority" to JsonPrimitive(draft.priority),
                 "pinned" to JsonPrimitive(draft.pinned),
                 "featured" to JsonPrimitive(draft.featured),
+                "app_only" to JsonPrimitive(draft.appOnly),
+                "placement" to JsonPrimitive(if (draft.appOnly) "app" else "all"),
+                "scope" to JsonPrimitive(if (draft.appOnly) "app" else "all"),
             ),
         )
         val body = sendAnnouncementJson("PATCH", "$baseUrl/announcements/$announcementId", session, payload)
@@ -925,6 +939,75 @@ class CommentumApi(
         }.getOrDefault(DirectAnilistTokenStatus.INDETERMINATE)
     }
 
+    suspend fun fetchViewerAniListProfile(accessToken: String): LiveAniListProfile? = withIOContext {
+        if (accessToken.isBlank()) return@withIOContext null
+        val payload = JsonObject(
+            mapOf("query" to JsonPrimitive("query { Viewer { id name avatar { large medium } } }")),
+        )
+        val request = Request.Builder()
+            .url(ANILIST_GRAPHQL_URL)
+            .noCache()
+            .header("Authorization", "Bearer $accessToken")
+            .header("Accept", "application/json")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        runCatching {
+            client.newCall(request).await().use { response ->
+                if (response.code == CommentumApiException.HTTP_TOO_MANY_REQUESTS) {
+                    AniListProfileCache.noteRateLimited(response.header("Retry-After")?.toLongOrNull())
+                    return@use null
+                }
+                if (!response.isSuccessful) return@use null
+                val body = response.body.string()
+                val viewer = (json.parseToJsonElement(body) as? JsonObject)
+                    ?.get("data") as? JsonObject
+                val userObj = viewer?.get("Viewer") as? JsonObject ?: return@use null
+                val id = userObj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@use null
+                val name = userObj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val avatarObj = userObj["avatar"] as? JsonObject
+                val avatarUrl = avatarObj?.get("large")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: avatarObj?.get("medium")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                LiveAniListProfile(userId = id, name = name, avatarUrl = avatarUrl)
+            }
+        }.getOrNull()
+    }
+
+    suspend fun fetchAniListProfilesBatch(userIds: List<String>): List<LiveAniListProfile> = withIOContext {
+        val validIds = userIds.mapNotNull { it.trim().toLongOrNull()?.takeIf { n -> n > 0L } }.distinct()
+        if (validIds.isEmpty()) return@withIOContext emptyList()
+        val fields = validIds.joinToString(" ") { id ->
+            "u$id: User(id: $id) { id name avatar { large medium } }"
+        }
+        val payload = JsonObject(mapOf("query" to JsonPrimitive("query { $fields }")))
+        val request = Request.Builder()
+            .url(ANILIST_GRAPHQL_URL)
+            .noCache()
+            .header("Accept", "application/json")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        runCatching {
+            client.newCall(request).await().use { response ->
+                if (response.code == CommentumApiException.HTTP_TOO_MANY_REQUESTS) {
+                    AniListProfileCache.noteRateLimited(response.header("Retry-After")?.toLongOrNull())
+                    return@use emptyList()
+                }
+                if (!response.isSuccessful) return@use emptyList()
+                val body = response.body.string()
+                val dataObj = (json.parseToJsonElement(body) as? JsonObject)
+                    ?.get("data") as? JsonObject ?: return@use emptyList()
+                validIds.mapNotNull { id ->
+                    val userObj = dataObj["u$id"] as? JsonObject ?: return@mapNotNull null
+                    val resolvedId = userObj["id"]?.jsonPrimitive?.contentOrNull ?: id.toString()
+                    val name = userObj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val avatarObj = userObj["avatar"] as? JsonObject
+                    val avatarUrl = avatarObj?.get("large")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                        ?: avatarObj?.get("medium")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    LiveAniListProfile(userId = resolvedId, name = name, avatarUrl = avatarUrl)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     private fun Request.Builder.noCache(): Request.Builder = this
         .cacheControl(CacheControl.FORCE_NETWORK)
         .header("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -995,6 +1078,7 @@ class CommentumApi(
     companion object {
         const val DEFAULT_BASE_URL = "https://zlozrvndksllbijznuho.supabase.co/functions/v1"
         const val HIKARU_APP_ID = "hikaru"
+        const val APP_ONLY_MARKER = "\u200B\u2060\u200B"
         private const val ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
         private const val HTTP_OK = 200
         private const val HTTP_BAD_REQUEST = 400

@@ -8,7 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
+import android.os.UserManager
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import android.webkit.WebView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -47,6 +51,8 @@ import eu.kanade.tachiyomi.crash.CrashActivity
 import eu.kanade.tachiyomi.crash.GlobalExceptionHandler
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterFetcher
 import eu.kanade.tachiyomi.data.coil.AdaptivePosterKeyer
+import mihon.feature.announcements.AnnouncementImageFetcher
+import mihon.feature.announcements.AnnouncementImageKeyer
 import mihon.feature.airingschedule.SchedulePosterCacheManager
 import eu.kanade.tachiyomi.data.coil.PosterResampleExecutor
 import eu.kanade.tachiyomi.data.coil.AnimeCoverFetcher
@@ -88,7 +94,6 @@ import logcat.LogcatLogger
 import mihon.core.migration.Migrator
 import mihon.core.migration.migrations.migrations
 import mihon.telemetry.TelemetryConfig
-import org.conscrypt.Conscrypt
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
@@ -106,24 +111,104 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import java.io.File
-import java.security.Security
 import java.text.SimpleDateFormat
 import java.util.Locale
 import okio.Path.Companion.toPath
 
 class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factory {
 
+    companion object {
+        private val workManagerLock = Any()
+
+        fun ensureWorkManagerInitialized(context: Context) {
+            synchronized(workManagerLock) {
+                if (!WorkManager.isInitialized()) {
+                    runCatching {
+                        WorkManager.initialize(context.applicationContext, Configuration.Builder().build())
+                    }
+                }
+            }
+        }
+    }
+
     private val basePreferences: BasePreferences by injectLazy()
     private val privacyPreferences: PrivacyPreferences by injectLazy()
     private val networkPreferences: NetworkPreferences by injectLazy()
 
     private val disableIncognitoReceiver = DisableIncognitoReceiver()
+    private val initLock = Any()
+    @Volatile
+    private var fullInitialized = false
+    private var unlockReceiver: BroadcastReceiver? = null
 
     @SuppressLint("LaunchActivityFromNotification")
     override fun onCreate() {
         registerActivityLifecycleCallbacks(eu.kanade.tachiyomi.network.interceptor.ActivityTracker)
 
         super<Application>.onCreate()
+        // Direct Boot guard: when Android delivers LOCKED_BOOT_COMPLETED before the user enters
+        // their PIN, Credential-Encrypted (CE) storage (SharedPreferences, SQLite, Injekt prefs)
+        // is locked and throws IllegalStateException. Defer full app init until USER_UNLOCKED so
+        // ScheduleBootReceiver can safely re-arm AlarmManager alarms from Device-Encrypted storage.
+        val userManager = getSystemService(UserManager::class.java)
+        if (userManager != null && !userManager.isUserUnlocked) {
+            registerDirectBootUnlockReceiver()
+            return
+        }
+        ensureFullInitialized()
+    }
+
+    private fun registerDirectBootUnlockReceiver() {
+        if (unlockReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != Intent.ACTION_USER_UNLOCKED) return
+                val um = context.getSystemService(UserManager::class.java)
+                if (um != null && !um.isUserUnlocked) return
+                runCatching { unregisterReceiver(this) }
+                unlockReceiver = null
+                ensureFullInitialized()
+            }
+        }
+        unlockReceiver = receiver
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                IntentFilter(Intent.ACTION_USER_UNLOCKED),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
+    }
+
+    fun ensureFullInitialized() {
+        if (fullInitialized) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            synchronized(initLock) {
+                if (fullInitialized) return
+                fullInitialized = true
+                performFullInitialization()
+            }
+            return
+        }
+        val latch = CountDownLatch(1)
+        Handler(Looper.getMainLooper()).post {
+            try {
+                synchronized(initLock) {
+                    if (!fullInitialized) {
+                        fullInitialized = true
+                        performFullInitialization()
+                    }
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+        runCatching { latch.await(5L, TimeUnit.SECONDS) }
+    }
+
+    @SuppressLint("LaunchActivityFromNotification")
+    private fun performFullInitialization() {
         patchInjekt()
 
         Injekt.importModule(PreferenceModule(this))
@@ -150,9 +235,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
 
         // Startup Optimization: Initialize non-critical components on background thread
         ProcessLifecycleOwner.get().lifecycleScope.launch(Dispatchers.IO) {
-            if (!WorkManager.isInitialized()) {
-                WorkManager.initialize(this@App, Configuration.Builder().build())
-            }
+            ensureWorkManagerInitialized(this@App)
             initializeMigrator()
             setupNotificationChannels()
 
@@ -160,9 +243,14 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             // series syncing their next episode even if the Schedule tab is never opened.
             runCatching { mihon.feature.airingschedule.notification.ScheduleNotifications.restore(this@App) }
             runCatching { mihon.feature.airingschedule.ScheduleDataRefreshWorker.ensureScheduled(this@App) }
+            runCatching { mihon.feature.airingschedule.notification.AiringAlertSyncWorker.ensurePeriodic(this@App) }
+            runCatching { mihon.feature.announcements.AnnouncementsAutoRefreshWorker.ensureScheduled(this@App) }
+            runCatching { mihon.feature.airingschedule.notification.AutoRefreshAlarmReceiver.cancelAll(this@App) }
+            runCatching { eu.kanade.tachiyomi.util.storage.StorageBudgetManager.enforce(this@App) }
 
             // Eagerly initialize expensive singletons on background thread
             Injekt.get<Database>()
+            runCatching { seedDefaultExtensionRepos() }
             val uiPreferences = Injekt.get<UiPreferences>()
             uiPreferences.migrateNavStyle()
             eu.kanade.tachiyomi.util.system.AppIconManager.ensureValidLauncherIcon(this@App)
@@ -201,11 +289,6 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         if (isDebugBuildType) Timber.plant(Timber.DebugTree())
 
         GlobalExceptionHandler.initialize(applicationContext, CrashActivity::class.java)
-
-        // TLS 1.3 support for Android < 10
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            Security.insertProviderAt(Conscrypt.newProvider(), 1)
-        }
 
         // Defer WebView initialization to background for low-end stability
         ProcessLifecycleOwner.get().lifecycleScope.launch(Dispatchers.IO) {
@@ -286,7 +369,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             val isLowRamDevice = DeviceUtil.isLowRamDevice(this@App)
             val processorCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
             val isLowCoreDevice = processorCount <= 2
-            val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().client }
+            val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().imageClient }
             val schedulePosterCacheManager = SchedulePosterCacheManager.shared(this@App)
             val posterResampleExecutor = PosterResampleExecutor(
                 isLowResourceDevice = isLowRamDevice || isLowCoreDevice,
@@ -302,6 +385,13 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
                     ),
                 )
                 add(AdaptivePosterKeyer())
+                add(
+                    AnnouncementImageFetcher.Factory(
+                        callFactoryLazy = callFactoryLazy,
+                        executor = posterResampleExecutor,
+                    ),
+                )
+                add(AnnouncementImageKeyer())
                 add(OkHttpNetworkFetcherFactory(callFactoryLazy::value))
                 add(LocalVideoThumbnailFetcher.Factory(this@App, isLowRamDevice || isLowCoreDevice))
                 add(TachiyomiImageDecoder.Factory())
@@ -323,7 +413,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
                 processorCount <= 4 -> 3
                 else -> processorCount.coerceIn(4, 6)
             }
-            crossfade((300 * this@App.animatorDurationScale).toInt())
+            crossfade((COIL_CROSSFADE_MS * this@App.animatorDurationScale).toInt())
             allowRgb565(isLowRamDevice)
             if (networkPreferences.verboseLogging().get()) logger(DebugLogger())
 
@@ -335,7 +425,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             diskCache {
                 DiskCache.Builder()
                     .directory(this@App.cacheDir.resolve("image_cache").absolutePath.toPath())
-                    .maxSizeBytes(100L * 1024 * 1024) // Reduced from 500MB to 100MB for low-end
+                    .maxSizeBytes(if (isLowRamDevice) COIL_LOW_RAM_DISK_BYTES else COIL_DEFAULT_DISK_BYTES)
                     .build()
             }
 
@@ -368,6 +458,7 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         SecureActivityDelegate.onApplicationStopped()
 
         DiscordRPCService.stop(applicationContext)
+        mihon.feature.announcements.AnnouncementsRepository.clearAllTemporaryCaches()
     }
 
     override fun getPackageName(): String {
@@ -478,6 +569,33 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             }
         }
     }
+
+    private suspend fun seedDefaultExtensionRepos() {
+        val sourcePrefs = Injekt.get<eu.kanade.domain.source.service.SourcePreferences>()
+        if (sourcePrefs.defaultExtensionReposSeeded().get()) return
+        val createRepo = Injekt.get<mihon.domain.extensionrepo.interactor.CreateExtensionRepo>()
+        val defaults = listOf(
+            "https://raw.githubusercontent.com/salmanbappi/extensions-repo/main/index.min.json",
+            "https://raw.githubusercontent.com/yuzono/anime-repo/repo/index.min.json",
+        )
+        var anySucceededOrExists = false
+        for (repoUrl in defaults) {
+            val result = runCatching { createRepo.await(repoUrl) }.getOrNull()
+            if (result is mihon.domain.extensionrepo.interactor.CreateExtensionRepo.Result.Success ||
+                result is mihon.domain.extensionrepo.interactor.CreateExtensionRepo.Result.RepoAlreadyExists
+            ) {
+                anySucceededOrExists = true
+            }
+        }
+        // Only mark seeded when we successfully reached at least one repo (or it already existed),
+        // so offline first installs retry automatically on the next launch.
+        if (anySucceededOrExists) {
+            sourcePrefs.defaultExtensionReposSeeded().set(true)
+        }
+    }
 }
 
 private const val ACTION_DISABLE_INCOGNITO_MODE = "tachi.action.DISABLE_INCOGNITO_MODE"
+private const val COIL_CROSSFADE_MS = 120
+private const val COIL_LOW_RAM_DISK_BYTES = 20L * 1024L * 1024L
+private const val COIL_DEFAULT_DISK_BYTES = 28L * 1024L * 1024L
