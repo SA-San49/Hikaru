@@ -1379,8 +1379,9 @@ class Downloader(
         download: Download,
         animeDir: UniFile,
         episodeDirname: String,
-        video: Video = download.video ?: return false,
+        videoOverride: Video? = null,
     ): Boolean {
+        val video = videoOverride ?: download.video ?: return false
         val url = video.videoUrl
         val packageName = preferences.externalDownloaderSelection().get()
 
