@@ -70,6 +70,7 @@ class AiManager(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val keyFailures = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val chatInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val miniAgentInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val statsInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val requestStatsMutex = Mutex()
 
@@ -226,6 +227,141 @@ class AiManager(
             chatInFlight.set(false)
             aiPreferences.isRequestPending().set(false)
         }
+    }
+
+    /**
+     * Streams a reply using the currently configured AI provider and model,
+     * with a custom system prompt and optional provider tool calling.
+     * Used by Hikaru Mini Agent so it works seamlessly with all configured providers
+     * without conflicting with the Diagnostic Assistant.
+     */
+    fun chatStreamWithSystemPrompt(
+        query: String,
+        history: List<ChatMessage>,
+        systemInstruction: String,
+        withTools: Boolean = false,
+    ): Flow<String> = flow {
+        if (!miniAgentInFlight.compareAndSet(false, true)) {
+            throw IllegalStateException("Still finishing your previous message...")
+        }
+        try {
+            if (!aiPreferences.enableAi().get()) {
+                throw IllegalStateException("Turn on AI Features in Settings → AI first.")
+            }
+            val engine = aiPreferences.aiEngine().get().trim().lowercase(Locale.ROOT)
+            val apiKey = resolveApiKey(engine)
+                ?: throw IllegalArgumentException("Unsupported AI provider '$engine'.")
+            if (apiKey.isBlank()) {
+                throw IllegalStateException("Add an API key for $engine in Settings → AI.")
+            }
+            val messages = createBoundedRequestMessages(query, history)
+            val model = selectedModel(engine)
+            val metrics = AiRequestDiagnostics(engine = engine, model = model)
+            try {
+                val response = dispatchProviderStream(
+                    engine = engine,
+                    model = model,
+                    messages = messages,
+                    apiKey = apiKey,
+                    systemInstruction = systemInstruction,
+                    withTools = withTools,
+                )
+                response.flowOn(metrics).collect { chunk ->
+                    val safeChunk = redactSecrets(chunk, apiKey)
+                    if (safeChunk.isNotEmpty()) {
+                        metrics.charsEmitted.addAndGet(safeChunk.length)
+                        emit(safeChunk)
+                    }
+                }
+                if (metrics.charsEmitted.get() == 0) {
+                    metrics.outcome = "empty"
+                    throw IllegalStateException(
+                        "Empty response from $engine ($model). Check quota or try another model in Settings → AI.",
+                    )
+                } else if (metrics.outcome == "ok") {
+                    recordRequestSuccess()
+                }
+            } catch (e: CancellationException) {
+                metrics.outcome = if (metrics.httpStatus?.let { it in 400..599 } == true) "http_error" else "exception"
+                throw e
+            } catch (e: Exception) {
+                metrics.outcome = if (metrics.httpStatus?.let { it in 400..599 } == true) "http_error" else "exception"
+                val detail = redactSecrets(e.message.orEmpty(), apiKey).take(200).ifBlank { e.javaClass.simpleName }
+                logcat(LogPriority.ERROR, tag = "MiniAgent") { "Mini Agent request failed: $detail" }
+                throw IllegalStateException(detail, e)
+            } finally {
+                logRequestMetrics(metrics, apiKey)
+            }
+        } finally {
+            miniAgentInFlight.set(false)
+        }
+    }
+
+    private fun resolveApiKey(engine: String): String? = when (engine) {
+        "gemini" -> aiPreferences.geminiApiKey().get()
+        "deepseek" -> aiPreferences.deepseekApiKey().get()
+        "opencode" -> aiPreferences.opencodeApiKey().get()
+        "literouter" -> aiPreferences.literouterApiKey().get()
+        "tokenreply" -> aiPreferences.tokenreplyApiKey().get()
+        "openai" -> aiPreferences.openaiApiKey().get()
+        "anthropic" -> aiPreferences.anthropicApiKey().get()
+        "openrouter" -> aiPreferences.openrouterApiKey().get()
+        "together" -> aiPreferences.togetherApiKey().get()
+        "groq" -> aiPreferences.groqApiKey().get()
+        else -> null
+    }
+
+    private suspend fun dispatchProviderStream(
+        engine: String,
+        model: String,
+        messages: List<ChatMessage>,
+        apiKey: String,
+        systemInstruction: String,
+        withTools: Boolean,
+    ): Flow<String> = when (engine) {
+        "gemini" -> callGeminiStream(messages, apiKey, systemInstruction, withTools = withTools)
+        "deepseek" -> callOpenAiCompatibleEndpointStream(
+            "https://api.deepseek.com/chat/completions",
+            model,
+            messages,
+            apiKey,
+            systemInstruction,
+            withTools = withTools,
+            providerName = "DeepSeek",
+        )
+        "opencode" -> callOpenAiCompatibleEndpointStream(
+            "https://opencode.ai/zen/v1/chat/completions",
+            model,
+            messages,
+            apiKey,
+            systemInstruction,
+            withTools = withTools,
+            providerName = "OpenCode Zen",
+        )
+        "literouter" -> callOpenAiCompatibleEndpointStream(
+            "https://api.literouter.com/v1/chat/completions",
+            model,
+            messages,
+            apiKey,
+            systemInstruction,
+            withTools = withTools,
+            providerName = "LiteRouter",
+        )
+        "tokenreply" -> callOpenAiCompatibleEndpointStream(
+            "https://api.tokenreply.com/v1/chat/completions",
+            model,
+            messages,
+            apiKey,
+            systemInstruction,
+            withTools = withTools,
+            providerName = "TokenReply",
+        )
+        "openai" -> callOpenAiStream(messages, apiKey, systemInstruction, withTools = withTools)
+        "anthropic" -> callAnthropicStream(messages, apiKey, systemInstruction, withTools = withTools)
+        "openrouter" -> callOpenRouterStream(messages, apiKey, systemInstruction, withTools = withTools)
+        "together" -> callTogetherStream(messages, apiKey, systemInstruction, withTools = withTools)
+        "groq" -> callGroqStream(messages, apiKey, systemInstruction, withTools = withTools)
+        else -> error("Unsupported AI provider '$engine'")
     }
 
     private fun selectedModel(engine: String): String = when (engine) {

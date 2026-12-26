@@ -5,8 +5,30 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import mihon.feature.miniagent.MiniAgentMemoryStore
+import tachiyomi.core.common.preference.PreferenceStore
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -43,6 +65,7 @@ object SettingsAiScreen : SearchableSettings {
         return if (enableAi) {
             listOf(
                 getMainGroup(aiPreferences, navigator),
+                getMiniAgentGroup(aiPreferences),
                 getAssistantGroup(aiPreferences),
                 getStatisticsGroup(aiPreferences),
             )
@@ -271,6 +294,166 @@ object SettingsAiScreen : SearchableSettings {
                     pref = aiPreferences.enableAiStatistics(),
                     title = "Data Summarization",
                     subtitle = "Generates technical summaries in the Statistics module",
+                ),
+            ),
+        )
+    }
+
+    @Composable
+    private fun getMiniAgentGroup(aiPreferences: AiPreferences): Preference.PreferenceGroup {
+        val enableAi by aiPreferences.enableAi().collectAsState()
+        val enableMini by aiPreferences.enableMiniAgent().collectAsState()
+        val playfulness by aiPreferences.miniAgentPlayfulness().collectAsState()
+        val memoryStore = remember { MiniAgentMemoryStore(Injekt.get<PreferenceStore>()) }
+        val memories by memoryStore.memories.collectAsState()
+        var showMemoryDialog by androidx.compose.runtime.remember { mutableStateOf(false) }
+
+        if (showMemoryDialog) {
+            AlertDialog(
+                onDismissRequest = { showMemoryDialog = false },
+                title = { Text("Mini Agent Memory (${memories.size})") },
+                text = {
+                    if (memories.isEmpty()) {
+                        Text(
+                            text = "No personal preferences saved yet. Everything is stored locally on your device.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 280.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(memories, key = { it.id }) { item ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(item.key, style = MaterialTheme.typography.labelMedium)
+                                        Text(
+                                            item.value,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    IconButton(onClick = { memoryStore.forgetById(item.id) }) {
+                                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                dismissButton = {
+                    if (memories.isNotEmpty()) {
+                        TextButton(onClick = { memoryStore.clearAll() }) {
+                            Text("Clear all")
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showMemoryDialog = false }) {
+                        Text("Done")
+                    }
+                },
+            )
+        }
+
+        val active = enableAi && enableMini
+        return Preference.PreferenceGroup(
+            title = "Mini Agent",
+            enabled = enableAi,
+            preferenceItems = persistentListOf(
+                Preference.PreferenceItem.SwitchPreference(
+                    pref = aiPreferences.enableMiniAgent(),
+                    title = "Enable Mini Agent orb",
+                    subtitle = "Draggable 2D headphone companion with text & voice modes",
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    pref = aiPreferences.miniAgentDefaultMode(),
+                    title = "Default interaction mode",
+                    subtitle = "%s",
+                    entries = persistentMapOf(
+                        "text" to "Text",
+                        "voice" to "Voice (speak & listen)",
+                    ),
+                    enabled = active,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    pref = aiPreferences.miniAgentSpeakReplies(),
+                    title = "Speak replies aloud",
+                    subtitle = "Use device text-to-speech in Voice mode",
+                    enabled = active,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    pref = aiPreferences.miniAgentMoodAware(),
+                    title = "Mood awareness",
+                    subtitle = "Adapt tone and orb expression locally based on your vibe",
+                    enabled = active,
+                ),
+                Preference.PreferenceItem.SliderPreference(
+                    value = playfulness,
+                    min = 0,
+                    max = 100,
+                    title = "Playful & cheeky tone",
+                    subtitle = "$playfulness / 100 — balance between calm and cheeky friend energy",
+                    enabled = active,
+                    onValueChanged = {
+                        aiPreferences.miniAgentPlayfulness().set(it)
+                        true
+                    },
+                ),
+                Preference.PreferenceItem.ListPreference(
+                    pref = aiPreferences.miniAgentOrbSize(),
+                    title = "Orb size",
+                    subtitle = "%s",
+                    entries = persistentMapOf(
+                        "small" to "Small",
+                        "medium" to "Medium",
+                        "large" to "Large",
+                    ),
+                    enabled = active,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    pref = aiPreferences.miniAgentAllowLibraryTools(),
+                    title = "Library & history access",
+                    subtitle = "Let Mini Agent inspect your collection and watch history",
+                    enabled = active,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    pref = aiPreferences.miniAgentAllowScheduleTools(),
+                    title = "Schedule & announcements access",
+                    subtitle = "Read cached airing times and upcoming anime notices",
+                    enabled = active,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    pref = aiPreferences.miniAgentAllowControlTools(),
+                    title = "Navigation & settings controls",
+                    subtitle = "Navigate screens and toggle safe settings (always asks first)",
+                    enabled = active,
+                ),
+                Preference.PreferenceItem.SwitchPreference(
+                    pref = aiPreferences.miniAgentMemoryEnabled(),
+                    title = "Local long-term memory",
+                    subtitle = "Remember explicit preferences privately on this device only",
+                    enabled = active,
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = "Manage saved memories",
+                    subtitle = "${memories.size} item(s) saved locally — tap to inspect or delete",
+                    enabled = active,
+                    onClick = { showMemoryDialog = true },
+                ),
+                Preference.PreferenceItem.TextPreference(
+                    title = "Reset orb position",
+                    subtitle = "Snap Mini Agent back to the bottom-right edge",
+                    enabled = active,
+                    onClick = {
+                        aiPreferences.miniAgentOrbSideRight().set(true)
+                        aiPreferences.miniAgentOrbYFraction().set(0.68f)
+                    },
                 ),
             ),
         )

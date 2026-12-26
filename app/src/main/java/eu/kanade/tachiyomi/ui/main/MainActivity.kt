@@ -126,6 +126,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.core.migration.Migrator
+import mihon.feature.miniagent.MiniAgentController
+import mihon.feature.miniagent.MiniAgentMemoryStore
+import mihon.feature.miniagent.MiniAgentOrbOverlay
+import eu.kanade.domain.ai.AiPreferences
+import eu.kanade.tachiyomi.data.ai.AiManager
+import eu.kanade.presentation.more.settings.screen.SettingsAiScreen
+import eu.kanade.presentation.more.settings.screen.SettingsMainScreen
+import eu.kanade.presentation.more.settings.screen.ai.AiAssistantScreen
+import mihon.feature.airingschedule.SchedulePreferences
+import mihon.feature.announcements.AnnouncementsPreferences
+import tachiyomi.core.common.preference.PreferenceStore
+import tachiyomi.domain.anime.interactor.GetLibraryAnime
+import tachiyomi.domain.history.interactor.GetHistory
+import androidx.compose.runtime.DisposableEffect
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.withUIContext
@@ -349,6 +363,48 @@ class MainActivity : BaseActivity() {
                     CheckForUpdates()
                     ShowOnboarding()
                     ShowDiscordWelcomePrompt()
+                    val aiPreferencesForMini = remember { Injekt.get<AiPreferences>() }
+                    val miniAgentEnabled by aiPreferencesForMini.enableMiniAgent().collectAsState()
+                    val aiEnabledForMini by aiPreferencesForMini.enableAi().collectAsState()
+                    val onboardingDone by preferences.shownOnboardingFlow().collectAsState()
+                    if (onboardingDone && aiEnabledForMini && miniAgentEnabled) {
+                        val miniController = remember {
+                            MiniAgentController(
+                                context = this@MainActivity.applicationContext,
+                                aiManager = Injekt.get<AiManager>(),
+                                aiPreferences = aiPreferencesForMini,
+                                basePreferences = preferences,
+                                schedulePreferences = Injekt.get<SchedulePreferences>(),
+                                announcementsPreferences = Injekt.get<AnnouncementsPreferences>(),
+                                getLibraryAnime = Injekt.get<GetLibraryAnime>(),
+                                getHistory = Injekt.get<GetHistory>(),
+                                memoryStore = MiniAgentMemoryStore(Injekt.get<PreferenceStore>()),
+                                onNavigate = { route ->
+                                    withContext(Dispatchers.Main.immediate) {
+                                        when (route) {
+                                            "library" -> { HomeScreen.openTab(HomeScreen.HomeTab.AnimeLib()); true }
+                                            "history" -> { HomeScreen.openTab(HomeScreen.HomeTab.History); true }
+                                            "schedule" -> { HomeScreen.openTab(HomeScreen.HomeTab.Schedule); true }
+                                            "browse", "announcements" -> { HomeScreen.openTab(HomeScreen.HomeTab.Browse(false)); true }
+                                            "updates" -> { HomeScreen.openTab(HomeScreen.HomeTab.Updates); true }
+                                            "more" -> { HomeScreen.openTab(HomeScreen.HomeTab.More(false)); true }
+                                            "settings" -> { navigator.push(SettingsMainScreen); true }
+                                            "ai_settings" -> { navigator.push(SettingsAiScreen); true }
+                                            "ai_assistant" -> { navigator.push(AiAssistantScreen()); true }
+                                            else -> false
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                        DisposableEffect(miniController) {
+                            onDispose { miniController.release() }
+                        }
+                        MiniAgentOrbOverlay(
+                            controller = miniController,
+                            aiPreferences = aiPreferencesForMini,
+                        )
+                    }
                 }
 
                 var showChangelog by remember { mutableStateOf(didMigration && !isDebugBuildType) }
