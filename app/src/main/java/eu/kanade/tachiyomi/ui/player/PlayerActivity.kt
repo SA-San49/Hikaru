@@ -200,6 +200,8 @@ class PlayerActivity : BaseActivity() {
         private const val EXTRA_DIRECT_HEADERS = "directHeaders"
         private const val EXTRA_DIRECT_WIDTH = "directWidth"
         private const val EXTRA_DIRECT_HEIGHT = "directHeight"
+        private const val EXTRA_DIRECT_IPTV = "directIptv"
+        private const val EXTRA_DIRECT_LIVE = "directLive"
         private const val TG_DEMUXER_MAX_BYTES = 20 * 1024 * 1024
         private const val TG_DEMUXER_BACK_BYTES = 6 * 1024 * 1024
         private const val TG_EXT_DEMUXER_MAX_BYTES = 24 * 1024 * 1024
@@ -238,6 +240,8 @@ class PlayerActivity : BaseActivity() {
             headers: Map<String, String> = emptyMap(),
             width: Int = 0,
             height: Int = 0,
+            isIptv: Boolean = false,
+            isLiveStream: Boolean = false,
         ): Intent {
             return Intent(context, PlayerActivity::class.java).apply {
                 putExtra(EXTRA_DIRECT_URL, videoUrl)
@@ -245,6 +249,8 @@ class PlayerActivity : BaseActivity() {
                 putExtra(EXTRA_DIRECT_SOURCE, sourceLabel)
                 putExtra(EXTRA_DIRECT_WIDTH, width)
                 putExtra(EXTRA_DIRECT_HEIGHT, height)
+                putExtra(EXTRA_DIRECT_IPTV, isIptv || isLiveStream)
+                putExtra(EXTRA_DIRECT_LIVE, isLiveStream)
                 if (headers.isNotEmpty()) {
                     putStringArrayListExtra(
                         EXTRA_DIRECT_HEADERS,
@@ -268,24 +274,44 @@ class PlayerActivity : BaseActivity() {
         val directSource = intent.getStringExtra(EXTRA_DIRECT_SOURCE).orEmpty().ifBlank { "Telegram" }
         val directWidth = intent.getIntExtra(EXTRA_DIRECT_WIDTH, 0)
         val directHeight = intent.getIntExtra(EXTRA_DIRECT_HEIGHT, 0)
+        val isLiveStream = intent.getBooleanExtra(EXTRA_DIRECT_LIVE, false)
+        val isIptv = intent.getBooleanExtra(EXTRA_DIRECT_IPTV, isLiveStream)
         val headerLines = intent.getStringArrayListExtra(EXTRA_DIRECT_HEADERS).orEmpty()
         val headersBuilder = Headers.Builder()
         headerLines.forEach { line ->
             val tab = line.indexOf("\t")
             if (tab > 0) {
-                headersBuilder.add(line.substring(0, tab), line.substring(tab + 1))
+                runCatching {
+                    headersBuilder.add(line.substring(0, tab), line.substring(tab + 1))
+                }
             }
         }
         val builtHeaders = headersBuilder.build()
-        val qualityVideos = Td.buildQualityVideos(
-            baseUrl = directUrl,
-            width = directWidth,
-            height = directHeight,
-            headers = builtHeaders,
-            displayShortSide = Td.displayShortSide(this),
+        val videos = if (isIptv) {
+            listOf(
+                Video(
+                    videoUrl = directUrl,
+                    videoTitle = if (isLiveStream) "Live" else "VOD",
+                    headers = builtHeaders.takeIf { it.size > 0 },
+                ),
+            )
+        } else {
+            Td.buildQualityVideos(
+                baseUrl = directUrl,
+                width = directWidth,
+                height = directHeight,
+                headers = builtHeaders,
+                displayShortSide = Td.displayShortSide(this),
+            )
+        }
+        viewModel.initDirectVideo(
+            title = directTitle,
+            sourceLabel = directSource,
+            videos = videos,
+            isIptv = isIptv,
+            isLiveStream = isLiveStream,
         )
-        viewModel.initDirectVideo(directTitle, directSource, qualityVideos)
-        setVideo(qualityVideos.firstOrNull { it.preferred } ?: qualityVideos.first(), 0L)
+        setVideo(videos.firstOrNull { it.preferred } ?: videos.first(), 0L)
         setIntent(intent)
         return true
     }
@@ -830,6 +856,8 @@ class PlayerActivity : BaseActivity() {
             val activeVideo = viewModel.currentVideo.value
             if (activeVideo != null && isTelegramVideo(activeVideo)) {
                 applyTelegramStreamingOptions(activeVideo)
+            } else if (activeVideo != null && viewModel.isLiveStreamMode()) {
+                applyIptvLiveOptions(activeVideo)
             } else {
                 player.restoreCache()
             }
@@ -1093,6 +1121,8 @@ class PlayerActivity : BaseActivity() {
             val activeVideo = viewModel.currentVideo.value
             if (activeVideo != null && isTelegramVideo(activeVideo)) {
                 applyTelegramStreamingOptions(activeVideo)
+            } else if (activeVideo != null && viewModel.isLiveStreamMode()) {
+                applyIptvLiveOptions(activeVideo)
             } else {
                 player.restoreCache()
             }
@@ -1507,7 +1537,11 @@ class PlayerActivity : BaseActivity() {
         MPVLib.setPropertyString("audio-display", "no")
         MPVLib.setPropertyString("vid", "auto")
         setHttpOptions(video)
-        applyTelegramStreamingOptions(video)
+        if (viewModel.isLiveStreamMode()) {
+            applyIptvLiveOptions(video)
+        } else {
+            applyTelegramStreamingOptions(video)
+        }
 
         // Set mime-type for TV or if provided
         val mime = video.mimeType ?: if (isTv) "video/mp4" else null
@@ -1590,11 +1624,30 @@ class PlayerActivity : BaseActivity() {
         finish()
     }
 
-    private fun isTelegramVideo(video: Video): Boolean =
-        video.videoUrl.contains("127.0.0.1:49731") ||
+    private fun isTelegramVideo(video: Video): Boolean {
+        if (viewModel.isIptvMode()) return false
+        return video.videoUrl.contains("127.0.0.1:49731") ||
             video.videoUrl.startsWith("http://127.0.0.1:") ||
             viewModel.isDirectVideoMode() ||
             viewModel.currentSource.value is ExternalCatalogueSource
+    }
+
+    private fun applyIptvLiveOptions(video: Video) {
+        val props = buildList {
+            add("cache" to "yes")
+            add("demuxer-readahead-secs" to "15")
+            add("demuxer-max-bytes" to "52428800")
+            add("network-timeout" to "20")
+            add("force-seekable" to "no")
+            if (video.videoUrl.startsWith("http", ignoreCase = true)) {
+                add("stream-lavf-o" to "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+            }
+        }
+        props.forEach { (key, value) ->
+            runCatching { MPVLib.setPropertyString(key, value) }
+                .onFailure { logcat(LogPriority.WARN, it) { "MPV live property $key=$value failed" } }
+        }
+    }
 
     private fun applyTelegramStreamingOptions(video: Video) {
         val url = video.videoUrl
@@ -1656,7 +1709,14 @@ class PlayerActivity : BaseActivity() {
         if (viewModel.isEpisodeOnline() != true) return
         val source = viewModel.currentSource.value as? AnimeHttpSource
 
-        val rawHeaders = video.headers ?: source?.headers ?: return
+        val rawHeaders = video.headers ?: source?.headers
+        if (rawHeaders == null || rawHeaders.size == 0) {
+            if (viewModel.isIptvMode()) {
+                MPVLib.setOptionString("http-header-fields", "")
+                MPVLib.setOptionString("user-agent", networkHelper.defaultUserAgentProvider())
+            }
+            return
+        }
         val headers = rawHeaders
             .toMultimap()
             .mapValues { it.value.firstOrNull() ?: "" }
@@ -1664,8 +1724,11 @@ class PlayerActivity : BaseActivity() {
 
         if (headers.isEmpty()) return
 
-        if (headers["User-Agent"].isNullOrEmpty()) {
-            headers["User-Agent"] = networkHelper.defaultUserAgentProvider()
+        val existingUaKey = headers.keys.firstOrNull { it.equals("User-Agent", ignoreCase = true) }
+        val userAgent = if (existingUaKey == null || headers[existingUaKey].isNullOrEmpty()) {
+            networkHelper.defaultUserAgentProvider().also { headers["User-Agent"] = it }
+        } else {
+            headers[existingUaKey]
         }
 
         val httpHeaderString = headers.map {
@@ -1675,7 +1738,7 @@ class PlayerActivity : BaseActivity() {
         MPVLib.setOptionString("http-header-fields", httpHeaderString)
         // Also set the global user-agent for this specific video request to be safe,
         // as some MPV versions prioritize it over the fields string.
-        headers["User-Agent"]?.let {
+        userAgent?.let {
             MPVLib.setOptionString("user-agent", it)
         }
     }
@@ -1743,9 +1806,9 @@ class PlayerActivity : BaseActivity() {
         setupTracks()
         viewModel.isLoading.update { viewModel.pausedForCache.value }
         val activeVideoUrl = viewModel.currentVideo.value?.videoUrl.orEmpty()
-        val isTelegramStream = viewModel.isDirectVideoMode() ||
+        val isTelegramStream = !viewModel.isIptvMode() && (viewModel.isDirectVideoMode() ||
             viewModel.currentSource.value is TelegramCatalogueSource ||
-            activeVideoUrl.contains("127.0.0.1:49731")
+            activeVideoUrl.contains("127.0.0.1:49731"))
         if (isTelegramStream) {
             lifecycleScope.launchIO {
                 var w = MPVLib.getPropertyInt("width") ?: 0

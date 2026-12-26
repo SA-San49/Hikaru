@@ -246,6 +246,7 @@ class UiPreferences(
 
     fun animeDetailsFabOnLeft() = preferenceStore.getBoolean("anime_details_fab_on_left", false)
     fun showComments() = preferenceStore.getBoolean("pref_show_comments", true)
+    fun browseIptvMode() = preferenceStore.getBoolean("pref_browse_iptv_mode", false)
     // SY <--
 
     companion object {

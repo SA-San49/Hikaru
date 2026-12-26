@@ -4,10 +4,16 @@ import androidx.compose.runtime.Immutable
 import cafe.adriel.voyager.core.model.StateScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
 import dev.icerock.moko.resources.StringResource
+import eu.kanade.tachiyomi.data.iptv.IptvRepo
+import eu.kanade.tachiyomi.data.iptv.IptvRepository
+import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableSet
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import mihon.domain.extensionrepo.interactor.CreateExtensionRepo
@@ -29,29 +35,38 @@ class ExtensionReposScreenModel(
     private val replaceExtensionRepo: ReplaceExtensionRepo = Injekt.get(),
     private val updateExtensionRepo: UpdateExtensionRepo = Injekt.get(),
     private val toggleRepoVisibility: ToggleExtensionRepoVisibility = Injekt.get(),
+    private val iptvRepository: IptvRepository = Injekt.get(),
 ) : StateScreenModel<RepoScreenState>(RepoScreenState.Loading) {
 
     private val _events: Channel<RepoEvent> = Channel(Int.MAX_VALUE)
     val events = _events.receiveAsFlow()
+    @Volatile
+    private var pendingDialog: RepoDialog? = null
 
     init {
         screenModelScope.launchIO {
-            getExtensionRepo.subscribeAll()
-                .collectLatest { repos ->
-                    mutableState.update {
-                        RepoScreenState.Success(
-                            repos = repos.toImmutableSet(),
-                        )
-                    }
+            iptvRepository.ensureLoaded()
+            combine(
+                getExtensionRepo.subscribeAll(),
+                iptvRepository.repos,
+                iptvRepository.isRefreshing,
+            ) { repos, iptvRepos, iptvRefreshing ->
+                Triple(repos, iptvRepos, iptvRefreshing)
+            }.collectLatest { (repos, iptvRepos, iptvRefreshing) ->
+                mutableState.update { current ->
+                    val existingDialog = (current as? RepoScreenState.Success)?.dialog ?: pendingDialog
+                    pendingDialog = null
+                    RepoScreenState.Success(
+                        repos = repos.toImmutableSet(),
+                        iptvRepos = iptvRepos.toImmutableList(),
+                        iptvRefreshing = iptvRefreshing,
+                        dialog = existingDialog,
+                    )
                 }
+            }
         }
     }
 
-    /**
-     * Creates and adds a new repo to the database.
-     *
-     * @param baseUrl The baseUrl of the repo to create.
-     */
     fun createRepo(baseUrl: String) {
         screenModelScope.launchIO {
             when (val result = createExtensionRepo.await(baseUrl)) {
@@ -65,23 +80,44 @@ class ExtensionReposScreenModel(
         }
     }
 
-    /**
-     * Inserts a repo to the database, replace a matching repo with the same signing key fingerprint if found.
-     *
-     * @param newRepo The repo to insert
-     */
+    fun createIptvM3uOrJsonRepo(url: String, name: String?, userAgent: String?) {
+        screenModelScope.launchIO {
+            when (iptvRepository.addM3uOrJsonRepo(url, name, userAgent)) {
+                IptvRepository.AddResult.InvalidUrl -> _events.send(RepoEvent.Message("Invalid IPTV URL. Use http:// or https://"))
+                IptvRepository.AddResult.AlreadyExists -> _events.send(RepoEvent.Message("IPTV repo already exists"))
+                is IptvRepository.AddResult.Updated -> _events.send(RepoEvent.Message("IPTV repo updated"))
+                is IptvRepository.AddResult.Success -> _events.send(RepoEvent.Message("IPTV repo added"))
+            }
+        }
+    }
+
+    fun createIptvXtreamRepo(
+        name: String,
+        serverUrl: String,
+        username: String,
+        password: String,
+        streamFormat: String,
+        userAgent: String?,
+        allowInsecureHttp: Boolean = false,
+    ) {
+        screenModelScope.launchIO {
+            when (iptvRepository.addXtreamRepo(name, serverUrl, username, password, streamFormat, userAgent, allowInsecureHttp)) {
+                IptvRepository.AddResult.InvalidUrl -> _events.send(RepoEvent.Message("Invalid server URL or credentials"))
+                IptvRepository.AddResult.AlreadyExists -> _events.send(RepoEvent.Message("IPTV account already exists"))
+                is IptvRepository.AddResult.Updated -> _events.send(RepoEvent.Message("Xtream IPTV repo updated"))
+                is IptvRepository.AddResult.Success -> _events.send(RepoEvent.Message("Xtream IPTV repo added"))
+            }
+        }
+    }
+
     fun replaceRepo(newRepo: ExtensionRepo) {
         screenModelScope.launchIO {
             replaceExtensionRepo.await(newRepo)
         }
     }
 
-    /**
-     * Refreshes information for each repository.
-     */
     fun refreshRepos() {
         val status = state.value
-
         if (status is RepoScreenState.Success) {
             screenModelScope.launchIO {
                 updateExtensionRepo.awaitAll()
@@ -89,12 +125,27 @@ class ExtensionReposScreenModel(
         }
     }
 
-    /**
-     * Deletes the given repo from the database
-     */
+    fun refreshIptvRepos() {
+        screenModelScope.launchIO {
+            iptvRepository.refreshAll()
+        }
+    }
+
+    fun refreshIptvRepo(repoId: String) {
+        screenModelScope.launchIO {
+            iptvRepository.refreshRepo(repoId)
+        }
+    }
+
     fun deleteRepo(baseUrl: String) {
         screenModelScope.launchIO {
             deleteExtensionRepo.await(baseUrl)
+        }
+    }
+
+    fun deleteIptvRepo(repoId: String) {
+        screenModelScope.launchIO {
+            iptvRepository.deleteRepo(repoId)
         }
     }
 
@@ -104,10 +155,19 @@ class ExtensionReposScreenModel(
         }
     }
 
+    fun onToggleIptvRepoVisibility(repoId: String, isVisible: Boolean) {
+        screenModelScope.launchIO {
+            iptvRepository.toggleRepoVisibility(repoId, isVisible)
+        }
+    }
+
     fun showDialog(dialog: RepoDialog) {
         mutableState.update {
             when (it) {
-                RepoScreenState.Loading -> it
+                RepoScreenState.Loading -> {
+                    pendingDialog = dialog
+                    it
+                }
                 is RepoScreenState.Success -> it.copy(dialog = dialog)
             }
         }
@@ -125,29 +185,32 @@ class ExtensionReposScreenModel(
 
 sealed class RepoEvent {
     sealed class LocalizedMessage(val stringRes: StringResource) : RepoEvent()
+    data class Message(val text: String) : RepoEvent()
     data object InvalidUrl : LocalizedMessage(MR.strings.invalid_repo_name)
     data object RepoAlreadyExists : LocalizedMessage(MR.strings.error_repo_exists)
 }
 
 sealed class RepoDialog {
     data object Create : RepoDialog()
+    data object CreateIptv : RepoDialog()
     data class Delete(val repo: String) : RepoDialog()
+    data class DeleteIptv(val repo: IptvRepo) : RepoDialog()
     data class Conflict(val oldRepo: ExtensionRepo, val newRepo: ExtensionRepo) : RepoDialog()
     data class Confirm(val url: String) : RepoDialog()
 }
 
 sealed class RepoScreenState {
-
     @Immutable
     data object Loading : RepoScreenState()
 
     @Immutable
     data class Success(
         val repos: ImmutableSet<ExtensionRepo>,
+        val iptvRepos: ImmutableList<IptvRepo> = persistentListOf(),
+        val iptvRefreshing: Boolean = false,
         val oldRepos: ImmutableSet<String>? = null,
         val dialog: RepoDialog? = null,
     ) : RepoScreenState() {
-
         val isEmpty: Boolean
             get() = repos.isEmpty()
     }
