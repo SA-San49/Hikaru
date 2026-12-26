@@ -21,6 +21,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -193,14 +195,25 @@ class AiManager(
                     "groq" -> callGroqStream(messages, apiKey, systemInstruction, withTools = true)
                     else -> error("Provider validation and dispatch became inconsistent")
                 }
-                response.flowOn(Dispatchers.IO + metrics).collect { chunk ->
-                    val safeChunk = redactSecrets(chunk, apiKey)
-                    if (safeChunk.isNotEmpty()) {
-                        metrics.charsEmitted.addAndGet(safeChunk.length)
-                        emit(safeChunk)
+                var upstreamError: String? = null
+                response
+                    .flowOn(Dispatchers.IO + metrics)
+                    .catch { e ->
+                        metrics.outcome = if (metrics.httpStatus?.let { it in 400..599 } == true) "http_error" else "exception"
+                        val detail = redactSecrets(e.message.orEmpty(), apiKey).take(200).ifBlank { e.javaClass.simpleName }
+                        logcat(LogPriority.ERROR, tag = "AiAssistant") { "AI request failed: $detail" }
+                        upstreamError = detail
                     }
-                }
-                if (metrics.charsEmitted.get() == 0) {
+                    .collect { chunk ->
+                        val safeChunk = redactSecrets(chunk, apiKey)
+                        if (safeChunk.isNotEmpty()) {
+                            metrics.charsEmitted.addAndGet(safeChunk.length)
+                            emit(safeChunk)
+                        }
+                    }
+                if (upstreamError != null) {
+                    emit("AI request failed: $upstreamError")
+                } else if (metrics.charsEmitted.get() == 0) {
                     metrics.outcome = "empty"
                     val safeModel = redactSecrets(model, apiKey).take(80)
                     emit(
@@ -215,11 +228,6 @@ class AiManager(
             } catch (e: CancellationException) {
                 metrics.outcome = if (metrics.httpStatus?.let { it in 400..599 } == true) "http_error" else "exception"
                 throw e
-            } catch (e: Exception) {
-                metrics.outcome = if (metrics.httpStatus?.let { it in 400..599 } == true) "http_error" else "exception"
-                val detail = redactSecrets(e.message.orEmpty(), apiKey).take(200).ifBlank { e.javaClass.simpleName }
-                logcat(LogPriority.ERROR, tag = "AiAssistant") { "AI request failed: $detail" }
-                emit("AI request failed: $detail")
             } finally {
                 logRequestMetrics(metrics, apiKey)
             }
@@ -266,13 +274,23 @@ class AiManager(
                     systemInstruction = systemInstruction,
                     withTools = withTools,
                 )
-                response.flowOn(Dispatchers.IO + metrics).collect { chunk ->
-                    val safeChunk = redactSecrets(chunk, apiKey)
-                    if (safeChunk.isNotEmpty()) {
-                        metrics.charsEmitted.addAndGet(safeChunk.length)
-                        emit(safeChunk)
+                var upstreamFailure: IllegalStateException? = null
+                response
+                    .flowOn(Dispatchers.IO + metrics)
+                    .catch { e ->
+                        metrics.outcome = if (metrics.httpStatus?.let { it in 400..599 } == true) "http_error" else "exception"
+                        val detail = redactSecrets(e.message.orEmpty(), apiKey).take(200).ifBlank { e.javaClass.simpleName }
+                        logcat(LogPriority.ERROR, tag = "MiniAgent") { "Mini Agent request failed: $detail" }
+                        upstreamFailure = IllegalStateException(detail, e)
                     }
-                }
+                    .collect { chunk ->
+                        val safeChunk = redactSecrets(chunk, apiKey)
+                        if (safeChunk.isNotEmpty()) {
+                            metrics.charsEmitted.addAndGet(safeChunk.length)
+                            emit(safeChunk)
+                        }
+                    }
+                upstreamFailure?.let { throw it }
                 if (metrics.charsEmitted.get() == 0) {
                     metrics.outcome = "empty"
                     throw IllegalStateException(
@@ -284,11 +302,6 @@ class AiManager(
             } catch (e: CancellationException) {
                 metrics.outcome = if (metrics.httpStatus?.let { it in 400..599 } == true) "http_error" else "exception"
                 throw e
-            } catch (e: Exception) {
-                metrics.outcome = if (metrics.httpStatus?.let { it in 400..599 } == true) "http_error" else "exception"
-                val detail = redactSecrets(e.message.orEmpty(), apiKey).take(200).ifBlank { e.javaClass.simpleName }
-                logcat(LogPriority.ERROR, tag = "MiniAgent") { "Mini Agent request failed: $detail" }
-                throw IllegalStateException(detail, e)
             } finally {
                 logRequestMetrics(metrics, apiKey)
             }
@@ -504,14 +517,29 @@ class AiManager(
                 else -> error("Unsupported AI provider '$engine'.")
             }
             try {
-                response.flowOn(requestMetrics).collect { chunk ->
-                    val safeChunk = redactSecrets(chunk, apiKey)
-                    if (safeChunk.isNotEmpty()) {
-                        requestMetrics.charsEmitted.addAndGet(safeChunk.length)
-                        emit(safeChunk)
+                var upstreamError: String? = null
+                response
+                    .flowOn(Dispatchers.IO + requestMetrics)
+                    .catch { e ->
+                        requestMetrics.outcome = if (requestMetrics.httpStatus?.let { it in 400..599 } == true) {
+                            "http_error"
+                        } else {
+                            "exception"
+                        }
+                        val detail = redactSecrets(e.message.orEmpty(), apiKey).take(200).ifBlank { e.javaClass.simpleName }
+                        logcat(LogPriority.ERROR, tag = "AiAssistant") { "AI statistics request failed: $detail" }
+                        upstreamError = detail
                     }
-                }
-                if (requestMetrics.charsEmitted.get() == 0 && requestMetrics.outcome == "ok") {
+                    .collect { chunk ->
+                        val safeChunk = redactSecrets(chunk, apiKey)
+                        if (safeChunk.isNotEmpty()) {
+                            requestMetrics.charsEmitted.addAndGet(safeChunk.length)
+                            emit(safeChunk)
+                        }
+                    }
+                if (upstreamError != null) {
+                    emit("AI statistics request failed: $upstreamError")
+                } else if (requestMetrics.charsEmitted.get() == 0 && requestMetrics.outcome == "ok") {
                     requestMetrics.outcome = "empty"
                 } else if (requestMetrics.charsEmitted.get() > 0 && requestMetrics.outcome == "ok") {
                     recordRequestSuccess()
@@ -519,21 +547,12 @@ class AiManager(
             } catch (e: CancellationException) {
                 requestMetrics.outcome = "exception"
                 throw e
-            } catch (e: Exception) {
-                requestMetrics.outcome = if (requestMetrics.httpStatus?.let { it in 400..599 } == true) {
-                    "http_error"
-                } else {
-                    "exception"
-                }
-                val detail = redactSecrets(e.message.orEmpty(), apiKey).take(200).ifBlank { e.javaClass.simpleName }
-                logcat(LogPriority.ERROR, tag = "AiAssistant") { "AI statistics request failed: $detail" }
-                emit("AI statistics request failed: $detail")
             }
         } finally {
             metrics?.let { logRequestMetrics(it, requestApiKey) }
             statsInFlight.set(false)
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     private suspend fun recordRequestSuccess() = withIOContext {
         requestStatsMutex.withLock {
@@ -1163,19 +1182,32 @@ class AiManager(
             if (cause is CancellationException) call.cancel()
         }
         val requestDiagnostics = coroutineContext[AiRequestDiagnostics]
-        return withContext(Dispatchers.IO) {
-            try {
-                call.execute().use { response ->
+        // Do NOT wrap block(response) in withContext(...): streaming callers invoke Flow.emit()
+        // inside block(response), and changing coroutine context violates SafeCollector invariants.
+        // Callers dispatch onto Dispatchers.IO via flowOn(Dispatchers.IO + metrics) or withIOContext.
+        return try {
+            call.execute().use { response ->
                 requestDiagnostics?.httpStatus = response.code
                 requestDiagnostics?.outcome = if (response.isSuccessful) "ok" else "http_error"
                 block(response)
             }
-            } catch (e: Exception) {
-                coroutineContext.ensureActive()
-                throw e
-            } finally {
-                cancellationHandle.dispose()
-            }
+        } catch (e: Exception) {
+            coroutineContext.ensureActive()
+            throw e
+        } finally {
+            cancellationHandle.dispose()
+        }
+    }
+
+    private class DownstreamEmitException(cause: Throwable) : Exception(cause)
+
+    private suspend fun <T> FlowCollector<T>.emitSafe(value: T) {
+        try {
+            emit(value)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw DownstreamEmitException(e)
         }
     }
 
@@ -1299,14 +1331,14 @@ class AiManager(
                             if (!chunk.error.isNullOrBlank()) {
                                 emittedInAttempt = true
                                 currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "http_error"
-                                emit("Gemini error: ${redactSecrets(chunk.error, key).take(200)}")
+                                emitSafe("Gemini error: ${redactSecrets(chunk.error, key).take(200)}")
                             } else if (chunk.text.isNotEmpty()) {
                                 emittedInAttempt = true
-                                emit(chunk.text)
+                                emitSafe(chunk.text)
                             } else if (!chunk.blockedReason.isNullOrBlank()) {
                                 emittedInAttempt = true
                                 currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "empty"
-                                emit("Gemini blocked this response: ${chunk.blockedReason}. Try rephrasing the request.")
+                                emitSafe("Gemini blocked this response: ${chunk.blockedReason}. Try rephrasing the request.")
                             }
                         }
                         if (!sawSseData) {
@@ -1319,12 +1351,14 @@ class AiManager(
                                 if (extractNonSseErrorMessage(nonSseBody.toString()) != null) {
                                     currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "http_error"
                                 }
-                                emit(redactSecrets(fallbackText, key))
+                                emitSafe(redactSecrets(fallbackText, key))
                             }
                         }
                     }
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: DownstreamEmitException) {
+                    throw e.cause ?: e
                 } catch (e: Exception) {
                     keyFailures[key] = System.currentTimeMillis()
                     currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "exception"
@@ -1566,7 +1600,7 @@ class AiManager(
         try {
             executeCancellable(request) { response ->
                 if (!response.isSuccessful) {
-                    emit(providerError(response, "Anthropic", apiKey))
+                    emitSafe(providerError(response, "Anthropic", apiKey))
                     emittedText = true
                     return@executeCancellable
                 }
@@ -1590,15 +1624,17 @@ class AiManager(
                         if (!errorMessage.isNullOrBlank()) {
                             emittedText = true
                             currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "http_error"
-                            emit("Anthropic error: ${redactSecrets(errorMessage, apiKey).take(200)}")
+                            emitSafe("Anthropic error: ${redactSecrets(errorMessage, apiKey).take(200)}")
                         } else {
                             val text = chunk.delta?.text
                             if (!text.isNullOrEmpty()) {
                                 emittedText = true
-                                emit(text)
+                                emitSafe(text)
                             }
                         }
                     } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: DownstreamEmitException) {
                         throw e
                     } catch (_: Exception) {
                         logInvalidStreamPayload("Anthropic", data, apiKey)
@@ -1611,12 +1647,14 @@ class AiManager(
                         if (extractNonSseErrorMessage(nonSseBody.toString()) != null) {
                             currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "http_error"
                         }
-                        emit(redactSecrets(fallbackText, apiKey))
+                        emitSafe(redactSecrets(fallbackText, apiKey))
                     }
                 }
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: DownstreamEmitException) {
+            throw e.cause ?: e
         } catch (e: Exception) {
             currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "exception"
             emit(providerConnectionError("Anthropic", apiKey, e))
@@ -1695,7 +1733,7 @@ class AiManager(
         try {
             executeCancellable(request) { response ->
                 if (!response.isSuccessful) {
-                    emit(providerError(response, providerName, apiKey))
+                    emitSafe(providerError(response, providerName, apiKey))
                     emittedText = true
                     return@executeCancellable
                 }
@@ -1720,13 +1758,13 @@ class AiManager(
                     val error = chunk.error
                     if (!error.isNullOrBlank()) {
                         currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "http_error"
-                        emit("$providerName error: ${redactSecrets(error, apiKey).take(200)}")
+                        emitSafe("$providerName error: ${redactSecrets(error, apiKey).take(200)}")
                         emittedText = true
                     }
                     val content = chunk.content
                     if (!content.isNullOrEmpty()) {
                         emittedText = true
-                        emit(content)
+                        emitSafe(content)
                     }
                     val reasoning = chunk.reasoning
                     if (!reasoning.isNullOrEmpty()) reasoningText.append(reasoning)
@@ -1738,16 +1776,18 @@ class AiManager(
                         if (extractNonSseErrorMessage(nonSseBody.toString()) != null) {
                             currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "http_error"
                         }
-                        emit(redactSecrets(fallbackText, apiKey))
+                        emitSafe(redactSecrets(fallbackText, apiKey))
                     }
                 }
                 if (!emittedText && reasoningText.isNotEmpty()) {
                     emittedText = true
-                    emit(redactSecrets(reasoningText.toString(), apiKey))
+                    emitSafe(redactSecrets(reasoningText.toString(), apiKey))
                 }
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: DownstreamEmitException) {
+            throw e.cause ?: e
         } catch (e: Exception) {
             currentCoroutineContext()[AiRequestDiagnostics]?.outcome = "exception"
             emit(providerConnectionError(providerName, apiKey, e))
