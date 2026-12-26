@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -197,7 +198,7 @@ private fun IptvRepoListItem(
                 }
             }
             IconButton(
-                onClick = { context.copyToClipboard(safeUrl, safeUrl) },
+                onClick = { val copyValue = IptvRepoUrlHelper.copyUrl(repo); context.copyToClipboard(copyValue, copyValue) },
             ) {
                 Icon(imageVector = Icons.Outlined.ContentCopy, contentDescription = stringResource(MR.strings.action_copy_to_clipboard))
             }
@@ -212,7 +213,7 @@ private fun IptvRepoListItem(
 fun IptvRepoCreateDialog(
     onDismissRequest: () -> Unit,
     onCreateM3uOrJson: (url: String, name: String?, userAgent: String?) -> Unit,
-    onCreateXtream: (name: String, serverUrl: String, username: String, password: String, streamFormat: String, userAgent: String?) -> Unit,
+    onCreateXtream: (name: String, serverUrl: String, username: String, password: String, streamFormat: String, userAgent: String?, allowInsecureHttp: Boolean) -> Unit,
 ) {
     var mode by remember { mutableIntStateOf(0) } // 0 = M3U / JSON, 1 = Xtream Codes
     var name by remember { mutableStateOf("") }
@@ -221,11 +222,13 @@ fun IptvRepoCreateDialog(
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var streamFormat by remember { mutableStateOf("m3u8") }
+    var allowInsecureHttp by remember { mutableStateOf(false) }
+    val isInsecureXtream = mode == 1 && IptvRepoUrlHelper.isInsecureHttpUrl(url)
 
     val canSubmit = if (mode == 0) {
         url.trim().isNotEmpty()
     } else {
-        url.trim().isNotEmpty() && username.trim().isNotEmpty() && password.trim().isNotEmpty()
+        url.trim().isNotEmpty() && username.trim().isNotEmpty() && password.trim().isNotEmpty() && (!isInsecureXtream || allowInsecureHttp)
     }
 
     AlertDialog(
@@ -307,6 +310,12 @@ fun IptvRepoCreateDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (isInsecureXtream) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { allowInsecureHttp = !allowInsecureHttp }) {
+                            Checkbox(checked = allowInsecureHttp, onCheckedChange = { allowInsecureHttp = it })
+                            Text("Allow sending Xtream credentials over unencrypted HTTP", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -338,6 +347,7 @@ fun IptvRepoCreateDialog(
                             password.trim(),
                             streamFormat,
                             userAgent.trim().takeIf { it.isNotEmpty() },
+                            allowInsecureHttp,
                         )
                     }
                     onDismissRequest()

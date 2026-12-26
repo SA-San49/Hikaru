@@ -78,6 +78,8 @@ import tachiyomi.presentation.core.components.material.padding
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
+private const val GROUP_ALL_SENTINEL = "__iptv_all_groups__"
+
 private enum class IptvScopeFilter(val label: String) {
     ALL("All"),
     FAVORITES("Favorites"),
@@ -103,7 +105,7 @@ fun IptvBrowseContent(
     var searchQuery by rememberSaveable { mutableStateOf<String?>(null) }
     var scopeFilterName by rememberSaveable { mutableStateOf(IptvScopeFilter.ALL.name) }
     var selectedRepoId by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectedGroup by rememberSaveable { mutableStateOf("All") }
+    var selectedGroup by rememberSaveable { mutableStateOf(GROUP_ALL_SENTINEL) }
     var showRepoMenu by remember { mutableStateOf(false) }
 
     val scopeFilter = remember(scopeFilterName) {
@@ -140,18 +142,18 @@ fun IptvBrowseContent(
         scopedChannels.forEach { ch ->
             counts[ch.groupTitle] = (counts[ch.groupTitle] ?: 0) + 1
         }
-        listOf("All" to scopedChannels.size) +
-            counts.entries.sortedByDescending { it.value }.take(40).map { it.key to it.value }
+        listOf(GROUP_ALL_SENTINEL to scopedChannels.size) +
+            counts.entries.sortedByDescending { it.value }.map { it.key to it.value }
     }
 
     LaunchedEffect(groups, selectedGroup) {
-        if (selectedGroup != "All" && groups.none { it.first == selectedGroup }) {
-            selectedGroup = "All"
+        if (selectedGroup != GROUP_ALL_SENTINEL && groups.none { it.first == selectedGroup }) {
+            selectedGroup = GROUP_ALL_SENTINEL
         }
     }
 
     val filteredChannels = remember(scopedChannels, selectedGroup, searchQuery) {
-        val byGroup = if (selectedGroup == "All") {
+        val byGroup = if (selectedGroup == GROUP_ALL_SENTINEL) {
             scopedChannels
         } else {
             scopedChannels.filter { it.groupTitle == selectedGroup }
@@ -270,7 +272,8 @@ fun IptvBrowseContent(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     groups.forEach { (group, count) ->
-                        FilterChip(selected = selectedGroup == group, onClick = { selectedGroup = group }, label = { Text("$group ($count)") })
+                        val label = if (group == GROUP_ALL_SENTINEL) "All" else group
+                        FilterChip(selected = selectedGroup == group, onClick = { selectedGroup = group }, label = { Text("$label ($count)") })
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
@@ -331,18 +334,20 @@ fun IptvBrowseContent(
                                     context.toast("Unsupported stream URL scheme")
                                     return@IptvChannelRow
                                 }
-                                val mime = when {
-                                    channel.streamUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true) -> "application/x-mpegURL"
-                                    else -> "video/*"
+                                scope.launch { repository.recordRecent(channel.id) }
+                                val mime = if (channel.streamUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) "application/x-mpegURL" else "video/*"
+                                val headerPairs = buildList {
+                                    channel.userAgent?.let { add("User-Agent"); add(it) }
+                                    channel.referrer?.let { add("Referer"); add(it) }
+                                    channel.origin?.let { add("Origin"); add(it) }
                                 }
                                 val extIntent = Intent(Intent.ACTION_VIEW).apply {
                                     setDataAndType(Uri.parse(channel.streamUrl), mime)
+                                    if (headerPairs.isNotEmpty()) putExtra("headers", headerPairs.toTypedArray())
+                                    channel.userAgent?.let { putExtra("user-agent", it) }
                                 }
-                                runCatching {
-                                    context.startActivity(Intent.createChooser(extIntent, channel.name))
-                                }.onFailure {
-                                    context.toast("No external player found")
-                                }
+                                runCatching { context.startActivity(Intent.createChooser(extIntent, channel.name)) }
+                                    .onFailure { context.toast("No external player found") }
                             },
                             onCopyUrl = {
                                 val safe = IptvRepoUrlHelper.redactQueryCredentials(channel.streamUrl)

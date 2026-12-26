@@ -15,39 +15,70 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
+import okhttp3.CacheControl
+import okhttp3.CookieJar
 import okhttp3.Headers
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.logging.HttpLoggingInterceptor
 import tachiyomi.core.common.util.system.logcat
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.StringReader
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 
 class IptvRepository(
     context: Context,
-    private val networkHelper: NetworkHelper,
+    networkHelper: NetworkHelper,
     private val json: Json,
 ) {
-
     private val storageDir = File(context.filesDir, "iptv")
     private val stateFile = File(storageDir, "iptv_state.json")
     private val stateMutex = Mutex()
     private val refreshMutex = Mutex()
+    private val repoGenerations = HashMap<String, Long>()
+
+    // Isolated client: no WebView cookies, no shared cache, no debug header/URL logging.
+    private val iptvClient: OkHttpClient = networkHelper.client.newBuilder()
+        .cookieJar(CookieJar.NO_COOKIES)
+        .cache(null)
+        .apply {
+            interceptors().removeAll { it is HttpLoggingInterceptor }
+            networkInterceptors().removeAll { it is HttpLoggingInterceptor }
+        }
+        .build()
+
+    // Catalog-supplied playlist client additionally blocks loopback/private-network targets & redirects.
+    private val publicOnlyCatalogClient: OkHttpClient = iptvClient.newBuilder()
+        .addNetworkInterceptor(
+            Interceptor { chain ->
+                val connection = chain.connection()
+                val address = connection?.socket()?.inetAddress
+                val host = chain.request().url.host
+                if ((address != null && IptvRepoUrlHelper.isNonPublicAddress(address)) ||
+                    IptvRepoUrlHelper.isPrivateOrLoopbackHost(host)
+                ) {
+                    throw IOException("Blocked private or loopback IPTV catalog playlist host")
+                }
+                chain.proceed(chain.request())
+            },
+        )
+        .build()
 
     private val _repos = MutableStateFlow<List<IptvRepo>>(emptyList())
     val repos: StateFlow<List<IptvRepo>> = _repos.asStateFlow()
-
     private val _channels = MutableStateFlow<List<IptvChannel>>(emptyList())
     val channels: StateFlow<List<IptvChannel>> = _channels.asStateFlow()
-
     private val _favoriteIds = MutableStateFlow<Set<String>>(emptySet())
     val favoriteIds: StateFlow<Set<String>> = _favoriteIds.asStateFlow()
-
     private val _recentIds = MutableStateFlow<List<String>>(emptyList())
     val recentIds: StateFlow<List<String>> = _recentIds.asStateFlow()
-
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
@@ -65,37 +96,34 @@ class IptvRepository(
                 _favoriteIds.value = userState.favoriteChannelIds
                 _recentIds.value = userState.recentChannelIds
                 _channels.value = loadCachedChannelsLocked(userState.repos)
+                userState.repos.forEach { repoGenerations[it.id] = 1L }
                 loaded = true
             }
         }
     }
 
-    suspend fun addM3uOrJsonRepo(
-        rawUrl: String,
-        customName: String? = null,
-        userAgent: String? = null,
-    ): AddResult {
+    suspend fun addM3uOrJsonRepo(rawUrl: String, customName: String? = null, userAgent: String? = null): AddResult {
         ensureLoaded()
         val normalized = IptvRepoUrlHelper.normalizeHttpUrl(rawUrl) ?: return AddResult.InvalidUrl
         val repoId = IptvRepoUrlHelper.stableId("iptv", normalized)
-        val type = IptvRepoUrlHelper.detectRepoType(normalized)
+        val hasCustomName = !customName.isNullOrBlank()
         val name = customName?.trim()?.takeIf { it.isNotBlank() } ?: IptvRepoUrlHelper.deriveRepoName(normalized)
-        val cleanUa = IptvRepoUrlHelper.sanitizeHeaderValue(userAgent)
-
         val repo = IptvRepo(
             id = repoId,
             name = name,
             url = normalized,
-            type = type,
-            userAgent = cleanUa,
+            type = IptvRepoUrlHelper.detectRepoType(normalized),
+            userAgent = IptvRepoUrlHelper.sanitizeHeaderValue(userAgent),
+            hasCustomName = hasCustomName,
         )
         val added = stateMutex.withLock {
             if (_repos.value.any { it.id == repoId || it.url.equals(normalized, ignoreCase = true) }) {
                 return AddResult.AlreadyExists
             }
-            val updated = _repos.value + repo
-            _repos.value = updated
-            persistStateLocked()
+            val nextRepos = _repos.value + repo
+            persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
+            _repos.value = nextRepos
+            bumpGenerationLocked(repo.id)
             repo
         }
         refreshRepo(added.id)
@@ -109,6 +137,7 @@ class IptvRepository(
         password: String,
         streamFormat: String = "m3u8",
         userAgent: String? = null,
+        allowInsecureHttp: Boolean = false,
     ): AddResult {
         ensureLoaded()
         val playlistUrl = IptvRepoUrlHelper.buildXtreamPlaylistUrl(
@@ -116,53 +145,86 @@ class IptvRepository(
             username = username,
             password = password,
             streamFormat = streamFormat,
+            allowInsecureHttp = allowInsecureHttp,
         ) ?: return AddResult.InvalidUrl
         val normalizedServer = serverUrl.trim().trimEnd('/').lowercase(Locale.US)
-        val repoId = IptvRepoUrlHelper.stableId("xtream", "$normalizedServer|${username.trim()}")
+        val cleanUser = username.trim()
+        val cleanPass = password.trim()
+        val cleanFormat = if (streamFormat.equals("ts", ignoreCase = true)) "ts" else "m3u8"
+        val cleanUa = IptvRepoUrlHelper.sanitizeHeaderValue(userAgent)
+        val repoId = IptvRepoUrlHelper.stableId("xtream", "$normalizedServer|$cleanUser")
+        val hasCustomName = name.isNotBlank()
         val displayName = name.trim().ifBlank { IptvRepoUrlHelper.deriveRepoName(serverUrl.trim()) }
-        val repo = IptvRepo(
-            id = repoId,
-            name = displayName,
-            url = playlistUrl,
-            type = IptvRepoType.XTREAM,
-            userAgent = IptvRepoUrlHelper.sanitizeHeaderValue(userAgent),
-            username = username.trim(),
-            password = password.trim(),
-            streamFormat = if (streamFormat.equals("ts", ignoreCase = true)) "ts" else "m3u8",
-        )
-        val added = stateMutex.withLock {
-            if (_repos.value.any { it.id == repoId }) {
-                return AddResult.AlreadyExists
+        val target = stateMutex.withLock {
+            val existing = _repos.value.firstOrNull { it.id == repoId }
+            val saved = if (existing != null) {
+                existing.copy(
+                    name = if (hasCustomName) displayName else existing.name,
+                    url = playlistUrl,
+                    password = cleanPass,
+                    streamFormat = cleanFormat,
+                    userAgent = cleanUa ?: existing.userAgent,
+                    hasCustomName = existing.hasCustomName || hasCustomName,
+                    lastError = null,
+                )
+            } else {
+                IptvRepo(
+                    id = repoId,
+                    name = displayName,
+                    url = playlistUrl,
+                    type = IptvRepoType.XTREAM,
+                    userAgent = cleanUa,
+                    username = cleanUser,
+                    password = cleanPass,
+                    streamFormat = cleanFormat,
+                    hasCustomName = hasCustomName,
+                )
             }
-            val updated = _repos.value + repo
-            _repos.value = updated
-            persistStateLocked()
-            repo
+            val nextRepos = if (existing != null) {
+                _repos.value.map { if (it.id == repoId) saved else it }
+            } else {
+                _repos.value + saved
+            }
+            persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
+            _repos.value = nextRepos
+            bumpGenerationLocked(saved.id)
+            saved to (existing != null)
         }
-        refreshRepo(added.id)
-        return AddResult.Success(added)
+        refreshRepo(target.first.id)
+        return if (target.second) AddResult.Updated(target.first) else AddResult.Success(target.first)
     }
 
     suspend fun deleteRepo(repoId: String) {
         ensureLoaded()
         stateMutex.withLock {
-            val updatedRepos = _repos.value.filterNot { it.id == repoId }
-            _repos.value = updatedRepos
-            withContext(Dispatchers.IO) {
-                cacheFileFor(repoId).delete()
+            val cachedIds = withContext(Dispatchers.IO) {
+                val file = cacheFileFor(repoId)
+                if (!file.exists()) emptySet()
+                else runCatching { json.decodeFromString<List<IptvChannel>>(file.readText(Charsets.UTF_8)) }
+                    .getOrNull()?.map { it.id }?.toSet().orEmpty()
             }
+            val removedIds = _channels.value.filter { it.repoId == repoId }.map { it.id }.toSet() + cachedIds
+            val nextRepos = _repos.value.filterNot { it.id == repoId }
+            val nextFavorites = _favoriteIds.value - removedIds
+            val nextRecents = _recentIds.value.filterNot { it in removedIds }
+            // Persist state BEFORE deleting cache so a failed save never leaves an empty restored repo.
+            persistStateSnapshot(nextRepos, nextFavorites, nextRecents)
+            _repos.value = nextRepos
+            _favoriteIds.value = nextFavorites
+            _recentIds.value = nextRecents
             _channels.value = _channels.value.filterNot { it.repoId == repoId }
-            persistStateLocked()
+            repoGenerations.remove(repoId)
+            withContext(Dispatchers.IO) { cacheFileFor(repoId).delete() }
         }
     }
 
     suspend fun toggleRepoVisibility(repoId: String, isVisible: Boolean) {
         ensureLoaded()
         stateMutex.withLock {
-            val updated = _repos.value.map { if (it.id == repoId) it.copy(isVisible = isVisible) else it }
-            _repos.value = updated
-            _channels.value = loadCachedChannelsLocked(updated)
-            persistStateLocked()
+            val nextRepos = _repos.value.map { if (it.id == repoId) it.copy(isVisible = isVisible) else it }
+            persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
+            _repos.value = nextRepos
+            _channels.value = withContext(Dispatchers.IO) { loadCachedChannelsLocked(nextRepos) }
         }
     }
 
@@ -170,17 +232,18 @@ class IptvRepository(
         ensureLoaded()
         stateMutex.withLock {
             val current = _favoriteIds.value
-            _favoriteIds.value = if (channelId in current) current - channelId else current + channelId
-            persistStateLocked()
+            val next = if (channelId in current) current - channelId else current + channelId
+            persistStateSnapshot(_repos.value, next, _recentIds.value)
+            _favoriteIds.value = next
         }
     }
 
     suspend fun recordRecent(channelId: String) {
         ensureLoaded()
         stateMutex.withLock {
-            val updated = (listOf(channelId) + _recentIds.value.filterNot { it == channelId }).take(MAX_RECENTS)
-            _recentIds.value = updated
-            persistStateLocked()
+            val next = (listOf(channelId) + _recentIds.value.filterNot { it == channelId }).take(MAX_RECENTS)
+            persistStateSnapshot(_repos.value, _favoriteIds.value, next)
+            _recentIds.value = next
         }
     }
 
@@ -189,10 +252,10 @@ class IptvRepository(
         refreshMutex.withLock {
             _isRefreshing.value = true
             try {
-                val snapshot = _repos.value.filter { it.isVisible }
-                snapshot.forEach { repo ->
-                    refreshRepoInternal(repo)
+                val snapshot = stateMutex.withLock {
+                    _repos.value.filter { it.isVisible }.map { it to (repoGenerations[it.id] ?: 0L) }
                 }
+                snapshot.forEach { (repo, gen) -> refreshRepoInternal(repo, gen) }
             } finally {
                 _isRefreshing.value = false
             }
@@ -202,37 +265,38 @@ class IptvRepository(
     suspend fun refreshRepo(repoId: String) {
         ensureLoaded()
         refreshMutex.withLock {
-            val repo = _repos.value.firstOrNull { it.id == repoId } ?: return
+            val target = stateMutex.withLock {
+                _repos.value.firstOrNull { it.id == repoId }?.let { it to (repoGenerations[it.id] ?: 0L) }
+            } ?: return
             _isRefreshing.value = true
             try {
-                refreshRepoInternal(repo)
+                refreshRepoInternal(target.first, target.second)
             } finally {
                 _isRefreshing.value = false
             }
         }
     }
 
-    private suspend fun refreshRepoInternal(repo: IptvRepo) {
+    private suspend fun refreshRepoInternal(repo: IptvRepo, generation: Long) {
         try {
             val fetchResult = withContext(Dispatchers.IO) {
                 when (repo.type) {
                     IptvRepoType.JSON_REPO -> fetchJsonRepo(repo)
                     IptvRepoType.M3U, IptvRepoType.XTREAM -> {
-                        val parsed = fetchM3u(repo.url, repo.id, repo.name, repo.userAgent)
+                        val parsed = fetchM3u(repo.url, repo.id, repo.name, repo.userAgent, iptvClient)
                         FetchResult(channels = parsed)
                     }
                 }
             }
             stateMutex.withLock {
-                // Only apply if the repo wasn't deleted during the network fetch.
+                // Discard stale fetch results if repo was deleted or reconfigured mid-request.
                 val currentRepo = _repos.value.firstOrNull { it.id == repo.id } ?: return
-                withContext(Dispatchers.IO) {
-                    writeAtomic(cacheFileFor(repo.id), json.encodeToString(fetchResult.channels))
-                }
-                val updatedRepos = _repos.value.map {
+                if ((repoGenerations[repo.id] ?: 0L) != generation) return
+                val nextRepos = _repos.value.map {
                     if (it.id == currentRepo.id) {
+                        val resolved = if (it.hasCustomName) it.name else fetchResult.resolvedName?.takeIf { n -> n.isNotBlank() } ?: it.name
                         it.copy(
-                            name = fetchResult.resolvedName?.takeIf { n -> n.isNotBlank() } ?: it.name,
+                            name = resolved,
                             author = fetchResult.author ?: it.author,
                             website = fetchResult.website ?: it.website,
                             lastUpdatedMs = System.currentTimeMillis(),
@@ -243,52 +307,55 @@ class IptvRepository(
                         it
                     }
                 }
-                _repos.value = updatedRepos
-                _channels.value = loadCachedChannelsLocked(updatedRepos)
-                persistStateLocked()
+                withContext(Dispatchers.IO) {
+                    writeAtomic(cacheFileFor(repo.id), json.encodeToString(fetchResult.channels))
+                }
+                persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
+                _repos.value = nextRepos
+                _channels.value = withContext(Dispatchers.IO) { loadCachedChannelsLocked(nextRepos) }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val safeMessage = (e.message ?: "Failed to refresh playlist")
-                .let { msg ->
-                    val pass = repo.password
-                    if (!pass.isNullOrBlank()) msg.replace(pass, "***") else msg
-                }
-            val errType = e::class.simpleName ?: "Exception"
-            logcat(LogPriority.ERROR) { "IPTV refresh failed for ${repo.name} ($errType): $safeMessage" }
+            val safeMessage = IptvRepoUrlHelper.redactTextCredentials(
+                e.message ?: "Failed to refresh playlist",
+                password = repo.password,
+                username = repo.username,
+            )
+            logcat(LogPriority.ERROR) { "IPTV refresh failed for ${repo.name} (${e::class.simpleName}): $safeMessage" }
             stateMutex.withLock {
-                if (_repos.value.none { it.id == repo.id }) return
-                _repos.value = _repos.value.map {
-                    if (it.id == repo.id) it.copy(lastError = safeMessage) else it
-                }
-                persistStateLocked()
+                if (_repos.value.none { it.id == repo.id } || (repoGenerations[repo.id] ?: 0L) != generation) return
+                val nextRepos = _repos.value.map { if (it.id == repo.id) it.copy(lastError = safeMessage) else it }
+                runCatching { persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value) }
+                _repos.value = nextRepos
             }
         }
     }
 
     private suspend fun fetchJsonRepo(repo: IptvRepo): FetchResult {
-        val rawJson = downloadBoundedText(repo.url, repo.userAgent, MAX_JSON_BYTES)
+        val rawJson = downloadBoundedText(repo.url, repo.userAgent, MAX_JSON_BYTES, iptvClient)
         val catalog = json.decodeFromString<IptvCatalogJson>(rawJson)
-        val playlists = catalog.playlists.take(MAX_CATALOG_PLAYLISTS)
         val merged = ArrayList<IptvChannel>()
         val seenUrls = HashSet<String>()
         var nextNumber = 1
-        playlists.forEach { entry ->
+        catalog.playlists.take(MAX_CATALOG_PLAYLISTS).forEach { entry ->
             if (merged.size >= IptvM3uParser.DEFAULT_MAX_CHANNELS) return@forEach
             val playlistUrl = entry.url?.let { IptvRepoUrlHelper.normalizeHttpUrl(it) } ?: return@forEach
             val parsed = fetchM3u(
                 url = playlistUrl,
                 repoId = repo.id,
-                repoName = catalog.name?.takeIf { it.isNotBlank() } ?: repo.name,
+                repoName = if (repo.hasCustomName) repo.name else catalog.name?.takeIf { it.isNotBlank() } ?: repo.name,
                 userAgent = entry.userAgent ?: repo.userAgent,
+                client = publicOnlyCatalogClient,
                 startingNumber = nextNumber,
                 maxChannels = (IptvM3uParser.DEFAULT_MAX_CHANNELS - merged.size).coerceAtLeast(0),
             )
+            val fallbackGroup = entry.category?.trim()?.takeIf { it.isNotEmpty() }
+                ?: entry.name?.trim()?.takeIf { it.isNotEmpty() }
             parsed.forEach { channel ->
                 if (seenUrls.add(channel.streamUrl)) {
-                    val grouped = if (!entry.category.isNullOrBlank() && channel.groupTitle == "General") {
-                        channel.copy(groupTitle = entry.category.trim())
+                    val grouped = if (fallbackGroup != null && channel.groupTitle == "General") {
+                        channel.copy(groupTitle = fallbackGroup)
                     } else {
                         channel
                     }
@@ -296,15 +363,9 @@ class IptvRepository(
                     nextNumber++
                 }
             }
-            if (merged.size >= IptvM3uParser.DEFAULT_MAX_CHANNELS) return@forEach
         }
         val safeWebsite = catalog.website?.let { IptvRepoUrlHelper.normalizeHttpUrl(it) }
-        return FetchResult(
-            channels = merged,
-            resolvedName = catalog.name?.takeIf { it.isNotBlank() },
-            author = catalog.author?.takeIf { it.isNotBlank() },
-            website = safeWebsite,
-        )
+        return FetchResult(merged, catalog.name?.takeIf { it.isNotBlank() }, catalog.author?.takeIf { it.isNotBlank() }, safeWebsite)
     }
 
     private suspend fun fetchM3u(
@@ -312,35 +373,23 @@ class IptvRepository(
         repoId: String,
         repoName: String,
         userAgent: String?,
+        client: OkHttpClient,
         startingNumber: Int = 1,
         maxChannels: Int = IptvM3uParser.DEFAULT_MAX_CHANNELS,
     ): List<IptvChannel> {
-        val text = downloadBoundedText(url, userAgent, MAX_PLAYLIST_BYTES)
+        val text = downloadBoundedText(url, userAgent, MAX_PLAYLIST_BYTES, client)
         return BufferedReader(StringReader(text)).use { reader ->
-            IptvM3uParser.parse(
-                reader = reader,
-                repoId = repoId,
-                repoName = repoName,
-                defaultUserAgent = userAgent,
-                startingChannelNumber = startingNumber,
-                maxChannels = maxChannels,
-            )
+            IptvM3uParser.parse(reader, repoId, repoName, userAgent, startingNumber, maxChannels)
         }
     }
 
-    private suspend fun downloadBoundedText(url: String, userAgent: String?, maxBytes: Int): String {
+    private suspend fun downloadBoundedText(url: String, userAgent: String?, maxBytes: Int, client: OkHttpClient): String {
         val headersBuilder = Headers.Builder()
-        IptvRepoUrlHelper.sanitizeHeaderValue(userAgent)?.let {
-            headersBuilder.add("User-Agent", it)
-        }
-        val request = GET(url, headers = headersBuilder.build())
-        val response = networkHelper.client.newCall(request).await()
-        return response.use { res ->
-            if (!res.isSuccessful) {
-                throw IOException("HTTP ${res.code} while loading IPTV playlist")
-            }
-            val bytes = res.body.byteStream().use { readUpTo(it, maxBytes) }
-            bytes.toString(Charsets.UTF_8)
+        IptvRepoUrlHelper.sanitizeHeaderValue(userAgent)?.let { headersBuilder.add("User-Agent", it) }
+        val request = GET(url, headers = headersBuilder.build(), cache = CacheControl.FORCE_NETWORK)
+        return client.newCall(request).await().use { res ->
+            if (!res.isSuccessful) throw IOException("HTTP ${res.code} while loading IPTV playlist")
+            res.body.byteStream().use { readUpTo(it, maxBytes) }.toString(Charsets.UTF_8)
         }
     }
 
@@ -352,12 +401,14 @@ class IptvRepository(
             val read = input.read(buffer)
             if (read == -1) break
             total += read
-            if (total > maxBytes) {
-                throw IOException("Playlist exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MiB)")
-            }
+            if (total > maxBytes) throw IOException("Playlist exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MiB)")
             out.write(buffer, 0, read)
         }
         return out.toByteArray()
+    }
+
+    private fun bumpGenerationLocked(repoId: String) {
+        repoGenerations[repoId] = (repoGenerations[repoId] ?: 0L) + 1L
     }
 
     private fun readStateLocked(): IptvUserState {
@@ -370,15 +421,13 @@ class IptvRepository(
         }
     }
 
-    private suspend fun persistStateLocked() {
-        val snapshot = IptvUserState(
-            repos = _repos.value,
-            favoriteChannelIds = _favoriteIds.value,
-            recentChannelIds = _recentIds.value,
-        )
-        withContext(Dispatchers.IO) {
-            writeAtomic(stateFile, json.encodeToString(snapshot))
-        }
+    private suspend fun persistStateSnapshot(
+        repos: List<IptvRepo>,
+        favorites: Set<String>,
+        recents: List<String>,
+    ) {
+        val payload = json.encodeToString(IptvUserState(repos, favorites, recents))
+        withContext(Dispatchers.IO) { writeAtomic(stateFile, payload) }
     }
 
     private fun loadCachedChannelsLocked(repos: List<IptvRepo>): List<IptvChannel> {
@@ -386,29 +435,32 @@ class IptvRepository(
         repos.filter { it.isVisible }.forEach { repo ->
             val file = cacheFileFor(repo.id)
             if (!file.exists()) return@forEach
-            runCatching {
-                json.decodeFromString<List<IptvChannel>>(file.readText(Charsets.UTF_8))
-            }.onSuccess { list ->
-                merged.addAll(list)
-            }.onFailure { e ->
-                logcat(LogPriority.WARN, e) { "Failed to read cached channels for ${repo.name}" }
-            }
+            runCatching { json.decodeFromString<List<IptvChannel>>(file.readText(Charsets.UTF_8)) }
+                .onSuccess { merged.addAll(it) }
+                .onFailure { e -> logcat(LogPriority.WARN, e) { "Failed to read cached channels for ${repo.name}" } }
         }
         return merged
     }
 
-    private fun cacheFileFor(repoId: String): File {
-        val safeId = repoId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        return File(storageDir, "cache_$safeId.json")
-    }
+    private fun cacheFileFor(repoId: String): File =
+        File(storageDir, "cache_${repoId.replace(Regex("[^A-Za-z0-9_-]"), "_")}.json")
 
     private fun writeAtomic(target: File, content: String) {
         storageDir.mkdirs()
         val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(content, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content, Charsets.UTF_8)
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.fd.sync()
+            }
+            try {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (e: Exception) {
             tmp.delete()
+            throw e
         }
     }
 
@@ -421,6 +473,7 @@ class IptvRepository(
 
     sealed class AddResult {
         data class Success(val repo: IptvRepo) : AddResult()
+        data class Updated(val repo: IptvRepo) : AddResult()
         data object InvalidUrl : AddResult()
         data object AlreadyExists : AddResult()
     }

@@ -40,6 +40,8 @@ class ExtensionReposScreenModel(
 
     private val _events: Channel<RepoEvent> = Channel(Int.MAX_VALUE)
     val events = _events.receiveAsFlow()
+    @Volatile
+    private var pendingDialog: RepoDialog? = null
 
     init {
         screenModelScope.launchIO {
@@ -52,7 +54,8 @@ class ExtensionReposScreenModel(
                 Triple(repos, iptvRepos, iptvRefreshing)
             }.collectLatest { (repos, iptvRepos, iptvRefreshing) ->
                 mutableState.update { current ->
-                    val existingDialog = (current as? RepoScreenState.Success)?.dialog
+                    val existingDialog = (current as? RepoScreenState.Success)?.dialog ?: pendingDialog
+                    pendingDialog = null
                     RepoScreenState.Success(
                         repos = repos.toImmutableSet(),
                         iptvRepos = iptvRepos.toImmutableList(),
@@ -82,6 +85,7 @@ class ExtensionReposScreenModel(
             when (iptvRepository.addM3uOrJsonRepo(url, name, userAgent)) {
                 IptvRepository.AddResult.InvalidUrl -> _events.send(RepoEvent.Message("Invalid IPTV URL. Use http:// or https://"))
                 IptvRepository.AddResult.AlreadyExists -> _events.send(RepoEvent.Message("IPTV repo already exists"))
+                is IptvRepository.AddResult.Updated -> _events.send(RepoEvent.Message("IPTV repo updated"))
                 is IptvRepository.AddResult.Success -> _events.send(RepoEvent.Message("IPTV repo added"))
             }
         }
@@ -94,11 +98,13 @@ class ExtensionReposScreenModel(
         password: String,
         streamFormat: String,
         userAgent: String?,
+        allowInsecureHttp: Boolean = false,
     ) {
         screenModelScope.launchIO {
-            when (iptvRepository.addXtreamRepo(name, serverUrl, username, password, streamFormat, userAgent)) {
+            when (iptvRepository.addXtreamRepo(name, serverUrl, username, password, streamFormat, userAgent, allowInsecureHttp)) {
                 IptvRepository.AddResult.InvalidUrl -> _events.send(RepoEvent.Message("Invalid server URL or credentials"))
                 IptvRepository.AddResult.AlreadyExists -> _events.send(RepoEvent.Message("IPTV account already exists"))
+                is IptvRepository.AddResult.Updated -> _events.send(RepoEvent.Message("Xtream IPTV repo updated"))
                 is IptvRepository.AddResult.Success -> _events.send(RepoEvent.Message("Xtream IPTV repo added"))
             }
         }
@@ -158,7 +164,10 @@ class ExtensionReposScreenModel(
     fun showDialog(dialog: RepoDialog) {
         mutableState.update {
             when (it) {
-                RepoScreenState.Loading -> it
+                RepoScreenState.Loading -> {
+                    pendingDialog = dialog
+                    it
+                }
                 is RepoScreenState.Success -> it.copy(dialog = dialog)
             }
         }

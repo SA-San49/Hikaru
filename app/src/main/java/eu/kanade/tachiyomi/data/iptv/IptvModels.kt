@@ -5,14 +5,9 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 enum class IptvRepoType {
-    @SerialName("m3u")
-    M3U,
-
-    @SerialName("json_repo")
-    JSON_REPO,
-
-    @SerialName("xtream")
-    XTREAM,
+    @SerialName("m3u") M3U,
+    @SerialName("json_repo") JSON_REPO,
+    @SerialName("xtream") XTREAM,
 }
 
 @Serializable
@@ -31,6 +26,7 @@ data class IptvRepo(
     val lastUpdatedMs: Long = 0L,
     val channelCount: Int = 0,
     val lastError: String? = null,
+    val hasCustomName: Boolean = false,
 )
 
 @Serializable
@@ -75,23 +71,11 @@ data class IptvCatalogPlaylistJson(
     val userAgent: String? = null,
 )
 
-data class IptvQuickAddPreset(
-    val name: String,
-    val url: String,
-    val description: String,
-)
+data class IptvQuickAddPreset(val name: String, val url: String, val description: String)
 
 object IptvPresets {
     val starterPresets = listOf(
-        IptvQuickAddPreset(
-            name = "IPTV-Org Global",
-            url = "https://iptv-org.github.io/iptv/index.m3u",
-            description = "Publicly available worldwide channels",
-        ),
-        IptvQuickAddPreset(
-            name = "IPTV-Org Animation",
-            url = "https://iptv-org.github.io/iptv/categories/animation.m3u",
-            description = "Animation & anime-related channels",
-        ),
+        IptvQuickAddPreset("IPTV-Org Global", "https://iptv-org.github.io/iptv/index.m3u", "Worldwide public channels"),
+        IptvQuickAddPreset("IPTV-Org Animation", "https://iptv-org.github.io/iptv/categories/animation.m3u", "Animation & anime channels"),
     )
 }

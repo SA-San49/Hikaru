@@ -1633,16 +1633,19 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun applyIptvLiveOptions(video: Video) {
-        MPVLib.setOptionString("cache", "yes")
-        MPVLib.setOptionString("demuxer-readahead-secs", "15")
-        MPVLib.setOptionString("demuxer-max-bytes", "52428800")
-        MPVLib.setOptionString("network-timeout", "20")
-        MPVLib.setOptionString("force-seekable", "no")
-        if (video.videoUrl.startsWith("http", ignoreCase = true)) {
-            MPVLib.setOptionString(
-                "stream-lavf-o",
-                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
-            )
+        val props = buildList {
+            add("cache" to "yes")
+            add("demuxer-readahead-secs" to "15")
+            add("demuxer-max-bytes" to "52428800")
+            add("network-timeout" to "20")
+            add("force-seekable" to "no")
+            if (video.videoUrl.startsWith("http", ignoreCase = true)) {
+                add("stream-lavf-o" to "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+            }
+        }
+        props.forEach { (key, value) ->
+            runCatching { MPVLib.setPropertyString(key, value) }
+                .onFailure { logcat(LogPriority.WARN, it) { "MPV live property $key=$value failed" } }
         }
     }
 
