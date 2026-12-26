@@ -30,6 +30,7 @@ import androidx.compose.ui.zIndex
 import dev.icerock.moko.resources.StringResource
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
 import eu.kanade.domain.ui.UiPreferences
@@ -50,6 +51,7 @@ fun TabbedScreen(
     searchQuery: String? = null,
     onChangeSearchQuery: (String?) -> Unit = {},
     testTagPrefix: String? = null,
+    globalActions: ImmutableList<AppBar.AppBarAction> = persistentListOf(),
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -75,7 +77,15 @@ fun TabbedScreen(
                     searchEnabled = searchEnabled,
                     searchQuery = if (searchEnabled) searchQuery else null,
                     onChangeSearchQuery = onChangeSearchQuery,
-                    actions = { AppBarActions(tab?.actions ?: persistentListOf()) },
+                    actions = {
+                        val combinedActions = remember(tab?.actions, globalActions) {
+                            buildList {
+                                addAll(tab?.actions ?: emptyList())
+                                addAll(globalActions)
+                            }.toImmutableList()
+                        }
+                        AppBarActions(combinedActions)
+                    },
                     navigateUp = tab?.navigateUp,
                 )
             }
