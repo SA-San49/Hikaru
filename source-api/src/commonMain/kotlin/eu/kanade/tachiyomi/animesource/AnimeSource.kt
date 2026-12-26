@@ -1,7 +1,12 @@
 package eu.kanade.tachiyomi.animesource
 
+import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimeRelation
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SAnimeEpisodeUpdate
+import eu.kanade.tachiyomi.animesource.model.SAnimeSeasonUpdate
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.util.awaitSingle
@@ -24,6 +29,97 @@ interface AnimeSource {
 
     val lang: String
         get() = ""
+
+    /**
+     * Whether the source has support for latest updates.
+     *
+     * @since extensions-lib 17
+     */
+    val supportsLatest: Boolean
+        get() = (this as? AnimeCatalogueSource)?.supportsLatest ?: false
+
+    /**
+     * Returns the list of filters for the source.
+     *
+     * @since extensions-lib 17
+     */
+    fun getFilterList(): AnimeFilterList =
+        (this as? AnimeCatalogueSource)?.getFilterList() ?: AnimeFilterList()
+
+    /**
+     * Get a page with a list of anime.
+     *
+     * @since extensions-lib 17
+     */
+    suspend fun getPopularAnime(page: Int): AnimesPage =
+        (this as? AnimeCatalogueSource)?.getPopularAnime(page) ?: throw UnsupportedOperationException()
+
+    /**
+     * Get a page with a list of latest anime updates.
+     *
+     * @since extensions-lib 17
+     */
+    suspend fun getLatestUpdates(page: Int): AnimesPage =
+        (this as? AnimeCatalogueSource)?.getLatestUpdates(page) ?: throw UnsupportedOperationException()
+
+    /**
+     * Get a page with a list of anime matching the query and filters.
+     *
+     * @since extensions-lib 17
+     */
+    suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage =
+        (this as? AnimeCatalogueSource)?.getSearchAnime(page, query, filters) ?: throw UnsupportedOperationException()
+
+    /**
+     * Fetches updated details and/or episodes for an anime in a single call.
+     * Defaults to bridging legacy [getAnimeDetails] and [getEpisodeList].
+     *
+     * @since extensions-lib 17
+     */
+    @Suppress("DEPRECATION")
+    suspend fun getAnimeEpisodeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeEpisodeUpdate {
+        val updatedAnime = if (fetchDetails) getAnimeDetails(anime) else anime
+        val newEpisodes = if (fetchEpisodes) getEpisodeList(anime) else episodes
+        return SAnimeEpisodeUpdate(updatedAnime, newEpisodes)
+    }
+
+    /**
+     * Fetches updated details and/or seasons for an anime in a single call.
+     * Defaults to bridging legacy [getAnimeDetails] and [getSeasonList].
+     *
+     * @since extensions-lib 17
+     */
+    @Suppress("DEPRECATION")
+    suspend fun getAnimeSeasonUpdate(
+        anime: SAnime,
+        seasons: List<SAnime>,
+        fetchDetails: Boolean,
+        fetchSeasons: Boolean,
+    ): SAnimeSeasonUpdate {
+        val updatedAnime = if (fetchDetails) getAnimeDetails(anime) else anime
+        val newSeasons = if (fetchSeasons) getSeasonList(anime) else seasons
+        return SAnimeSeasonUpdate(updatedAnime, newSeasons)
+    }
+
+    /**
+     * Whether the source supports extensions-lib 17 related anime entries.
+     *
+     * @since extensions-lib 17
+     */
+    val supportsRelatedAnime: Boolean
+        get() = false
+
+    /**
+     * Get named groups of related anime for an entry.
+     *
+     * @since extensions-lib 17
+     */
+    suspend fun getRelatedAnimeList(anime: SAnime): List<AnimeRelation> = emptyList()
 
     /**
      * Get the updated details for a anime.

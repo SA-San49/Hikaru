@@ -199,6 +199,32 @@ abstract class ParsedAnimeHttpSource : AnimeHttpSource() {
     protected abstract fun episodeFromElement(element: Element): SEpisode
 
     /**
+     * Parses the response from the site and returns a list of seasons.
+     *
+     * @since extensions-lib 16
+     */
+    override fun seasonListParse(response: Response): List<SAnime> {
+        val document = response.asJsoup()
+        return document.select(seasonListSelector()).map { seasonFromElement(it) }
+    }
+
+    /**
+     * Returns the Jsoup selector for each season element.
+     * Kept open so older extensions remain compatible.
+     *
+     * @since extensions-lib 16
+     */
+    protected open fun seasonListSelector(): String = throw UnsupportedOperationException()
+
+    /**
+     * Returns a season from the given element.
+     * Kept open so older extensions remain compatible.
+     *
+     * @since extensions-lib 16
+     */
+    protected open fun seasonFromElement(element: Element): SAnime = throw UnsupportedOperationException()
+
+    /**
      * Parses the response from the site and returns the hoster list.
      *
      * @since extensions-lib 16

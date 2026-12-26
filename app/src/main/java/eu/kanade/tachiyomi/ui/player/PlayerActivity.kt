@@ -79,6 +79,7 @@ import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.data.telegram.Td
 import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
+import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.torrentServer.service.TorrentServerService
 import eu.kanade.tachiyomi.databinding.PlayerLayoutBinding
 import eu.kanade.tachiyomi.network.NetworkHelper
@@ -104,6 +105,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import logcat.LogPriority
@@ -178,6 +180,9 @@ class PlayerActivity : BaseActivity() {
     }
 
     private var pipReceiver: BroadcastReceiver? = null
+    private var httpServerLease: HttpServerService.Lease? = null
+    private var httpServerRequestVersion: Long = 0L
+    private var currentHttpServerVideo: Video? = null
 
     val isTv by lazy {
         packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
@@ -451,6 +456,10 @@ class PlayerActivity : BaseActivity() {
     override fun onDestroy() {
         player.isExiting = true
         PlayerStats.reset()
+        httpServerRequestVersion++
+        currentHttpServerVideo = null
+        httpServerLease?.let { HttpServerService.release(this, it) }
+        httpServerLease = null
 
         audioFocusRequest?.let {
             AudioManagerCompat.abandonAudioFocusRequest(audioManager, it)
@@ -1500,6 +1509,44 @@ class PlayerActivity : BaseActivity() {
             return
         }
 
+        // Start the extension's local HTTP server if this video references the placeholder host.
+        if (video.usesHttpServer()) {
+            val requestVersion = ++httpServerRequestVersion
+            val sourceId = viewModel.currentSource.value?.id
+            if (sourceId != null) {
+                launchIO {
+                    val lease = HttpServerService.acquire(this@PlayerActivity, sourceId)
+                    if (lease != null && lease.port > 1) {
+                        val rewrittenVideo = video.copyHttpServer(lease.port)
+                        runOnUiThread {
+                            if (player.isExiting || isDestroyed || requestVersion != httpServerRequestVersion) {
+                                HttpServerService.release(this@PlayerActivity, lease)
+                                return@runOnUiThread
+                            }
+                            val previousLease = httpServerLease
+                            httpServerLease = lease
+                            currentHttpServerVideo = rewrittenVideo
+                            if (previousLease != null && previousLease != lease) {
+                                HttpServerService.release(this@PlayerActivity, previousLease)
+                            }
+                            setVideo(rewrittenVideo, position)
+                        }
+                    } else {
+                        logcat(LogPriority.ERROR) { "Failed to start extension HTTP server for source $sourceId" }
+                    }
+                }
+            } else {
+                logcat(LogPriority.ERROR) { "Cannot start extension HTTP server: current source is null" }
+            }
+            return
+        }
+        if (video !== currentHttpServerVideo) {
+            httpServerRequestVersion++
+            currentHttpServerVideo = null
+            httpServerLease?.let { HttpServerService.release(this, it) }
+            httpServerLease = null
+        }
+
         // Re-apply saved subtitle properties before every file load. Some mpv
         // runtime defaults can overwrite options set during initialization.
         player.ensureSurfaceSynced()
@@ -1540,6 +1587,12 @@ class PlayerActivity : BaseActivity() {
                 TorrentServerService.wait(10)
                 torrentLinkHandler(video.videoUrl, video.quality)
             }
+        } else if (video.mpvArgs.isNotEmpty()) {
+            val videoOptions = video.mpvArgs.joinToString(",") { (option, value) ->
+                val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+                "$option=\"$escaped\""
+            }
+            MPVLib.command(arrayOf("loadfile", parseVideoUrl(video.videoUrl), "replace", "0", videoOptions))
         } else {
             MPVLib.command(arrayOf("loadfile", parseVideoUrl(video.videoUrl)))
         }
@@ -1730,8 +1783,33 @@ class PlayerActivity : BaseActivity() {
     // at void eu.kanade.tachiyomi.ui.player.PlayerActivity.fileLoaded() (PlayerActivity.kt:1874)
     // at void eu.kanade.tachiyomi.ui.player.PlayerActivity.event(int) (PlayerActivity.kt:1566)
     // at void is.xyz.mpv.MPVLib.event(int) (MPVLib.java:86)
+    private fun setMpvOptions() {
+        if (player.isExiting) return
+        val video = viewModel.currentVideo.value ?: return
+        if (listOf("file", "content", "data").none { video.videoUrl.startsWith(it) }) {
+            return
+        }
+        try {
+            val rawMetadata = MPVLib.getPropertyString("metadata") ?: return
+            val metadata = Json.decodeFromString<Map<String, String>>(rawMetadata)
+            val opts = metadata[Video.MPV_ARGS_TAG]
+                ?.split(";")
+                ?.mapNotNull { entry ->
+                    val parts = entry.split("=", limit = 2)
+                    if (parts.size == 2 && parts[0].isNotBlank()) parts[0] to parts[1] else null
+                }
+                ?: return
+            opts.forEach { (option, value) ->
+                MPVLib.setPropertyString(option, value)
+            }
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Failed to read video metadata" }
+        }
+    }
+
     private fun fileLoaded() {
         if (player.isExiting) return
+        setMpvOptions()
         // Apply after mpv has created the subtitle tracks as well as before
         // loadfile; per-file subtitle defaults can otherwise win at this point.
         player.applySubtitlePreferences()

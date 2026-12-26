@@ -840,7 +840,12 @@ class AnimeScreenModel(
         val state = successState ?: return
         try {
             withIOContext {
-                val networkAnime = state.source.getAnimeDetails(state.anime.toSAnime())
+                val networkAnime = state.source.getAnimeEpisodeUpdate(
+                    anime = state.anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = true,
+                    fetchEpisodes = false,
+                ).anime
                 updateAnime.awaitUpdateFromSource(state.anime, networkAnime, manualFetch)
             }
         } catch (e: Throwable) {
@@ -1259,7 +1264,12 @@ class AnimeScreenModel(
             val fetchWindow = fetchInterval.getWindow(java.time.ZonedDateTime.now())
             try {
                 val source = sourceManager.getOrStub(anime.source)
-                val episodes = source.getEpisodeList(anime.toSAnime())
+                val episodes = source.getAnimeEpisodeUpdate(
+                    anime = anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                ).episodes
                 syncEpisodesWithSource.await(episodes, anime, source, false, fetchWindow)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -1380,7 +1390,12 @@ class AnimeScreenModel(
         val state = successState ?: return
         try {
             withIOContext {
-                val seasons = state.source.getSeasonList(state.anime.toSAnime())
+                val seasons = state.source.getAnimeSeasonUpdate(
+                    anime = state.anime.toSAnime(),
+                    seasons = emptyList(),
+                    fetchDetails = false,
+                    fetchSeasons = true,
+                ).seasons
 
                 val newSeasons = syncSeasonsWithSource.await(
                     seasons,

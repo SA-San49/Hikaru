@@ -24,6 +24,7 @@ import kotlin.coroutines.resumeWithException
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.data.download.model.Download
+import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.torrentServer.service.TorrentServerService
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.online.HttpSource
@@ -570,6 +571,8 @@ class Downloader(
         val videoFilename = DiskUtil.buildValidFilename(download.episode.name)
 
         notifier.onProgressChange(download)
+        var httpServerLease: HttpServerService.Lease? = null
+        var releaseLeaseInFinally = true
         try {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             
@@ -608,10 +611,20 @@ class Downloader(
                     } ?: HosterLoader.getBestVideo(download.source as AnimeSource, hosters)
                 } ?: throw Exception(context.stringResource(MR.strings.video_list_empty_error))
             }.also { download.video = it }
-            
+
+            val activeVideo = if (video.usesHttpServer()) {
+                val lease = HttpServerService.acquire(context, download.source.id)
+                    ?: throw IOException("Failed to start extension HTTP server")
+                httpServerLease = lease
+                // Preserve download.video as the original placeholder URL so retries re-acquire a fresh server.
+                video.copyHttpServer(lease.port)
+            } else {
+                video
+            }
+
             // Pro-Active: Set engine type early for UI and logic
             if (download.engineType.isBlank()) {
-                download.engineType = detectEngineType(video)
+                download.engineType = detectEngineType(activeVideo)
             }
 
             // Check again for cancellation after slow network call
@@ -619,21 +632,28 @@ class Downloader(
 
             // Download soft subtitles EARLY and make them NON-FATAL
             try {
-                downloadSubtitles(video, sandboxDir, videoFilename)
+                downloadSubtitles(activeVideo, sandboxDir, videoFilename)
             } catch (e: Exception) {
                 logcat(LogPriority.WARN, e) { "Subtitles failed but continuing download: ${e.message}" }
             }
 
             if (download.changeDownloader) {
-                val success = externalDownload(download, animeDir, episodeDirname)
-                if (success) return else throw Exception("Could not open external downloader")
+                val success = externalDownload(download, animeDir, episodeDirname, activeVideo)
+                if (success) {
+                    // External downloader fetches the URL asynchronously after handoff; keep the server alive
+                    // (user can stop it via the foreground notification's Close action).
+                    releaseLeaseInFinally = false
+                    return
+                } else {
+                    throw Exception("Could not open external downloader")
+                }
             }
 
             val videoFile = when (download.engineType) {
                 "Torrent" -> torrentDownload(download, sandboxDir, videoFilename)
-                "HLS" -> nativeHlsDownload(download, sandboxDir, videoFilename)
-                "DASH" -> UniFile.fromFile(nativeDashMuxDownload(download, sandboxDir, videoFilename))!!
-                else -> internalDownload(download, sandboxDir, videoFilename)
+                "HLS" -> nativeHlsDownload(download, sandboxDir, videoFilename, activeVideo)
+                "DASH" -> UniFile.fromFile(nativeDashMuxDownload(download, sandboxDir, videoFilename, activeVideo))!!
+                else -> internalDownload(download, sandboxDir, videoFilename, activeVideo)
             }
 
             finalizeDownload(download, videoFile, animeDir, episodeDirname)
@@ -644,6 +664,10 @@ class Downloader(
                 download.status = Download.State.ERROR
                 notifyProgress(download)
                 notifier.onError(e.message)
+            }
+        } finally {
+            if (releaseLeaseInFinally) {
+                HttpServerService.release(context, httpServerLease)
             }
         }
     }
@@ -899,8 +923,12 @@ class Downloader(
         }
     }
 
-    private suspend fun internalDownload(download: Download, sandboxDir: File, filename: String): UniFile {
-        val video = download.video!!
+    private suspend fun internalDownload(
+        download: Download,
+        sandboxDir: File,
+        filename: String,
+        video: Video = download.video!!,
+    ): UniFile {
         if (!video.videoUrl.startsWith("http", ignoreCase = true)) {
             throw IllegalArgumentException("Unsupported URL scheme: ${video.videoUrl.substringBefore(":")}")
         }
@@ -1152,8 +1180,12 @@ class Downloader(
         }
     }
 
-    private suspend fun nativeHlsDownload(download: Download, sandboxDir: File, filename: String): UniFile {
-        val video = download.video!!
+    private suspend fun nativeHlsDownload(
+        download: Download,
+        sandboxDir: File,
+        filename: String,
+        video: Video = download.video!!,
+    ): UniFile {
         if (download.totalDuration <= 0L) {
             // HLS does not expose one content length; a non-zero duration lets Download estimate
             // remaining bytes from the completed-segment progress fraction.
@@ -1343,8 +1375,13 @@ class Downloader(
         }
     }
 
-    private suspend fun externalDownload(download: Download, animeDir: UniFile, episodeDirname: String): Boolean {
-        val video = download.video ?: return false
+    private suspend fun externalDownload(
+        download: Download,
+        animeDir: UniFile,
+        episodeDirname: String,
+        videoOverride: Video? = null,
+    ): Boolean {
+        val video = videoOverride ?: download.video ?: return false
         val url = video.videoUrl
         val packageName = preferences.externalDownloaderSelection().get()
 
@@ -1549,8 +1586,8 @@ class Downloader(
         download: Download,
         sandboxDir: java.io.File,
         filename: String,
+        video: Video = download.video!!,
     ): java.io.File {
-        val video = download.video!!
         // PRO-LEVEL: Use sandboxDir for temp file to allow instant rename to final sandbox output
         val tmpFile = java.io.File(sandboxDir, "$filename.ffmpeg.tmp")
         val uniFile = UniFile.fromFile(tmpFile) ?: throw IOException("Failed to create temporary file for FFmpeg")
@@ -1725,6 +1762,12 @@ class Downloader(
             if (video.videoUrl.startsWith("http", ignoreCase = true)) {
                 addNetworkOptions()
             }
+            video.ffmpegStreamArgs.forEach { (key, value) ->
+                if (key.isNotBlank()) {
+                    add("-$key")
+                    add(value)
+                }
+            }
             add("-thread_queue_size")
             add("4096")
             add("-i")
@@ -1777,6 +1820,12 @@ class Downloader(
                 }
             }
 
+            video.ffmpegVideoArgs.forEach { (key, value) ->
+                if (key.isNotBlank()) {
+                    add("-$key")
+                    add(value)
+                }
+            }
             // Destination file
             add(ffmpegFilename)
         }.toTypedArray()
@@ -1804,7 +1853,12 @@ class Downloader(
     }
     // ANZ <--
 
-    private suspend fun nativeDashMuxDownload(download: Download, sandboxDir: java.io.File, filename: String): java.io.File = ffmpegDownload(download, sandboxDir, filename)
+    private suspend fun nativeDashMuxDownload(
+        download: Download,
+        sandboxDir: java.io.File,
+        filename: String,
+        video: Video = download.video!!,
+    ): java.io.File = ffmpegDownload(download, sandboxDir, filename, video)
     private suspend fun torrentDownload(download: Download, sandboxDir: File, filename: String, destDir: UniFile? = null): UniFile {
         retry {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()

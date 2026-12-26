@@ -378,6 +378,7 @@ class MainActivity : BaseActivity() {
         externalPlayerResult = registerForActivityResult(
             ActivityResultContracts.StartActivityForResult(),
         ) { result: ActivityResult ->
+            ExternalIntents.externalIntents.releaseHttpServer(this@MainActivity)
             if (result.resultCode == Activity.RESULT_OK) {
                 val animeId = savedInstanceState?.getLong(SAVED_STATE_ANIME_KEY)
                 val episodeId = savedInstanceState?.getLong(SAVED_STATE_EPISODE_KEY)
@@ -764,8 +765,14 @@ class MainActivity : BaseActivity() {
                 }
 
                 try {
-                    externalPlayerResult?.launch(chooserIntent)
+                    val launcher = externalPlayerResult
+                    if (launcher == null) {
+                        ExternalIntents.externalIntents.releaseHttpServer(context)
+                    } else {
+                        launcher.launch(chooserIntent)
+                    }
                 } catch (e: Exception) {
+                    ExternalIntents.externalIntents.releaseHttpServer(context)
                     logcat(LogPriority.ERROR, e)
                     withUIContext { context.toast("No external player found") }
                 }

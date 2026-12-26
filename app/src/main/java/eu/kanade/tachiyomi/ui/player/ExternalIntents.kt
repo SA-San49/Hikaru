@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.PlayerData
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.track.AnimeTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
@@ -70,6 +71,7 @@ class ExternalIntents {
     lateinit var episode: Episode
 
     var animeId: Long? = null
+    private var activeHttpServerLease: HttpServerService.Lease? = null
     var episodeId: Long? = null
 
     /**
@@ -92,37 +94,62 @@ class ExternalIntents {
             ?: HosterLoader.getBestVideo(source, hosters)
             ?: throw Exception("Video list is empty")
 
-        val videoUrl = getVideoUrl(source, context, video) ?: return null
-
-        val pkgName = playerPreferences.externalPlayerPreference().get()
-
-        // AM (DISCORD) -->
-        withIOContext {
-            DiscordRPCService.setPlayerActivity(
-                context = context,
-                playerData = PlayerData(
-                    incognitoMode = source.isNsfw() || basePreferences.incognitoMode().get(),
-                    animeId = anime.id,
-                    // AM (CU)>
-                    animeTitle = anime.ogTitle,
-                    episodeNumber = episode.episodeNumber.toString(),
-                    thumbnailUrl = anime.thumbnailUrl,
-                ),
-            )
-        }
-        // <-- AM (DISCORD)
-
-        return if (videoUrl.toString().startsWith("magnet:")) {
-            torrentIntentForPackage(context, videoUrl, video)
-        } else if (pkgName.isEmpty()) {
-            Intent(Intent.ACTION_VIEW).apply {
-                setDataAndTypeAndNormalize(videoUrl, "video/*")
-                addExtrasAndFlags(false, this)
-                addVideoHeaders(false, video, this)
+        releaseHttpServer(context)
+        var activeVideo = video
+        if (video.usesHttpServer()) {
+            val lease = HttpServerService.acquire(context, source.id) ?: run {
+                makeErrorToast(context, Exception("Failed to start extension HTTP server."))
+                return null
             }
-        } else {
-            getIntentForPackage(pkgName, context, videoUrl, video)
+            activeHttpServerLease = lease
+            activeVideo = video.copyHttpServer(lease.port)
         }
+
+        return try {
+            val videoUrl = getVideoUrl(source, context, activeVideo) ?: run {
+                releaseHttpServer(context)
+                return null
+            }
+
+            val pkgName = playerPreferences.externalPlayerPreference().get()
+
+            // AM (DISCORD) -->
+            withIOContext {
+                DiscordRPCService.setPlayerActivity(
+                    context = context,
+                    playerData = PlayerData(
+                        incognitoMode = source.isNsfw() || basePreferences.incognitoMode().get(),
+                        animeId = anime.id,
+                        // AM (CU)>
+                        animeTitle = anime.ogTitle,
+                        episodeNumber = episode.episodeNumber.toString(),
+                        thumbnailUrl = anime.thumbnailUrl,
+                    ),
+                )
+            }
+            // <-- AM (DISCORD)
+
+            if (videoUrl.toString().startsWith("magnet:")) {
+                torrentIntentForPackage(context, videoUrl, activeVideo)
+            } else if (pkgName.isEmpty()) {
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndTypeAndNormalize(videoUrl, "video/*")
+                    addExtrasAndFlags(false, this)
+                    addVideoHeaders(false, activeVideo, this)
+                }
+            } else {
+                getIntentForPackage(pkgName, context, videoUrl, activeVideo)
+            }
+        } catch (e: Exception) {
+            releaseHttpServer(context)
+            throw e
+        }
+    }
+
+    fun releaseHttpServer(context: Context) {
+        val lease = activeHttpServerLease ?: return
+        activeHttpServerLease = null
+        HttpServerService.release(context, lease)
     }
 
     suspend fun initAnime(animeId: Long, episodeId: Long): Boolean {
