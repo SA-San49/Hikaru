@@ -127,7 +127,7 @@ object MiniAgentPromptBuilder {
 object MiniAgentResponseParser {
 
     private val toolCallRegex = Regex(
-        """<tool_call>\s*(\{.*?\})\s*</tool_call>""",
+        """<tool_call>\s*(.*?)\s*</tool_call>""",
         setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
     )
 
@@ -140,7 +140,12 @@ object MiniAgentResponseParser {
 
     fun extractToolCall(raw: String): MiniAgentToolCall? {
         val match = toolCallRegex.find(raw) ?: return null
-        val payload = match.groupValues.getOrNull(1)?.trim() ?: return null
+        val rawPayload = match.groupValues.getOrNull(1)?.trim() ?: return null
+        val payload = rawPayload
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
         return runCatching {
             val obj = json.parseToJsonElement(payload).jsonObject
             val name = obj["name"]?.toString()?.trim('"')?.trim().orEmpty()
@@ -154,6 +159,12 @@ object MiniAgentResponseParser {
 
     fun stripToolTags(raw: String): String =
         toolCallRegex.replace(raw, "").trim()
+
+    fun isPotentialToolCallPrefix(raw: String): Boolean {
+        val trimmed = raw.trimStart()
+        return trimmed.contains("<tool_call", ignoreCase = true) ||
+            (trimmed.isNotEmpty() && "<tool_call".startsWith(trimmed.lowercase()))
+    }
 
     fun sanitizeForSpeech(raw: String): String {
         val withoutTools = stripToolTags(raw)

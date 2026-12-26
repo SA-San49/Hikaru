@@ -304,7 +304,7 @@ object SettingsAiScreen : SearchableSettings {
         val enableAi by aiPreferences.enableAi().collectAsState()
         val enableMini by aiPreferences.enableMiniAgent().collectAsState()
         val playfulness by aiPreferences.miniAgentPlayfulness().collectAsState()
-        val memoryStore = remember { MiniAgentMemoryStore(Injekt.get<PreferenceStore>()) }
+        val memoryStore = remember { MiniAgentMemoryStore.shared(Injekt.get<PreferenceStore>()) }
         val memories by memoryStore.memories.collectAsState()
         var showMemoryDialog by androidx.compose.runtime.remember { mutableStateOf(false) }
 

@@ -3,6 +3,8 @@ package mihon.feature.miniagent
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -33,11 +35,25 @@ class MiniAgentVoiceController(
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
+    }
 
     fun canRecognizeSpeech(): Boolean =
         runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
 
     fun startListening(
+        onFinalResult: (String) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        runOnMain {
+            startListeningOnMain(onFinalResult, onError)
+        }
+    }
+
+    private fun startListeningOnMain(
         onFinalResult: (String) -> Unit,
         onError: (String) -> Unit,
     ) {
@@ -115,12 +131,14 @@ class MiniAgentVoiceController(
     fun stopListening() {
         _isListening.value = false
         _partialText.value = ""
-        runCatching {
-            recognizer?.stopListening()
-            recognizer?.cancel()
-            recognizer?.destroy()
+        runOnMain {
+            runCatching {
+                recognizer?.stopListening()
+                recognizer?.cancel()
+                recognizer?.destroy()
+            }
+            recognizer = null
         }
-        recognizer = null
     }
 
     fun speak(rawText: String) {

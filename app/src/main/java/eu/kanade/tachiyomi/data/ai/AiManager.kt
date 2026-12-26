@@ -193,7 +193,7 @@ class AiManager(
                     "groq" -> callGroqStream(messages, apiKey, systemInstruction, withTools = true)
                     else -> error("Provider validation and dispatch became inconsistent")
                 }
-                response.flowOn(metrics).collect { chunk ->
+                response.flowOn(Dispatchers.IO + metrics).collect { chunk ->
                     val safeChunk = redactSecrets(chunk, apiKey)
                     if (safeChunk.isNotEmpty()) {
                         metrics.charsEmitted.addAndGet(safeChunk.length)
@@ -227,7 +227,7 @@ class AiManager(
             chatInFlight.set(false)
             aiPreferences.isRequestPending().set(false)
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     /**
      * Streams a reply using the currently configured AI provider and model,
@@ -266,7 +266,7 @@ class AiManager(
                     systemInstruction = systemInstruction,
                     withTools = withTools,
                 )
-                response.flowOn(metrics).collect { chunk ->
+                response.flowOn(Dispatchers.IO + metrics).collect { chunk ->
                     val safeChunk = redactSecrets(chunk, apiKey)
                     if (safeChunk.isNotEmpty()) {
                         metrics.charsEmitted.addAndGet(safeChunk.length)
@@ -295,7 +295,7 @@ class AiManager(
         } finally {
             miniAgentInFlight.set(false)
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     private fun resolveApiKey(engine: String): String? = when (engine) {
         "gemini" -> aiPreferences.geminiApiKey().get()
@@ -1163,17 +1163,19 @@ class AiManager(
             if (cause is CancellationException) call.cancel()
         }
         val requestDiagnostics = coroutineContext[AiRequestDiagnostics]
-        return try {
-            call.execute().use { response ->
+        return withContext(Dispatchers.IO) {
+            try {
+                call.execute().use { response ->
                 requestDiagnostics?.httpStatus = response.code
                 requestDiagnostics?.outcome = if (response.isSuccessful) "ok" else "http_error"
                 block(response)
             }
-        } catch (e: Exception) {
-            coroutineContext.ensureActive()
-            throw e
-        } finally {
-            cancellationHandle.dispose()
+            } catch (e: Exception) {
+                coroutineContext.ensureActive()
+                throw e
+            } finally {
+                cancellationHandle.dispose()
+            }
         }
     }
 

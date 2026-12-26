@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import mihon.feature.airingschedule.SchedulePreferences
 import mihon.feature.announcements.AnnouncementsPreferences
 import tachiyomi.domain.anime.interactor.GetLibraryAnime
@@ -61,6 +62,9 @@ class MiniAgentController(
 
     private val _isThinking = MutableStateFlow(false)
     val isThinking: StateFlow<Boolean> = _isThinking.asStateFlow()
+
+    private val _streamingReply = MutableStateFlow("")
+    val streamingReply: StateFlow<String> = _streamingReply.asStateFlow()
 
     private val _pendingAction = MutableStateFlow<MiniAgentPendingAction?>(null)
     val pendingAction: StateFlow<MiniAgentPendingAction?> = _pendingAction.asStateFlow()
@@ -159,6 +163,7 @@ class MiniAgentController(
         activeJob?.cancel()
         activeJob = null
         _isThinking.value = false
+        _streamingReply.value = ""
         voiceController.stopListening()
         voiceController.stopSpeaking()
         _orbState.value = moodOrbFallback()
@@ -209,13 +214,15 @@ class MiniAgentController(
     }
 
     fun confirmPendingAction() {
+        if (_isThinking.value) return
         val pending = _pendingAction.value ?: return
         _pendingAction.value = null
+        pendingBadges = mutableListOf()
         wakeUp()
         activeJob = scope.launch {
             _isThinking.value = true
             _orbState.value = MiniAgentOrbState.THINKING
-            val result = toolRegistry.execute(pending.toolName, pending.arguments)
+            val result = withContext(Dispatchers.IO) { toolRegistry.execute(pending.toolName, pending.arguments) }
             pendingBadges.add(result.summary)
             val followUp = "TOOL_RESULT (${result.toolName}, success=${result.success}): ${result.payload}\nConfirm the verified outcome to the user concisely."
             runAgentLoop(initialQuery = followUp, spokenInput = _mode.value == MiniAgentMode.VOICE, detectedMood = _mood.value, skipAddUser = true)
@@ -266,12 +273,22 @@ class MiniAgentController(
                 )
 
                 val buffer = StringBuilder()
+                _streamingReply.value = ""
                 aiManager.chatStreamWithSystemPrompt(
                     query = nextQuery,
                     history = transientHistory,
                     systemInstruction = systemPrompt,
                     withTools = false,
-                ).collect { chunk -> buffer.append(chunk) }
+                ).collect { chunk ->
+                    buffer.append(chunk)
+                    val snapshot = buffer.toString()
+                    if (!MiniAgentResponseParser.isPotentialToolCallPrefix(snapshot)) {
+                        _streamingReply.value = snapshot.trimStart()
+                    } else {
+                        _streamingReply.value = ""
+                    }
+                }
+                _streamingReply.value = ""
 
                 val rawOutput = buffer.toString().trim()
                 val toolCall = MiniAgentResponseParser.extractToolCall(rawOutput)
@@ -293,7 +310,7 @@ class MiniAgentController(
                     break
                 }
 
-                val result = toolRegistry.execute(toolCall.name, toolCall.arguments)
+                val result = withContext(Dispatchers.IO) { toolRegistry.execute(toolCall.name, toolCall.arguments) }
                 pendingBadges.add(result.summary)
                 transientHistory.add(AiManager.ChatMessage(role = "user", content = nextQuery))
                 transientHistory.add(AiManager.ChatMessage(role = "assistant", content = rawOutput))
@@ -331,6 +348,7 @@ class MiniAgentController(
             )).takeLast(MAX_UI_MESSAGES)
         } finally {
             _isThinking.value = false
+            _streamingReply.value = ""
             pendingBadges = mutableListOf()
             if (!voiceController.isSpeaking.value && !voiceController.isListening.value && _orbState.value != MiniAgentOrbState.ERROR) {
                 _orbState.value = moodOrbFallback()

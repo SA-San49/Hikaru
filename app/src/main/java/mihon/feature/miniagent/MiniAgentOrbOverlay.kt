@@ -2,6 +2,7 @@ package mihon.feature.miniagent
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -25,6 +26,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -101,12 +103,13 @@ import androidx.core.content.ContextCompat
 import eu.kanade.domain.ai.AiPreferences
 import tachiyomi.presentation.core.util.collectAsState
 import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Pure Jetpack Compose 2D character orb wearing sleek headphones.
- * Animates distinct facial expressions and LED glows for every state.
+ * Pure Compose 2D character orb wearing layered studio headphones.
+ * Features neon accent rim glow, animated equalizer LEDs, and 8 distinct expressions.
  */
 @Composable
 fun MiniAgentHeadphoneOrb(
@@ -115,16 +118,17 @@ fun MiniAgentHeadphoneOrb(
     modifier: Modifier = Modifier,
     sizeDp: Float = 64f,
     showMicBoom: Boolean = false,
+    disableBlink: Boolean = false,
 ) {
     val isSleepy = state == MiniAgentOrbState.SLEEPY
     val pulseDuration = when (state) {
-        MiniAgentOrbState.LISTENING -> 650
-        MiniAgentOrbState.SPEAKING -> 420
-        MiniAgentOrbState.THINKING -> 950
-        MiniAgentOrbState.PLAYFUL -> 1100
-        MiniAgentOrbState.SLEEPY -> 3200
-        MiniAgentOrbState.ERROR -> 1400
-        else -> 2200
+        MiniAgentOrbState.LISTENING -> 620
+        MiniAgentOrbState.SPEAKING -> 400
+        MiniAgentOrbState.THINKING -> 920
+        MiniAgentOrbState.PLAYFUL -> 1150
+        MiniAgentOrbState.SLEEPY -> 3400
+        MiniAgentOrbState.ERROR -> 1300
+        else -> 2400
     }
     val transition = rememberInfiniteTransition(label = "miniOrb")
     val phase by transition.animateFloat(
@@ -141,7 +145,7 @@ fun MiniAgentHeadphoneOrb(
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
             animation = tween(
-                durationMillis = if (isSleepy) 2800 else 1600,
+                durationMillis = if (isSleepy) 2800 else 1550,
                 easing = FastOutSlowInEasing,
             ),
             repeatMode = RepeatMode.Reverse,
@@ -159,26 +163,39 @@ fun MiniAgentHeadphoneOrb(
         MiniAgentOrbState.ERROR -> Color(0xFFF87171)
         MiniAgentOrbState.IDLE -> accentColor
     }
+    val secondaryGlow = when (state) {
+        MiniAgentOrbState.LISTENING -> Color(0xFF818CF8)
+        MiniAgentOrbState.THINKING -> Color(0xFF38BDF8)
+        MiniAgentOrbState.PLAYFUL -> Color(0xFFF59E0B)
+        MiniAgentOrbState.EMPATHETIC -> Color(0xFF34D399)
+        MiniAgentOrbState.SPEAKING -> Color(0xFF38BDF8)
+        else -> stateColor
+    }
 
     Canvas(modifier = modifier.size(sizeDp.dp)) {
         val w = size.width
         val h = size.height
         val cx = w / 2f
-        val bobY = breath * h * (if (isSleepy) 0.015f else 0.025f)
+        val bobY = breath * h * (if (isSleepy) 0.012f else 0.024f)
         val cy = h * 0.54f + bobY
-        val r = w * 0.33f
+        val r = w * 0.325f
         val wave = sin(phase * 2f * PI).toFloat()
+        val wave2 = cos(phase * 2f * PI).toFloat()
 
-        // Ambient glow halo
+        // Outer neon aura
         val glowScale = when (state) {
-            MiniAgentOrbState.LISTENING -> 1.48f + 0.14f * ((wave + 1f) * 0.5f)
-            MiniAgentOrbState.SPEAKING -> 1.42f + 0.18f * ((wave + 1f) * 0.5f)
-            MiniAgentOrbState.THINKING -> 1.38f + 0.08f * ((wave + 1f) * 0.5f)
-            else -> 1.32f
+            MiniAgentOrbState.LISTENING -> 1.56f + 0.14f * ((wave + 1f) * 0.5f)
+            MiniAgentOrbState.SPEAKING -> 1.50f + 0.18f * ((wave + 1f) * 0.5f)
+            MiniAgentOrbState.THINKING -> 1.44f + 0.10f * ((wave + 1f) * 0.5f)
+            else -> 1.38f
         }
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(stateColor.copy(alpha = if (isSleepy) 0.2f else 0.42f), Color.Transparent),
+                colors = listOf(
+                    stateColor.copy(alpha = if (isSleepy) 0.22f else 0.48f),
+                    secondaryGlow.copy(alpha = if (isSleepy) 0.06f else 0.16f),
+                    Color.Transparent,
+                ),
                 center = Offset(cx, cy),
                 radius = r * glowScale,
             ),
@@ -186,271 +203,307 @@ fun MiniAgentHeadphoneOrb(
             center = Offset(cx, cy),
         )
 
-        // Listening sonar rings
+        // Listening twin sonar rings
         if (state == MiniAgentOrbState.LISTENING) {
-            val ringAlpha = (1f - phase).coerceIn(0f, 1f) * 0.55f
-            drawCircle(
-                color = stateColor.copy(alpha = ringAlpha),
-                radius = r * (1.08f + phase * 0.42f),
-                center = Offset(cx, cy),
-                style = Stroke(width = w * 0.028f),
-            )
+            listOf(phase, (phase + 0.5f) % 1f).forEach { p ->
+                val ringAlpha = (1f - p).coerceIn(0f, 1f) * 0.52f
+                drawCircle(
+                    color = stateColor.copy(alpha = ringAlpha),
+                    radius = r * (1.06f + p * 0.48f),
+                    center = Offset(cx, cy),
+                    style = Stroke(width = w * 0.026f),
+                )
+            }
         }
 
-        // Orbiting dots while thinking
+        // Orbiting neural sparks when thinking
         if (state == MiniAgentOrbState.THINKING) {
             for (i in 0..2) {
                 val angle = (phase * 2f * PI) + (i * 2f * PI / 3f)
-                val ox = cx + kotlin.math.cos(angle).toFloat() * (r * 1.24f)
-                val oy = cy + kotlin.math.sin(angle).toFloat() * (r * 0.56f)
+                val ox = cx + cos(angle).toFloat() * (r * 1.26f)
+                val oy = cy + sin(angle).toFloat() * (r * 0.52f)
                 drawCircle(
-                    color = stateColor.copy(alpha = 0.85f),
-                    radius = w * 0.032f,
+                    color = if (i % 2 == 0) stateColor else secondaryGlow,
+                    radius = w * 0.034f,
                     center = Offset(ox, oy),
                 )
             }
         }
 
+        // Cozy sleepy Z accents
+        if (isSleepy) {
+            val zDrift = phase * h * 0.1f
+            drawCircle(
+                color = stateColor.copy(alpha = (1f - phase) * 0.7f),
+                radius = w * 0.025f,
+                center = Offset(cx + r * 0.85f, cy - r * 0.85f - zDrift),
+            )
+            drawCircle(
+                color = stateColor.copy(alpha = (1f - phase) * 0.45f),
+                radius = w * 0.018f,
+                center = Offset(cx + r * 1.08f, cy - r * 1.08f - zDrift * 1.3f),
+            )
+        }
+
         val headTilt = when (state) {
             MiniAgentOrbState.PLAYFUL -> -6f + wave * 2.5f
             MiniAgentOrbState.ERROR -> 5f
-            MiniAgentOrbState.LISTENING -> wave * 2f
+            MiniAgentOrbState.LISTENING -> wave * 2.2f
             else -> 0f
         }
 
         rotate(degrees = headTilt, pivot = Offset(cx, cy)) {
-            // 2D Headphone arch band
-            val bandRectTop = cy - r * 1.28f
-            val bandStroke = w * 0.068f
+            // Layered studio headphone arch
+            val bandTop = cy - r * 1.29f
+            val bandStroke = w * 0.072f
             drawArc(
-                color = Color(0xFF1E2430),
-                startAngle = 192f,
-                sweepAngle = 156f,
+                color = Color(0xFF121722),
+                startAngle = 190f,
+                sweepAngle = 160f,
                 useCenter = false,
-                topLeft = Offset(cx - r * 1.07f, bandRectTop),
-                size = Size(r * 2.14f, r * 2.02f),
+                topLeft = Offset(cx - r * 1.09f, bandTop),
+                size = Size(r * 2.18f, r * 2.04f),
                 style = Stroke(width = bandStroke, cap = StrokeCap.Round),
             )
             drawArc(
-                color = stateColor.copy(alpha = 0.72f),
-                startAngle = 212f,
-                sweepAngle = 116f,
+                brush = Brush.horizontalGradient(
+                    colors = listOf(stateColor, Color.White.copy(alpha = 0.85f), secondaryGlow),
+                    startX = cx - r,
+                    endX = cx + r,
+                ),
+                startAngle = 210f,
+                sweepAngle = 120f,
                 useCenter = false,
-                topLeft = Offset(cx - r * 1.07f, bandRectTop),
-                size = Size(r * 2.14f, r * 2.02f),
-                style = Stroke(width = bandStroke * 0.34f, cap = StrokeCap.Round),
+                topLeft = Offset(cx - r * 1.09f, bandTop),
+                size = Size(r * 2.18f, r * 2.04f),
+                style = Stroke(width = bandStroke * 0.3f, cap = StrokeCap.Round),
             )
 
-            // Orb dark glossy body
+            // Glossy obsidian orb body
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF2B3447), Color(0xFF111621), Color(0xFF0A0D14)),
-                    center = Offset(cx - r * 0.28f, cy - r * 0.32f),
-                    radius = r * 1.45f,
+                    colors = listOf(Color(0xFF334155), Color(0xFF111827), Color(0xFF070A10)),
+                    center = Offset(cx - r * 0.28f, cy - r * 0.34f),
+                    radius = r * 1.48f,
                 ),
                 radius = r,
                 center = Offset(cx, cy),
             )
+
+            // Dual-tone crisp neon rim
             drawCircle(
-                color = stateColor.copy(alpha = if (isSleepy) 0.35f else 0.75f),
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        stateColor.copy(alpha = if (isSleepy) 0.42f else 0.95f),
+                        secondaryGlow.copy(alpha = if (isSleepy) 0.28f else 0.82f),
+                    ),
+                    start = Offset(cx - r, cy - r),
+                    end = Offset(cx + r, cy + r),
+                ),
                 radius = r,
                 center = Offset(cx, cy),
-                style = Stroke(width = w * 0.025f),
+                style = Stroke(width = w * 0.028f),
             )
 
-            // Subtle glass highlight
+            // Top specular glass crescent sheen
             drawOval(
-                color = Color.White.copy(alpha = 0.14f),
-                topLeft = Offset(cx - r * 0.52f, cy - r * 0.74f),
-                size = Size(r * 0.65f, r * 0.24f),
+                brush = Brush.verticalGradient(
+                    colors = listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
+                    startY = cy - r * 0.86f,
+                    endY = cy - r * 0.44f,
+                ),
+                topLeft = Offset(cx - r * 0.56f, cy - r * 0.82f),
+                size = Size(r * 0.92f, r * 0.32f),
             )
 
-            // Left & right headphone earcups
-            val cupW = r * 0.34f
-            val cupH = r * 0.78f
-            val cupY = cy - cupH * 0.45f
-            val leftCupX = cx - r - cupW * 0.36f
-            val rightCupX = cx + r - cupW * 0.64f
-            val ledHeight = when (state) {
-                MiniAgentOrbState.SPEAKING -> cupH * (0.35f + 0.32f * ((wave + 1f) * 0.5f))
-                MiniAgentOrbState.LISTENING -> cupH * (0.45f + 0.24f * ((wave + 1f) * 0.5f))
-                else -> cupH * 0.48f
+            // Layered studio earcups + inner glowing equalizer bar
+            val cupW = r * 0.36f
+            val cupH = r * 0.82f
+            val cupY = cy - cupH * 0.46f
+            val leftCupX = cx - r - cupW * 0.38f
+            val rightCupX = cx + r - cupW * 0.62f
+
+            val ledFactorLeft = when (state) {
+                MiniAgentOrbState.SPEAKING -> 0.36f + 0.40f * ((wave + 1f) * 0.5f)
+                MiniAgentOrbState.LISTENING -> 0.44f + 0.30f * ((wave + 1f) * 0.5f)
+                else -> 0.50f
+            }
+            val ledFactorRight = when (state) {
+                MiniAgentOrbState.SPEAKING -> 0.36f + 0.40f * ((wave2 + 1f) * 0.5f)
+                MiniAgentOrbState.LISTENING -> 0.44f + 0.30f * ((wave2 + 1f) * 0.5f)
+                else -> 0.50f
             }
 
-            listOf(leftCupX, rightCupX).forEach { cupX ->
+            listOf(leftCupX to ledFactorLeft, rightCupX to ledFactorRight).forEach { (cupX, ledFactor) ->
+                // Dark cushion shell
                 drawRoundRect(
-                    color = Color(0xFF1A202C),
+                    color = Color(0xFF0F172A),
                     topLeft = Offset(cupX, cupY),
                     size = Size(cupW, cupH),
-                    cornerRadius = CornerRadius(cupW * 0.55f, cupW * 0.55f),
+                    cornerRadius = CornerRadius(cupW * 0.52f, cupW * 0.52f),
                 )
+                // Metallic rim
                 drawRoundRect(
-                    color = stateColor.copy(alpha = 0.9f),
-                    topLeft = Offset(cupX + cupW * 0.34f, cy - ledHeight * 0.45f),
-                    size = Size(cupW * 0.32f, ledHeight),
+                    color = Color(0xFF334155),
+                    topLeft = Offset(cupX, cupY),
+                    size = Size(cupW, cupH),
+                    cornerRadius = CornerRadius(cupW * 0.52f, cupW * 0.52f),
+                    style = Stroke(width = w * 0.014f),
+                )
+                // Neon LED strip
+                val barH = cupH * ledFactor
+                drawRoundRect(
+                    color = stateColor.copy(alpha = if (isSleepy) 0.5f else 0.96f),
+                    topLeft = Offset(cupX + cupW * 0.34f, cy - barH * 0.48f),
+                    size = Size(cupW * 0.32f, barH),
                     cornerRadius = CornerRadius(cupW * 0.2f, cupW * 0.2f),
                 )
             }
 
-            // Mic boom in voice mode
+            // Sleek boom mic in Voice / Listening / Speaking
             if (showMicBoom || state == MiniAgentOrbState.LISTENING || state == MiniAgentOrbState.SPEAKING) {
                 val boomPath = Path().apply {
-                    moveTo(leftCupX + cupW * 0.45f, cupY + cupH * 0.8f)
-                    quadraticTo(cx - r * 0.7f, cy + r * 0.82f, cx - r * 0.28f, cy + r * 0.58f)
+                    moveTo(leftCupX + cupW * 0.45f, cupY + cupH * 0.80f)
+                    quadraticTo(cx - r * 0.72f, cy + r * 0.84f, cx - r * 0.26f, cy + r * 0.60f)
                 }
                 drawPath(
                     path = boomPath,
-                    color = Color(0xFF283244),
+                    color = Color(0xFF334155),
                     style = Stroke(width = w * 0.032f, cap = StrokeCap.Round),
                 )
                 drawCircle(
                     color = if (state == MiniAgentOrbState.LISTENING) Color(0xFF38BDF8) else stateColor,
-                    radius = w * 0.03f,
-                    center = Offset(cx - r * 0.27f, cy + r * 0.58f),
+                    radius = w * 0.032f,
+                    center = Offset(cx - r * 0.25f, cy + r * 0.60f),
                 )
             }
 
-            // Distinct facial expressions per state
+            // Subtle cheek glow in PLAYFUL / SPEAKING states
+            if (state == MiniAgentOrbState.PLAYFUL || state == MiniAgentOrbState.SPEAKING) {
+                listOf(-1f, 1f).forEach { side ->
+                    drawCircle(
+                        color = Color(0xFFFB7185).copy(alpha = if (state == MiniAgentOrbState.PLAYFUL) 0.28f else 0.14f),
+                        radius = r * 0.14f,
+                        center = Offset(cx + side * r * 0.52f, cy + r * 0.16f),
+                    )
+                }
+            }
+
+            // Expressive face features
             val eyeColor = Color(0xFFF8FAFC)
             val eyeOffsetX = r * 0.34f
             val baseEyeY = cy - r * 0.06f
             val lookX = if (state == MiniAgentOrbState.THINKING) r * 0.14f else 0f
-            val lookY = if (state == MiniAgentOrbState.THINKING) -r * 0.1f else 0f
-            val blink = state == MiniAgentOrbState.IDLE && phase > 0.92f
+            val lookY = if (state == MiniAgentOrbState.THINKING) -r * 0.10f else 0f
+            val blink = !disableBlink && state == MiniAgentOrbState.IDLE && phase > 0.94f
 
             when {
                 isSleepy -> {
-                    // Closed cozy arcs
                     listOf(cx - eyeOffsetX, cx + eyeOffsetX).forEach { ex ->
                         drawArc(
-                            color = eyeColor.copy(alpha = 0.78f),
+                            color = eyeColor.copy(alpha = 0.80f),
                             startAngle = 20f,
                             sweepAngle = 140f,
                             useCenter = false,
                             topLeft = Offset(ex - r * 0.16f, baseEyeY - r * 0.04f),
                             size = Size(r * 0.32f, r * 0.18f),
-                            style = Stroke(width = w * 0.036f, cap = StrokeCap.Round),
+                            style = Stroke(width = w * 0.038f, cap = StrokeCap.Round),
                         )
                     }
-                    // Tiny sleepy mouth
                     drawCircle(
-                        color = eyeColor.copy(alpha = 0.65f),
+                        color = eyeColor.copy(alpha = 0.68f),
                         radius = r * 0.05f,
-                        center = Offset(cx, cy + r * 0.32f),
+                        center = Offset(cx, cy + r * 0.31f),
                     )
                 }
 
                 state == MiniAgentOrbState.PLAYFUL -> {
-                    // Left eye bright circle + right eye cheeky wink
-                    drawCircle(
-                        color = eyeColor,
-                        radius = r * 0.115f,
-                        center = Offset(cx - eyeOffsetX, baseEyeY),
-                    )
-                    drawCircle(
-                        color = stateColor,
-                        radius = r * 0.042f,
-                        center = Offset(cx - eyeOffsetX + r * 0.03f, baseEyeY - r * 0.03f),
-                    )
+                    // Left glossy eye + right cheeky wink
+                    drawCircle(eyeColor, r * 0.125f, Offset(cx - eyeOffsetX, baseEyeY))
+                    drawCircle(stateColor, r * 0.045f, Offset(cx - eyeOffsetX + r * 0.03f, baseEyeY - r * 0.03f))
                     drawArc(
                         color = eyeColor,
                         startAngle = 195f,
                         sweepAngle = 150f,
                         useCenter = false,
-                        topLeft = Offset(cx + eyeOffsetX - r * 0.14f, baseEyeY - r * 0.09f),
-                        size = Size(r * 0.28f, r * 0.22f),
-                        style = Stroke(width = w * 0.042f, cap = StrokeCap.Round),
+                        topLeft = Offset(cx + eyeOffsetX - r * 0.15f, baseEyeY - r * 0.09f),
+                        size = Size(r * 0.30f, r * 0.22f),
+                        style = Stroke(width = w * 0.044f, cap = StrokeCap.Round),
                     )
-                    // Playful smirk
                     val smirk = Path().apply {
-                        moveTo(cx - r * 0.2f, cy + r * 0.32f)
-                        quadraticTo(cx + r * 0.05f, cy + r * 0.44f, cx + r * 0.28f, cy + r * 0.22f)
+                        moveTo(cx - r * 0.20f, cy + r * 0.31f)
+                        quadraticTo(cx + r * 0.06f, cy + r * 0.45f, cx + r * 0.28f, cy + r * 0.22f)
                     }
                     drawPath(smirk, color = eyeColor, style = Stroke(width = w * 0.038f, cap = StrokeCap.Round))
                 }
 
                 state == MiniAgentOrbState.SPEAKING -> {
-                    // Happy curved eyes + animated talking mouth
                     listOf(cx - eyeOffsetX, cx + eyeOffsetX).forEach { ex ->
                         drawArc(
                             color = eyeColor,
                             startAngle = 190f,
                             sweepAngle = 160f,
                             useCenter = false,
-                            topLeft = Offset(ex - r * 0.13f, baseEyeY - r * 0.1f),
-                            size = Size(r * 0.26f, r * 0.24f),
-                            style = Stroke(width = w * 0.04f, cap = StrokeCap.Round),
+                            topLeft = Offset(ex - r * 0.14f, baseEyeY - r * 0.10f),
+                            size = Size(r * 0.28f, r * 0.24f),
+                            style = Stroke(width = w * 0.042f, cap = StrokeCap.Round),
                         )
                     }
                     val mouthH = r * (0.12f + 0.18f * ((wave + 1f) * 0.5f))
                     drawRoundRect(
-                        color = stateColor.copy(alpha = 0.95f),
-                        topLeft = Offset(cx - r * 0.16f, cy + r * 0.26f - mouthH * 0.3f),
+                        color = stateColor,
+                        topLeft = Offset(cx - r * 0.16f, cy + r * 0.27f - mouthH * 0.3f),
                         size = Size(r * 0.32f, mouthH),
                         cornerRadius = CornerRadius(r * 0.12f, r * 0.12f),
                     )
                 }
 
                 state == MiniAgentOrbState.EMPATHETIC -> {
-                    // Gentle soft eyes + reassuring small smile + soft brows
                     listOf(-1f, 1f).forEach { side ->
                         val ex = cx + side * eyeOffsetX
-                        drawCircle(
-                            color = eyeColor,
-                            radius = r * 0.1f,
-                            center = Offset(ex, baseEyeY + r * 0.03f),
-                        )
+                        drawCircle(eyeColor, r * 0.105f, Offset(ex, baseEyeY + r * 0.03f))
                         drawLine(
                             color = stateColor,
-                            start = Offset(ex - side * r * 0.12f, baseEyeY - r * 0.2f),
-                            end = Offset(ex + side * r * 0.1f, baseEyeY - r * 0.13f),
-                            strokeWidth = w * 0.032f,
+                            start = Offset(ex - side * r * 0.13f, baseEyeY - r * 0.21f),
+                            end = Offset(ex + side * r * 0.11f, baseEyeY - r * 0.13f),
+                            strokeWidth = w * 0.034f,
                             cap = StrokeCap.Round,
                         )
                     }
                     drawArc(
-                        color = eyeColor.copy(alpha = 0.9f),
+                        color = eyeColor.copy(alpha = 0.92f),
                         startAngle = 20f,
                         sweepAngle = 140f,
                         useCenter = false,
-                        topLeft = Offset(cx - r * 0.18f, cy + r * 0.2f),
-                        size = Size(r * 0.36f, r * 0.2f),
-                        style = Stroke(width = w * 0.034f, cap = StrokeCap.Round),
+                        topLeft = Offset(cx - r * 0.18f, cy + r * 0.20f),
+                        size = Size(r * 0.36f, r * 0.20f),
+                        style = Stroke(width = w * 0.036f, cap = StrokeCap.Round),
                     )
                 }
 
                 state == MiniAgentOrbState.ERROR -> {
-                    // Confused slant brows + flat wavering mouth
                     listOf(-1f, 1f).forEach { side ->
                         val ex = cx + side * eyeOffsetX
-                        drawCircle(
-                            color = eyeColor,
-                            radius = r * 0.095f,
-                            center = Offset(ex, baseEyeY + r * 0.02f),
-                        )
+                        drawCircle(eyeColor, r * 0.10f, Offset(ex, baseEyeY + r * 0.02f))
                         drawLine(
                             color = stateColor,
-                            start = Offset(ex - side * r * 0.12f, baseEyeY - r * 0.14f),
-                            end = Offset(ex + side * r * 0.12f, baseEyeY - r * 0.24f),
-                            strokeWidth = w * 0.034f,
+                            start = Offset(ex - side * r * 0.13f, baseEyeY - r * 0.14f),
+                            end = Offset(ex + side * r * 0.13f, baseEyeY - r * 0.24f),
+                            strokeWidth = w * 0.036f,
                             cap = StrokeCap.Round,
                         )
                     }
                     drawLine(
                         color = eyeColor,
-                        start = Offset(cx - r * 0.18f, cy + r * 0.34f),
+                        start = Offset(cx - r * 0.18f, cy + r * 0.35f),
                         end = Offset(cx + r * 0.18f, cy + r * 0.28f),
-                        strokeWidth = w * 0.036f,
+                        strokeWidth = w * 0.038f,
                         cap = StrokeCap.Round,
                     )
                 }
 
                 else -> {
-                    // IDLE, LISTENING, THINKING
-                    val eyeR = when (state) {
-                        MiniAgentOrbState.LISTENING -> r * 0.135f
-                        else -> r * 0.115f
-                    }
+                    val eyeR = if (state == MiniAgentOrbState.LISTENING) r * 0.14f else r * 0.125f
                     listOf(cx - eyeOffsetX + lookX, cx + eyeOffsetX + lookX).forEach { ex ->
                         if (blink) {
                             drawLine(
@@ -461,42 +514,42 @@ fun MiniAgentHeadphoneOrb(
                                 cap = StrokeCap.Round,
                             )
                         } else {
+                            drawCircle(eyeColor, eyeR, Offset(ex, baseEyeY + lookY))
                             drawCircle(
-                                color = eyeColor,
-                                radius = eyeR,
-                                center = Offset(ex, baseEyeY + lookY),
-                            )
-                            drawCircle(
-                                color = stateColor.copy(alpha = 0.7f),
-                                radius = eyeR * 0.34f,
-                                center = Offset(ex + eyeR * 0.25f, baseEyeY + lookY - eyeR * 0.25f),
+                                color = stateColor.copy(alpha = 0.85f),
+                                radius = eyeR * 0.36f,
+                                center = Offset(ex + eyeR * 0.26f, baseEyeY + lookY - eyeR * 0.26f),
                             )
                         }
                     }
-                    if (state == MiniAgentOrbState.LISTENING) {
-                        drawCircle(
-                            color = stateColor,
-                            radius = r * (0.09f + 0.04f * ((wave + 1f) * 0.5f)),
-                            center = Offset(cx, cy + r * 0.31f),
-                        )
-                    } else if (state == MiniAgentOrbState.THINKING) {
-                        drawLine(
-                            color = eyeColor.copy(alpha = 0.85f),
-                            start = Offset(cx - r * 0.12f, cy + r * 0.33f),
-                            end = Offset(cx + r * 0.16f, cy + r * 0.31f),
-                            strokeWidth = w * 0.032f,
-                            cap = StrokeCap.Round,
-                        )
-                    } else {
-                        drawArc(
-                            color = eyeColor.copy(alpha = 0.9f),
-                            startAngle = 20f,
-                            sweepAngle = 140f,
-                            useCenter = false,
-                            topLeft = Offset(cx - r * 0.2f, cy + r * 0.16f),
-                            size = Size(r * 0.4f, r * 0.24f),
-                            style = Stroke(width = w * 0.036f, cap = StrokeCap.Round),
-                        )
+                    when (state) {
+                        MiniAgentOrbState.LISTENING -> {
+                            drawCircle(
+                                color = stateColor,
+                                radius = r * (0.09f + 0.045f * ((wave + 1f) * 0.5f)),
+                                center = Offset(cx, cy + r * 0.31f),
+                            )
+                        }
+                        MiniAgentOrbState.THINKING -> {
+                            drawLine(
+                                color = eyeColor.copy(alpha = 0.88f),
+                                start = Offset(cx - r * 0.12f, cy + r * 0.33f),
+                                end = Offset(cx + r * 0.16f, cy + r * 0.31f),
+                                strokeWidth = w * 0.034f,
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                        else -> {
+                            drawArc(
+                                color = eyeColor.copy(alpha = 0.94f),
+                                startAngle = 20f,
+                                sweepAngle = 140f,
+                                useCenter = false,
+                                topLeft = Offset(cx - r * 0.21f, cy + r * 0.16f),
+                                size = Size(r * 0.42f, r * 0.24f),
+                                style = Stroke(width = w * 0.038f, cap = StrokeCap.Round),
+                            )
+                        }
                     }
                 }
             }
@@ -505,8 +558,8 @@ fun MiniAgentHeadphoneOrb(
 }
 
 /**
- * Full-screen overlay hosting the draggable edge-snapping headphone orb,
- * long-press quick bar, and compact floating Text / Voice panel.
+ * Full-screen overlay hosting the draggable edge-snapping orb (hidden while panel is open),
+ * dim tappable backdrop scrim, back-gesture support, quick bar, and Text / Voice panel.
  */
 @Composable
 fun MiniAgentOrbOverlay(
@@ -532,6 +585,7 @@ fun MiniAgentOrbOverlay(
     val mode by controller.mode.collectAsState()
     val isPanelOpen by controller.isPanelOpen.collectAsState()
     val messages by controller.messages.collectAsState()
+    val streamingReply by controller.streamingReply.collectAsState()
     val isThinking by controller.isThinking.collectAsState()
     val isListening by controller.voiceController.isListening.collectAsState()
     val isSpeaking by controller.voiceController.isSpeaking.collectAsState()
@@ -545,6 +599,20 @@ fun MiniAgentOrbOverlay(
     var isDragging by remember { mutableStateOf(false) }
     var dragOffsetX by remember { mutableFloatStateOf(0f) }
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(isPanelOpen) {
+        if (!isPanelOpen) {
+            showMemoriesView = false
+        }
+    }
+
+    BackHandler(enabled = isPanelOpen) {
+        if (showMemoriesView) {
+            showMemoriesView = false
+        } else {
+            controller.closePanel()
+        }
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -595,14 +663,32 @@ fun MiniAgentOrbOverlay(
             label = "orbY",
         )
 
+        // Subtle dim scrim behind open panel (tap outside to dismiss)
+        AnimatedVisibility(
+            visible = isPanelOpen,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(120)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = { controller.closePanel() },
+                    ),
+            )
+        }
+
         // Expanded floating companion panel
         AnimatedVisibility(
             visible = isPanelOpen,
             enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.92f, animationSpec = tween(200)),
             exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.94f, animationSpec = tween(150)),
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(horizontal = 14.dp, vertical = 88.dp),
+                .align(Alignment.Center)
+                .padding(horizontal = 16.dp, vertical = 28.dp),
         ) {
             MiniAgentPanel(
                 accent = accent,
@@ -610,6 +696,7 @@ fun MiniAgentOrbOverlay(
                 mood = mood,
                 mode = mode,
                 messages = messages,
+                streamingReply = streamingReply,
                 memories = memories,
                 isThinking = isThinking,
                 isListening = isListening,
@@ -633,14 +720,11 @@ fun MiniAgentOrbOverlay(
                 onConfirmAction = { controller.confirmPendingAction() },
                 onCancelAction = { controller.cancelPendingAction() },
                 onClearChat = { controller.clearConversation() },
-                onClose = {
-                    showMemoriesView = false
-                    controller.closePanel()
-                },
+                onClose = { controller.closePanel() },
             )
         }
 
-        // Long-press quick actions chip strip
+        // Long-press quick action strip
         AnimatedVisibility(
             visible = showQuickActions && !isPanelOpen,
             enter = fadeIn(tween(120)),
@@ -656,7 +740,7 @@ fun MiniAgentOrbOverlay(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 tonalElevation = 6.dp,
                 shadowElevation = 8.dp,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
@@ -705,57 +789,63 @@ fun MiniAgentOrbOverlay(
             }
         }
 
-        // Floating draggable 2D headphone orb
-        Box(
-            modifier = Modifier
-                .offset(x = animatedX, y = animatedY)
-                .size(orbSize.dpSize.dp)
-                .pointerInput(containerW, containerH, orbPx) {
-                    detectTapGestures(
-                        onTap = {
-                            showQuickActions = false
-                            controller.togglePanel()
-                        },
-                        onLongPress = {
-                            showQuickActions = !showQuickActions
-                        },
-                    )
-                }
-                .pointerInput(containerW, containerH, orbPx, snapRight, yFraction) {
-                    detectDragGestures(
-                        onDragStart = {
-                            showQuickActions = false
-                            isDragging = true
-                            dragOffsetX = restingX
-                            dragOffsetY = restingY
-                        },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            dragOffsetX = (dragOffsetX + dragAmount.x)
-                                .coerceIn(0f, (containerW - orbPx).coerceAtLeast(0f))
-                            dragOffsetY = (dragOffsetY + dragAmount.y)
-                                .coerceIn(topSafePx, (containerH - bottomSafePx - orbPx).coerceAtLeast(topSafePx))
-                        },
-                        onDragEnd = {
-                            val center = dragOffsetX + orbPx / 2f
-                            val newRight = center >= containerW / 2f
-                            val range = (containerH - topSafePx - bottomSafePx - orbPx).coerceAtLeast(1f)
-                            val newFraction = ((dragOffsetY - topSafePx) / range).coerceIn(0f, 1f)
-                            aiPreferences.miniAgentOrbSideRight().set(newRight)
-                            aiPreferences.miniAgentOrbYFraction().set(newFraction)
-                            isDragging = false
-                        },
-                        onDragCancel = { isDragging = false },
-                    )
-                },
-            contentAlignment = Alignment.Center,
+        // Floating draggable orb (hidden when panel is open so it never overlaps messages!)
+        AnimatedVisibility(
+            visible = !isPanelOpen,
+            enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.75f, animationSpec = tween(180)),
+            exit = fadeOut(tween(100)) + scaleOut(targetScale = 0.75f, animationSpec = tween(120)),
         ) {
-            MiniAgentHeadphoneOrb(
-                state = orbState,
-                accentColor = accent,
-                sizeDp = orbSize.dpSize,
-                showMicBoom = mode == MiniAgentMode.VOICE,
-            )
+            Box(
+                modifier = Modifier
+                    .offset(x = animatedX, y = animatedY)
+                    .size(orbSize.dpSize.dp)
+                    .pointerInput(containerW, containerH, orbPx) {
+                        detectTapGestures(
+                            onTap = {
+                                showQuickActions = false
+                                controller.togglePanel()
+                            },
+                            onLongPress = {
+                                showQuickActions = !showQuickActions
+                            },
+                        )
+                    }
+                    .pointerInput(containerW, containerH, orbPx, snapRight, yFraction) {
+                        detectDragGestures(
+                            onDragStart = {
+                                showQuickActions = false
+                                isDragging = true
+                                dragOffsetX = restingX
+                                dragOffsetY = restingY
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                dragOffsetX = (dragOffsetX + dragAmount.x)
+                                    .coerceIn(0f, (containerW - orbPx).coerceAtLeast(0f))
+                                dragOffsetY = (dragOffsetY + dragAmount.y)
+                                    .coerceIn(topSafePx, (containerH - bottomSafePx - orbPx).coerceAtLeast(topSafePx))
+                            },
+                            onDragEnd = {
+                                val center = dragOffsetX + orbPx / 2f
+                                val newRight = center >= containerW / 2f
+                                val range = (containerH - topSafePx - bottomSafePx - orbPx).coerceAtLeast(1f)
+                                val newFraction = ((dragOffsetY - topSafePx) / range).coerceIn(0f, 1f)
+                                aiPreferences.miniAgentOrbSideRight().set(newRight)
+                                aiPreferences.miniAgentOrbYFraction().set(newFraction)
+                                isDragging = false
+                            },
+                            onDragCancel = { isDragging = false },
+                        )
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                MiniAgentHeadphoneOrb(
+                    state = orbState,
+                    accentColor = accent,
+                    sizeDp = orbSize.dpSize,
+                    showMicBoom = mode == MiniAgentMode.VOICE,
+                )
+            }
         }
     }
 }
@@ -767,6 +857,7 @@ private fun MiniAgentPanel(
     mood: MiniAgentMood,
     mode: MiniAgentMode,
     messages: List<MiniAgentMessage>,
+    streamingReply: String,
     memories: List<MiniAgentMemoryItem>,
     isThinking: Boolean,
     isListening: Boolean,
@@ -790,34 +881,36 @@ private fun MiniAgentPanel(
     var draft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size, streamingReply.length) {
+        val total = messages.size + if (streamingReply.isNotEmpty() || isThinking) 1 else 0
+        if (total > 0) {
+            listState.animateScrollToItem(total - 1)
         }
     }
 
     Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        tonalElevation = 8.dp,
-        shadowElevation = 14.dp,
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.28f)),
+        shape = RoundedCornerShape(26.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 10.dp,
+        shadowElevation = 20.dp,
+        border = BorderStroke(1.2.dp, accent.copy(alpha = 0.42f)),
         modifier = Modifier
             .fillMaxWidth()
             .widthIn(max = 420.dp)
-            .heightIn(min = 260.dp, max = 460.dp),
+            .heightIn(min = 280.dp, max = 480.dp),
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            // Header
+        Column(modifier = Modifier.padding(14.dp)) {
+            // Header with crisp non-blinking avatar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MiniAgentHeadphoneOrb(
-                    state = orbState,
+                    state = if (orbState == MiniAgentOrbState.SLEEPY) MiniAgentOrbState.IDLE else orbState,
                     accentColor = accent,
-                    sizeDp = 38f,
+                    sizeDp = 42f,
                     showMicBoom = mode == MiniAgentMode.VOICE,
+                    disableBlink = true,
                 )
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -827,7 +920,14 @@ private fun MiniAgentPanel(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${mood.label} · ${if (isListening) "Listening" else if (isSpeaking) "Speaking" else if (isThinking) "Thinking" else mode.label}",
+                        text = "${mood.label} · ${
+                            when {
+                                isListening -> "Listening"
+                                isSpeaking -> "Speaking"
+                                isThinking -> "Thinking"
+                                else -> mode.label
+                            }
+                        }",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -859,7 +959,7 @@ private fun MiniAgentPanel(
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
 
             when {
                 showMemoriesView -> {
@@ -880,19 +980,21 @@ private fun MiniAgentPanel(
                         verticalArrangement = Arrangement.Center,
                     ) {
                         MiniAgentHeadphoneOrb(
-                            state = orbState,
+                            state = if (orbState == MiniAgentOrbState.SLEEPY) MiniAgentOrbState.IDLE else orbState,
                             accentColor = accent,
-                            sizeDp = 112f,
+                            sizeDp = 128f,
                             showMicBoom = true,
+                            disableBlink = true,
                             modifier = Modifier.clickable {
                                 if (isListening || isSpeaking || isThinking) onStop() else onStartVoice()
                             },
                         )
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(12.dp))
                         Text(
                             text = when {
                                 partialTranscript.isNotBlank() -> partialTranscript
                                 isListening -> "Listening… tap orb to stop"
+                                streamingReply.isNotBlank() -> streamingReply
                                 isThinking -> "Give me a sec…"
                                 isSpeaking -> "Speaking… tap orb to interrupt"
                                 else -> messages.lastOrNull { !it.isUser }?.text
@@ -911,7 +1013,7 @@ private fun MiniAgentPanel(
                                 color = MaterialTheme.colorScheme.error,
                             )
                         }
-                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(14.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = { if (isListening || isSpeaking) onStop() else onStartVoice() }) {
                                 Icon(
@@ -930,7 +1032,6 @@ private fun MiniAgentPanel(
                 }
 
                 else -> {
-                    // Starter chips when conversation is empty
                     if (messages.isEmpty()) {
                         Row(
                             modifier = Modifier
@@ -947,7 +1048,8 @@ private fun MiniAgentPanel(
                             ).forEach { (label, prompt) ->
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
-                                    color = accent.copy(alpha = 0.14f),
+                                    color = accent.copy(alpha = 0.16f),
+                                    border = BorderStroke(0.6.dp, accent.copy(alpha = 0.35f)),
                                     modifier = Modifier.clickable { onSend(prompt) },
                                 ) {
                                     Text(
@@ -971,7 +1073,7 @@ private fun MiniAgentPanel(
                         if (messages.isEmpty()) {
                             item {
                                 Text(
-                                    text = "Ask about your library, schedule, anime lore, or just hang out. Everything stays private on your device except your AI provider calls.",
+                                    text = "Ask about your library, airing schedule, anime lore, or just hang out. Your local memories stay on this device.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
@@ -987,12 +1089,12 @@ private fun MiniAgentPanel(
                                     shape = RoundedCornerShape(16.dp),
                                     color = when {
                                         msg.isError -> MaterialTheme.colorScheme.errorContainer
-                                        msg.isUser -> accent.copy(alpha = 0.22f)
+                                        msg.isUser -> accent.copy(alpha = 0.24f)
                                         else -> MaterialTheme.colorScheme.surfaceContainerHigh
                                     },
                                     modifier = Modifier.widthIn(max = 310.dp),
                                 ) {
-                                    Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp)) {
+                                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                                         Text(
                                             text = msg.text,
                                             style = MaterialTheme.typography.bodySmall,
@@ -1010,8 +1112,22 @@ private fun MiniAgentPanel(
                                 }
                             }
                         }
-                        if (isThinking) {
-                            item {
+                        if (streamingReply.isNotEmpty()) {
+                            item(key = "streaming-reply") {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier.widthIn(max = 310.dp),
+                                ) {
+                                    Text(
+                                        text = streamingReply,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
+                        } else if (isThinking) {
+                            item(key = "thinking-pill") {
                                 Text(
                                     text = "Thinking…",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1024,7 +1140,6 @@ private fun MiniAgentPanel(
                 }
             }
 
-            // Explicit confirmation gate for settings / deletion tools
             if (pendingAction != null) {
                 Spacer(Modifier.height(8.dp))
                 Surface(
@@ -1044,13 +1159,12 @@ private fun MiniAgentPanel(
                 }
             }
 
-            // Text composer
             if (mode == MiniAgentMode.TEXT && !showMemoriesView) {
                 Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedTextField(
                         value = draft,
@@ -1058,7 +1172,7 @@ private fun MiniAgentPanel(
                         placeholder = { Text("Ask Hikaru…", style = MaterialTheme.typography.bodySmall) },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(20.dp),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(
                             onSend = {
@@ -1081,7 +1195,7 @@ private fun MiniAgentPanel(
                             }
                         },
                         modifier = Modifier
-                            .size(42.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
                             .background(accent),
                     ) {

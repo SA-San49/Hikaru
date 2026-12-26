@@ -378,7 +378,7 @@ class MainActivity : BaseActivity() {
                                 announcementsPreferences = Injekt.get<AnnouncementsPreferences>(),
                                 getLibraryAnime = Injekt.get<GetLibraryAnime>(),
                                 getHistory = Injekt.get<GetHistory>(),
-                                memoryStore = MiniAgentMemoryStore(Injekt.get<PreferenceStore>()),
+                                memoryStore = MiniAgentMemoryStore.shared(Injekt.get<PreferenceStore>()),
                                 onNavigate = { route ->
                                     withContext(Dispatchers.Main.immediate) {
                                         when (route) {

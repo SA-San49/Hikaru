@@ -120,5 +120,16 @@ class MiniAgentMemoryStore(
         private const val MAX_ITEMS = 32
         private const val MAX_KEY_LENGTH = 60
         private const val MAX_VALUE_LENGTH = 200
+
+        @Volatile
+        private var sharedInstance: MiniAgentMemoryStore? = null
+
+        fun shared(preferenceStore: PreferenceStore): MiniAgentMemoryStore {
+            return sharedInstance ?: synchronized(this) {
+                sharedInstance ?: MiniAgentMemoryStore(preferenceStore).also {
+                    sharedInstance = it
+                }
+            }
+        }
     }
 }

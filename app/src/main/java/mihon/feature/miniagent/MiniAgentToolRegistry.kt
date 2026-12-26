@@ -65,11 +65,20 @@ class MiniAgentToolRegistry {
 private fun JsonObject.str(key: String): String =
     this[key]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
 
-private fun JsonObject.intVal(key: String, default: Int): Int =
-    this[key]?.jsonPrimitive?.intOrNull ?: default
+private fun JsonObject.intVal(key: String, default: Int): Int {
+    val prim = this[key]?.jsonPrimitive ?: return default
+    return prim.intOrNull ?: prim.contentOrNull?.trim()?.toIntOrNull() ?: default
+}
 
-private fun JsonObject.boolVal(key: String): Boolean? =
-    this[key]?.jsonPrimitive?.booleanOrNull
+private fun JsonObject.boolVal(key: String): Boolean? {
+    val prim = this[key]?.jsonPrimitive ?: return null
+    prim.booleanOrNull?.let { return it }
+    return when (prim.contentOrNull?.trim()?.lowercase()) {
+        "true", "1", "yes", "on" -> true
+        "false", "0", "no", "off" -> false
+        else -> null
+    }
+}
 
 fun registerDefaultMiniAgentTools(
     registry: MiniAgentToolRegistry,

@@ -106,4 +106,23 @@ class MiniAgentTests {
         assertTrue(ok.success)
         assertEquals("ok:\"1\"", ok.payload)
     }
+
+    @Test
+    fun `parser handles fenced json tool call and streaming prefix guard`() {
+        val fenced = "<tool_call>\n```json\n{\"name\":\"update_setting\",\"arguments\":{\"key\":\"incognito_mode\",\"enabled\":\"true\"}}\n```\n</tool_call>"
+        val call = MiniAgentResponseParser.extractToolCall(fenced)
+        assertNotNull(call)
+        assertEquals("update_setting", call?.name)
+        assertTrue(MiniAgentResponseParser.isPotentialToolCallPrefix("<tool_c"))
+        assertTrue(MiniAgentResponseParser.isPotentialToolCallPrefix("  <tool_call>{"))
+        assertFalse(MiniAgentResponseParser.isPotentialToolCallPrefix("That episode was peak."))
+    }
+
+    @Test
+    fun `memory store shared returns same instance`() {
+        val store = InMemoryPreferenceStore()
+        val a = MiniAgentMemoryStore.shared(store)
+        val b = MiniAgentMemoryStore.shared(store)
+        assertTrue(a === b)
+    }
 }
