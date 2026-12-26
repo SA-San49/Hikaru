@@ -20,8 +20,8 @@ class IptvParserTest {
             #EXTVLCOPT:http-referrer=https://example.com/
             #EXTVLCOPT:http-origin=https://example.com
             https://stream.example.com/bbc/index.m3u8
-            #EXTINF:-1 group-title="Series",Show Episode 1
-            https://stream.example.com/series/alice/secret/101.ts|User-Agent=PipeAgent%2F2.0&Referer=https%3A%2F%2Fpipe.example.com
+            #EXTINF:3600 tvg-type="vod" group-title="Docs",Feature Doc
+            https://stream.example.com/vod/doc/master.m3u8|User-Agent=PipeAgent%2F2.0&Referer=https%3A%2F%2Fpipe.example.com
         """.trimIndent()
         val channels = IptvM3uParser.parse(BufferedReader(StringReader(m3u)), "repo1", "Test Repo")
         assertEquals(2, channels.size)

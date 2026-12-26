@@ -8,7 +8,9 @@ object IptvM3uParser {
     const val DEFAULT_MAX_CHANNELS = 20_000
     private val ATTR_REGEX = Regex("([A-Za-z0-9_-]+)=\"([^\"]*)\"")
     private val VOD_GROUPS = listOf("movie", "movies", "vod", "series", "film", "films", "on demand", "catchup")
-    private val VOD_EXTS = listOf(".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".m4v", ".wmv")
+    private val VOD_EXTS = listOf(".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".m4v", ".wmv", ".ogv", ".mpg", ".mpeg", ".m4s")
+    private val VOD_PATHS = listOf("/movie/", "/movies/", "/series/", "/vod/", "/timeshift/")
+    private val VOD_TYPES = setOf("vod", "movie", "movies", "series", "film", "films", "episode", "show")
 
     fun parse(
         reader: BufferedReader,
@@ -30,6 +32,7 @@ object IptvM3uParser {
         var pendingUserAgent: String? = null
         var pendingReferrer: String? = null
         var pendingOrigin: String? = null
+        var pendingHasVodMeta = false
         var seqNumber = startingChannelNumber.coerceAtLeast(1)
 
         fun resetPending() {
@@ -43,6 +46,7 @@ object IptvM3uParser {
             pendingUserAgent = null
             pendingReferrer = null
             pendingOrigin = null
+            pendingHasVodMeta = false
         }
 
         val fallbackUa = IptvRepoUrlHelper.sanitizeHeaderValue(defaultUserAgent)
@@ -59,6 +63,8 @@ object IptvM3uParser {
                     val metaPart = if (commaIdx > 0) line.substring(8, commaIdx) else line.substring(8)
                     val titlePart = if (commaIdx >= 0 && commaIdx + 1 < line.length) line.substring(commaIdx + 1).trim() else ""
                     var tvgName: String? = null
+                    val durToken = metaPart.trim().substringBefore(' ').substringBefore(',')
+                    if ((durToken.toDoubleOrNull() ?: -1.0) > 0.0) pendingHasVodMeta = true
                     ATTR_REGEX.findAll(metaPart).forEach { match ->
                         val key = match.groupValues[1].lowercase(Locale.US)
                         val value = match.groupValues[2].trim()
@@ -71,6 +77,7 @@ object IptvM3uParser {
                             "tvg-country" -> pendingCountry = value
                             "tvg-language" -> pendingLanguage = value
                             "tvg-chno" -> pendingChNo = value.toIntOrNull()?.takeIf { it > 0 }
+                            "tvg-type", "type", "content-type" -> if (value.lowercase(Locale.US) in VOD_TYPES) pendingHasVodMeta = true
                         }
                     }
                     pendingName = titlePart.ifBlank { tvgName.orEmpty() }.ifBlank { "Channel $seqNumber" }
@@ -111,7 +118,7 @@ object IptvM3uParser {
                                 userAgent = ua,
                                 referrer = ref,
                                 origin = orig,
-                                isVod = detectVod(pendingGroup, cleanUrl),
+                                isVod = pendingHasVodMeta || detectVod(pendingGroup, cleanUrl),
                                 repoId = repoId,
                                 repoName = repoName,
                             ),
@@ -129,8 +136,7 @@ object IptvM3uParser {
         val groupLower = groupTitle.lowercase(Locale.US)
         val pathLower = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
         return VOD_GROUPS.any { groupLower.contains(it) } ||
-            pathLower.contains("/movie/") ||
-            pathLower.contains("/series/") ||
+            VOD_PATHS.any { pathLower.contains(it) } ||
             VOD_EXTS.any { pathLower.endsWith(it) }
     }
 
