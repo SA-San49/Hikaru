@@ -129,20 +129,13 @@ private fun IptvRepoListItem(
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = if (repo.isVisible) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
-                contentDescription = if (repo.isVisible) "Hide IPTV repo" else "Show IPTV repo",
-                modifier = Modifier.clickable { onToggleVisibility() },
-            )
+            Icon(imageVector = if (repo.isVisible) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff, contentDescription = if (repo.isVisible) "Hide IPTV repo" else "Show IPTV repo", modifier = Modifier.clickable { onToggleVisibility() })
             Column(
                 modifier = Modifier
                     .padding(start = MaterialTheme.padding.medium)
                     .weight(1f),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = repo.name,
                         style = MaterialTheme.typography.titleMedium,
@@ -178,11 +171,7 @@ private fun IptvRepoListItem(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    text = "${repo.channelCount} channels · $updatedLabel",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Text(text = "${repo.channelCount} channels · $updatedLabel", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (!repo.lastError.isNullOrBlank()) {
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
@@ -200,32 +189,20 @@ private fun IptvRepoListItem(
             horizontalArrangement = Arrangement.End,
         ) {
             IconButton(onClick = onRefresh) {
-                Icon(
-                    imageVector = Icons.Outlined.Refresh,
-                    contentDescription = "Refresh IPTV playlist",
-                )
+                Icon(imageVector = Icons.Outlined.Refresh, contentDescription = "Refresh IPTV playlist")
             }
             if (!repo.website.isNullOrBlank()) {
                 IconButton(onClick = onOpenWebsite) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                        contentDescription = stringResource(MR.strings.action_open_in_browser),
-                    )
+                    Icon(imageVector = Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = stringResource(MR.strings.action_open_in_browser))
                 }
             }
             IconButton(
                 onClick = { context.copyToClipboard(safeUrl, safeUrl) },
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.ContentCopy,
-                    contentDescription = stringResource(MR.strings.action_copy_to_clipboard),
-                )
+                Icon(imageVector = Icons.Outlined.ContentCopy, contentDescription = stringResource(MR.strings.action_copy_to_clipboard))
             }
             IconButton(onClick = onDelete) {
-                Icon(
-                    imageVector = Icons.Outlined.Delete,
-                    contentDescription = stringResource(MR.strings.action_delete),
-                )
+                Icon(imageVector = Icons.Outlined.Delete, contentDescription = stringResource(MR.strings.action_delete))
             }
         }
     }
@@ -273,24 +250,12 @@ fun IptvRepoCreateDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = mode == 0,
-                        onClick = { mode = 0 },
-                        label = { Text("M3U / JSON") },
-                    )
-                    FilterChip(
-                        selected = mode == 1,
-                        onClick = { mode = 1 },
-                        label = { Text("Xtream Codes") },
-                    )
+                    FilterChip(selected = mode == 0, onClick = { mode = 0 }, label = { Text("M3U / JSON") })
+                    FilterChip(selected = mode == 1, onClick = { mode = 1 }, label = { Text("Xtream Codes") })
                 }
 
                 if (mode == 0) {
-                    Text(
-                        text = "Enter an M3U/M3U8 playlist URL or a JSON IPTV repo catalog URL.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Text(text = "Enter an M3U/M3U8 playlist URL or a JSON IPTV repo catalog URL.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxWidth(),
@@ -310,13 +275,7 @@ fun IptvRepoCreateDialog(
                             )
                         }
                     }
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("Name (optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(
                         value = url,
                         onValueChange = { url = it },
@@ -327,18 +286,8 @@ fun IptvRepoCreateDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 } else {
-                    Text(
-                        text = "Connect using your Xtream Codes server URL and account credentials.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("Name (optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    Text(text = "Connect using your Xtream Codes server URL and account credentials.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(
                         value = url,
                         onValueChange = { url = it },
@@ -348,13 +297,7 @@ fun IptvRepoCreateDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("Username") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
@@ -368,30 +311,13 @@ fun IptvRepoCreateDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = "Format:",
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                        FilterChip(
-                            selected = streamFormat == "m3u8",
-                            onClick = { streamFormat = "m3u8" },
-                            label = { Text("HLS (m3u8)") },
-                        )
-                        FilterChip(
-                            selected = streamFormat == "ts",
-                            onClick = { streamFormat = "ts" },
-                            label = { Text("MPEG-TS") },
-                        )
+                        Text(text = "Format:", style = MaterialTheme.typography.labelMedium)
+                        FilterChip(selected = streamFormat == "m3u8", onClick = { streamFormat = "m3u8" }, label = { Text("HLS (m3u8)") })
+                        FilterChip(selected = streamFormat == "ts", onClick = { streamFormat = "ts" }, label = { Text("MPEG-TS") })
                     }
                 }
 
-                OutlinedTextField(
-                    value = userAgent,
-                    onValueChange = { userAgent = it },
-                    label = { Text("Custom User-Agent (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                OutlinedTextField(value = userAgent, onValueChange = { userAgent = it }, label = { Text("Custom User-Agent (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
@@ -452,6 +378,6 @@ fun IptvRepoDeleteDialog(
             }
         },
         title = { Text(text = "Remove IPTV Repo") },
-        text = { Text(text = "Remove "$repoName" and its cached channels?") },
+        text = { Text(text = "Remove \"$repoName\" and its cached channels?") },
     )
 }

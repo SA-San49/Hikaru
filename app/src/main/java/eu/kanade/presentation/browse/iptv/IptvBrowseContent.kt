@@ -187,16 +187,8 @@ fun IptvBrowseContent(
                 actions = {
                     AppBarActions(
                         persistentListOf(
-                            AppBar.Action(
-                                title = "Refresh IPTV playlists",
-                                icon = Icons.Outlined.Refresh,
-                                onClick = { scope.launch { repository.refreshAll() } },
-                            ),
-                            AppBar.Action(
-                                title = "Manage IPTV repos",
-                                icon = Icons.Outlined.Settings,
-                                onClick = onManageRepos,
-                            ),
+                            AppBar.Action(title = "Refresh IPTV playlists", icon = Icons.Outlined.Refresh, onClick = { scope.launch { repository.refreshAll() } }),
+                            AppBar.Action(title = "Manage IPTV repos", icon = Icons.Outlined.Settings, onClick = onManageRepos),
                             AppBar.Action(
                                 title = "Switch to Extensions",
                                 icon = Icons.Outlined.Explore,
@@ -239,11 +231,7 @@ fun IptvBrowseContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IptvScopeFilter.entries.forEach { filter ->
-                    FilterChip(
-                        selected = scopeFilter == filter,
-                        onClick = { scopeFilterName = filter.name },
-                        label = { Text(filter.label) },
-                    )
+                    FilterChip(selected = scopeFilter == filter, onClick = { scopeFilterName = filter.name }, label = { Text(filter.label) })
                 }
 
                 if (visibleRepos.size > 1) {
@@ -253,39 +241,19 @@ fun IptvBrowseContent(
                             selected = selectedRepoId != null,
                             onClick = { showRepoMenu = true },
                             leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.FilterList,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
+                                Icon(imageVector = Icons.Outlined.FilterList, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             label = {
-                                Text(
-                                    text = activeRepoName,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Text(text = activeRepoName, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             },
                         )
                         DropdownMenu(
                             expanded = showRepoMenu,
                             onDismissRequest = { showRepoMenu = false },
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("All Repos") },
-                                onClick = {
-                                    selectedRepoId = null
-                                    showRepoMenu = false
-                                },
-                            )
+                            DropdownMenuItem(text = { Text("All Repos") }, onClick = { selectedRepoId = null; showRepoMenu = false })
                             visibleRepos.forEach { repo ->
-                                DropdownMenuItem(
-                                    text = { Text(repo.name) },
-                                    onClick = {
-                                        selectedRepoId = repo.id
-                                        showRepoMenu = false
-                                    },
-                                )
+                                DropdownMenuItem(text = { Text(repo.name) }, onClick = { selectedRepoId = repo.id; showRepoMenu = false })
                             }
                         }
                     }
@@ -302,11 +270,7 @@ fun IptvBrowseContent(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     groups.forEach { (group, count) ->
-                        FilterChip(
-                            selected = selectedGroup == group,
-                            onClick = { selectedGroup = group },
-                            label = { Text("$group ($count)") },
-                        )
+                        FilterChip(selected = selectedGroup == group, onClick = { selectedGroup = group }, label = { Text("$group ($count)") })
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
@@ -315,7 +279,7 @@ fun IptvBrowseContent(
             if (filteredChannels.isEmpty()) {
                 val emptyMsg = when {
                     isRefreshing -> "Loading channels from your IPTV repos..."
-                    !searchQuery.isNullOrBlank() -> "No channels match "$searchQuery"."
+                    !searchQuery.isNullOrBlank() -> "No channels match \"$searchQuery\"."
                     scopeFilter == IptvScopeFilter.FAVORITES -> "No favorite channels yet. Tap the star on any channel to save it."
                     scopeFilter == IptvScopeFilter.RECENT -> "Channels you watch will appear here."
                     else -> "No channels loaded yet. Tap refresh to sync your IPTV repos."
@@ -330,12 +294,7 @@ fun IptvBrowseContent(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        start = MaterialTheme.padding.medium,
-                        end = MaterialTheme.padding.medium,
-                        top = 6.dp,
-                        bottom = 24.dp,
-                    ),
+                    contentPadding = PaddingValues(start = MaterialTheme.padding.medium, top = 6.dp, end = MaterialTheme.padding.medium, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(items = filteredChannels, key = { it.id }) { channel ->
@@ -416,9 +375,7 @@ private fun IptvChannelRow(
             .clickable(onClick = onPlay),
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -428,12 +385,7 @@ private fun IptvChannelRow(
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.LiveTv,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp),
-                )
+                Icon(imageVector = Icons.Outlined.LiveTv, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(22.dp))
                 if (!channel.logoUrl.isNullOrBlank()) {
                     AsyncImage(
                         model = channel.logoUrl,
@@ -449,10 +401,7 @@ private fun IptvChannelRow(
             Spacer(modifier = Modifier.width(12.dp))
 
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         text = channel.name,
                         style = MaterialTheme.typography.titleSmall,
@@ -508,10 +457,7 @@ private fun IptvChannelRow(
 
             Box {
                 IconButton(onClick = { menuExpanded = true }) {
-                    Icon(
-                        imageVector = Icons.Outlined.MoreVert,
-                        contentDescription = "Channel options",
-                    )
+                    Icon(imageVector = Icons.Outlined.MoreVert, contentDescription = "Channel options")
                 }
                 DropdownMenu(
                     expanded = menuExpanded,
@@ -552,28 +498,14 @@ private fun IptvEmptyState(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Icon(
-            imageVector = Icons.Outlined.LiveTv,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(48.dp),
-        )
+        Icon(imageVector = Icons.Outlined.LiveTv, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(48.dp))
         Spacer(modifier = Modifier.height(12.dp))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium,
-        )
+        Text(text = title, style = MaterialTheme.typography.titleMedium)
         Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = message,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Text(text = message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (actionLabel != null) {
             Spacer(modifier = Modifier.height(16.dp))
-            Button(onClick = onAction) {
-                Text(text = actionLabel)
-            }
+            Button(onClick = onAction) { Text(text = actionLabel) }
         }
     }
 }
