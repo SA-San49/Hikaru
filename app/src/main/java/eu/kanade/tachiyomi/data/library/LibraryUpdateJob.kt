@@ -495,6 +495,15 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                 updateAnime.awaitUpdateFromSource(anime, seasonUpdate.anime, manualFetch = false, coverCache)
             }
             val dbAnime = getAnime.await(anime.id)?.takeIf { it.favorite } ?: return emptyList()
+            if (dbAnime.fetchType != FetchType.Seasons) {
+                val episodeUpdate = source.getAnimeEpisodeUpdate(
+                    anime = dbAnime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                )
+                return syncEpisodesWithSource.await(episodeUpdate.episodes, dbAnime, source, false, fetchWindow)
+            }
             syncSeasonsWithSource.await(seasonUpdate.seasons, dbAnime, source, false, fetchWindow)
             return emptyList()
         }

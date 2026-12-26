@@ -22,6 +22,7 @@ class BencodeParser private constructor(private val input: InputStream) {
         private const val BYTE_CHAR_0: Byte = '0'.code.toByte()
         private const val BYTE_CHAR_1: Byte = '1'.code.toByte()
         private const val BYTE_CHAR_9: Byte = '9'.code.toByte()
+        private const val MAX_BYTE_STRING_LENGTH = 32 * 1024 * 1024
     }
 
     private fun parseValue(head: Byte): BencodeValue {
@@ -53,7 +54,7 @@ class BencodeParser private constructor(private val input: InputStream) {
 
     private fun parseStringLength(head: Byte): Int {
         val result = parseNumberHelper(head, BYTE_CHAR_COLON)
-        require(result in 0..Int.MAX_VALUE) { "Invalid string length" }
+        require(result in 0..MAX_BYTE_STRING_LENGTH) { "Invalid string length: $result" }
         return result.toInt()
     }
 

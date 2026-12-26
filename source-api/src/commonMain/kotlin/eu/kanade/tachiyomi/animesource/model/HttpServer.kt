@@ -9,7 +9,7 @@ import tachiyomi.core.common.util.system.logcat
  *
  * @since extensions-lib 17
  */
-open class HttpServer : NanoHTTPD(0) {
+open class HttpServer : NanoHTTPD("127.0.0.1", 0) {
     val url: String
         get() = "http://localhost:$listeningPort"
 

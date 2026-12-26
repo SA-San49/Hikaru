@@ -571,7 +571,8 @@ class Downloader(
         val videoFilename = DiskUtil.buildValidFilename(download.episode.name)
 
         notifier.onProgressChange(download)
-        var startedHttpServer = false
+        var httpServerLease: HttpServerService.Lease? = null
+        var releaseLeaseInFinally = true
         try {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             
@@ -612,10 +613,11 @@ class Downloader(
             }.also { download.video = it }
 
             val activeVideo = if (video.usesHttpServer()) {
-                val port = HttpServerService.startAndWait(context, download.source.id, owner = "download:${download.episode.id}")
+                val lease = HttpServerService.acquire(context, download.source.id)
                     ?: throw IOException("Failed to start extension HTTP server")
-                startedHttpServer = true
-                video.copyHttpServer(port).also { download.video = it }
+                httpServerLease = lease
+                // Preserve download.video as the original placeholder URL so retries re-acquire a fresh server.
+                video.copyHttpServer(lease.port)
             } else {
                 video
             }
@@ -636,15 +638,22 @@ class Downloader(
             }
 
             if (download.changeDownloader) {
-                val success = externalDownload(download, animeDir, episodeDirname)
-                if (success) return else throw Exception("Could not open external downloader")
+                val success = externalDownload(download, animeDir, episodeDirname, activeVideo)
+                if (success) {
+                    // External downloader fetches the URL asynchronously after handoff; keep the server alive
+                    // (user can stop it via the foreground notification's Close action).
+                    releaseLeaseInFinally = false
+                    return
+                } else {
+                    throw Exception("Could not open external downloader")
+                }
             }
 
             val videoFile = when (download.engineType) {
                 "Torrent" -> torrentDownload(download, sandboxDir, videoFilename)
-                "HLS" -> nativeHlsDownload(download, sandboxDir, videoFilename)
-                "DASH" -> UniFile.fromFile(nativeDashMuxDownload(download, sandboxDir, videoFilename))!!
-                else -> internalDownload(download, sandboxDir, videoFilename)
+                "HLS" -> nativeHlsDownload(download, sandboxDir, videoFilename, activeVideo)
+                "DASH" -> UniFile.fromFile(nativeDashMuxDownload(download, sandboxDir, videoFilename, activeVideo))!!
+                else -> internalDownload(download, sandboxDir, videoFilename, activeVideo)
             }
 
             finalizeDownload(download, videoFile, animeDir, episodeDirname)
@@ -657,8 +666,8 @@ class Downloader(
                 notifier.onError(e.message)
             }
         } finally {
-            if (startedHttpServer) {
-                HttpServerService.stop(context, owner = "download:${download.episode.id}")
+            if (releaseLeaseInFinally) {
+                HttpServerService.release(context, httpServerLease)
             }
         }
     }
@@ -914,8 +923,12 @@ class Downloader(
         }
     }
 
-    private suspend fun internalDownload(download: Download, sandboxDir: File, filename: String): UniFile {
-        val video = download.video!!
+    private suspend fun internalDownload(
+        download: Download,
+        sandboxDir: File,
+        filename: String,
+        video: Video = download.video!!,
+    ): UniFile {
         if (!video.videoUrl.startsWith("http", ignoreCase = true)) {
             throw IllegalArgumentException("Unsupported URL scheme: ${video.videoUrl.substringBefore(":")}")
         }
@@ -1167,8 +1180,12 @@ class Downloader(
         }
     }
 
-    private suspend fun nativeHlsDownload(download: Download, sandboxDir: File, filename: String): UniFile {
-        val video = download.video!!
+    private suspend fun nativeHlsDownload(
+        download: Download,
+        sandboxDir: File,
+        filename: String,
+        video: Video = download.video!!,
+    ): UniFile {
         if (download.totalDuration <= 0L) {
             // HLS does not expose one content length; a non-zero duration lets Download estimate
             // remaining bytes from the completed-segment progress fraction.
@@ -1358,8 +1375,12 @@ class Downloader(
         }
     }
 
-    private suspend fun externalDownload(download: Download, animeDir: UniFile, episodeDirname: String): Boolean {
-        val video = download.video ?: return false
+    private suspend fun externalDownload(
+        download: Download,
+        animeDir: UniFile,
+        episodeDirname: String,
+        video: Video = download.video ?: return false,
+    ): Boolean {
         val url = video.videoUrl
         val packageName = preferences.externalDownloaderSelection().get()
 
@@ -1564,8 +1585,8 @@ class Downloader(
         download: Download,
         sandboxDir: java.io.File,
         filename: String,
+        video: Video = download.video!!,
     ): java.io.File {
-        val video = download.video!!
         // PRO-LEVEL: Use sandboxDir for temp file to allow instant rename to final sandbox output
         val tmpFile = java.io.File(sandboxDir, "$filename.ffmpeg.tmp")
         val uniFile = UniFile.fromFile(tmpFile) ?: throw IOException("Failed to create temporary file for FFmpeg")
@@ -1740,6 +1761,12 @@ class Downloader(
             if (video.videoUrl.startsWith("http", ignoreCase = true)) {
                 addNetworkOptions()
             }
+            video.ffmpegStreamArgs.forEach { (key, value) ->
+                if (key.isNotBlank()) {
+                    add("-$key")
+                    add(value)
+                }
+            }
             add("-thread_queue_size")
             add("4096")
             add("-i")
@@ -1792,6 +1819,12 @@ class Downloader(
                 }
             }
 
+            video.ffmpegVideoArgs.forEach { (key, value) ->
+                if (key.isNotBlank()) {
+                    add("-$key")
+                    add(value)
+                }
+            }
             // Destination file
             add(ffmpegFilename)
         }.toTypedArray()
@@ -1819,7 +1852,12 @@ class Downloader(
     }
     // ANZ <--
 
-    private suspend fun nativeDashMuxDownload(download: Download, sandboxDir: java.io.File, filename: String): java.io.File = ffmpegDownload(download, sandboxDir, filename)
+    private suspend fun nativeDashMuxDownload(
+        download: Download,
+        sandboxDir: java.io.File,
+        filename: String,
+        video: Video = download.video!!,
+    ): java.io.File = ffmpegDownload(download, sandboxDir, filename, video)
     private suspend fun torrentDownload(download: Download, sandboxDir: File, filename: String, destDir: UniFile? = null): UniFile {
         retry {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
