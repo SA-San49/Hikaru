@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.PlayerData
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.track.AnimeTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
@@ -92,7 +93,16 @@ class ExternalIntents {
             ?: HosterLoader.getBestVideo(source, hosters)
             ?: throw Exception("Video list is empty")
 
-        val videoUrl = getVideoUrl(source, context, video) ?: return null
+        var activeVideo = video
+        if (video.usesHttpServer()) {
+            val port = HttpServerService.startAndWait(context, source.id, owner = "external_player") ?: run {
+                makeErrorToast(context, Exception("Failed to start extension HTTP server."))
+                return null
+            }
+            activeVideo = video.copyHttpServer(port)
+        }
+
+        val videoUrl = getVideoUrl(source, context, activeVideo) ?: return null
 
         val pkgName = playerPreferences.externalPlayerPreference().get()
 

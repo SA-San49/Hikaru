@@ -24,6 +24,7 @@ import kotlin.coroutines.resumeWithException
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.data.download.model.Download
+import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.torrentServer.service.TorrentServerService
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.online.HttpSource
@@ -570,6 +571,7 @@ class Downloader(
         val videoFilename = DiskUtil.buildValidFilename(download.episode.name)
 
         notifier.onProgressChange(download)
+        var startedHttpServer = false
         try {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             
@@ -608,10 +610,19 @@ class Downloader(
                     } ?: HosterLoader.getBestVideo(download.source as AnimeSource, hosters)
                 } ?: throw Exception(context.stringResource(MR.strings.video_list_empty_error))
             }.also { download.video = it }
-            
+
+            val activeVideo = if (video.usesHttpServer()) {
+                val port = HttpServerService.startAndWait(context, download.source.id, owner = "download:${download.episode.id}")
+                    ?: throw IOException("Failed to start extension HTTP server")
+                startedHttpServer = true
+                video.copyHttpServer(port).also { download.video = it }
+            } else {
+                video
+            }
+
             // Pro-Active: Set engine type early for UI and logic
             if (download.engineType.isBlank()) {
-                download.engineType = detectEngineType(video)
+                download.engineType = detectEngineType(activeVideo)
             }
 
             // Check again for cancellation after slow network call
@@ -619,7 +630,7 @@ class Downloader(
 
             // Download soft subtitles EARLY and make them NON-FATAL
             try {
-                downloadSubtitles(video, sandboxDir, videoFilename)
+                downloadSubtitles(activeVideo, sandboxDir, videoFilename)
             } catch (e: Exception) {
                 logcat(LogPriority.WARN, e) { "Subtitles failed but continuing download: ${e.message}" }
             }
@@ -644,6 +655,10 @@ class Downloader(
                 download.status = Download.State.ERROR
                 notifyProgress(download)
                 notifier.onError(e.message)
+            }
+        } finally {
+            if (startedHttpServer) {
+                HttpServerService.stop(context, owner = "download:${download.episode.id}")
             }
         }
     }

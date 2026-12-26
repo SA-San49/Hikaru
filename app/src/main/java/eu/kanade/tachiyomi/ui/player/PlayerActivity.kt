@@ -79,6 +79,7 @@ import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.data.telegram.Td
 import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
+import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.torrentServer.service.TorrentServerService
 import eu.kanade.tachiyomi.databinding.PlayerLayoutBinding
 import eu.kanade.tachiyomi.network.NetworkHelper
@@ -178,6 +179,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     private var pipReceiver: BroadcastReceiver? = null
+    private var startedHttpServer = false
 
     val isTv by lazy {
         packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
@@ -451,6 +453,10 @@ class PlayerActivity : BaseActivity() {
     override fun onDestroy() {
         player.isExiting = true
         PlayerStats.reset()
+        if (startedHttpServer) {
+            HttpServerService.stop(this, owner = "player")
+            startedHttpServer = false
+        }
 
         audioFocusRequest?.let {
             AudioManagerCompat.abandonAudioFocusRequest(audioManager, it)
@@ -1496,6 +1502,26 @@ class PlayerActivity : BaseActivity() {
         if (!player.isReadyForPlayback) {
             player.queueOrPlayVideo(video, position) { v, pos ->
                 runOnUiThread { setVideo(v, pos) }
+            }
+            return
+        }
+
+        // Start the extension's local HTTP server if this video references the placeholder host.
+        if (video.usesHttpServer()) {
+            val sourceId = viewModel.currentSource.value?.id
+            if (sourceId != null) {
+                launchIO {
+                    val port = HttpServerService.startAndWait(this@PlayerActivity, sourceId, owner = "player")
+                    if (port != null && port > 1) {
+                        startedHttpServer = true
+                        val rewrittenVideo = video.copyHttpServer(port)
+                        runOnUiThread { setVideo(rewrittenVideo, position) }
+                    } else {
+                        logcat(LogPriority.ERROR) { "Failed to start extension HTTP server for source $sourceId" }
+                    }
+                }
+            } else {
+                logcat(LogPriority.ERROR) { "Cannot start extension HTTP server: current source is null" }
             }
             return
         }

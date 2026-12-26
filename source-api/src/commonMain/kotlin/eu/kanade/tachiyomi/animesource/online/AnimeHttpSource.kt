@@ -3,7 +3,9 @@ package eu.kanade.tachiyomi.animesource.online
 import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import android.graphics.BitmapFactory
 import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.HttpServer
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -44,6 +46,13 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * Base url of the website without the trailing slash, like: http://mysite.com
      */
     abstract val baseUrl: String
+
+    /**
+     * Returns the home page URL for the source. Defaults to [baseUrl].
+     *
+     * @since extensions-lib 17
+     */
+    open fun getHomeUrl(): String = baseUrl
 
     /**
      * Version id used to generate the source id. If the site completely changes and urls are
@@ -354,6 +363,39 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     protected abstract fun episodeVideoParse(response: Response): SEpisode
 
     /**
+     * Get all the available seasons for an anime.
+     *
+     * @since extensions-lib 16
+     * @param anime the anime to look for seasons.
+     * @return the seasons for the anime.
+     */
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> {
+        return client.newCall(seasonListRequest(anime))
+            .awaitSuccess()
+            .let { response ->
+                seasonListParse(response)
+            }
+    }
+
+    /**
+     * Returns the request for updating the season list.
+     *
+     * @since extensions-lib 16
+     */
+    protected open fun seasonListRequest(anime: SAnime): Request {
+        return GET(baseUrl + anime.url, headers)
+    }
+
+    /**
+     * Parses the response from the site and returns a list of seasons.
+     * Kept open so older extensions and internal sources remain compatible.
+     *
+     * @since extensions-lib 16
+     */
+    protected open fun seasonListParse(response: Response): List<SAnime> =
+        throw UnsupportedOperationException()
+
+    /**
      * Get the list of hoster for an episode. The first hoster in the list should
      * be the preferred hoster.
      *
@@ -442,6 +484,16 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      */
     open suspend fun resolveVideo(video: Video): Video? {
         return video
+    }
+
+    /**
+     * Enable the use of a local http server for this extension.
+     * Return an instance of [HttpServer]; the app manages starting and stopping it.
+     *
+     * @since extensions-lib 17
+     */
+    open fun createHttpServer(): HttpServer? {
+        return null
     }
 
     /**
@@ -556,8 +608,16 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         return null
     }
 
+    /**
+     * Fetch and decode an image tile used by seek thumbnail preview.
+     *
+     * @since extensions-lib 17
+     */
     open suspend fun getImageTile(url: String): Bitmap? {
-        return null
+        return client.newCall(GET(url, headers)).execute().use { response ->
+            if (!response.isSuccessful) return@use null
+            response.body.byteStream().use { BitmapFactory.decodeStream(it) }
+        }
     }
 
     /**
@@ -582,11 +642,11 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     ): Long {
         val headers = Headers.Builder().addAll(video.headers ?: headers).add("Range", "bytes=0-1").build()
         val request = GET(video.videoUrl!!, headers)
-        val response = client.newCall(request).execute()
-        // parse the response headers to get the size of the video, in particular the content-range header
-        val contentRange = response.header("Content-Range")
+        val contentRange = client.newCall(request).execute().use { response ->
+            response.header("Content-Range")
+        }
         if (contentRange != null) {
-            return contentRange.split("/")[1].toLong()
+            contentRange.split("/").getOrNull(1)?.toLongOrNull()?.let { return it }
         }
         if (tries > 0) {
             return getVideoSize(video, tries - 1)
