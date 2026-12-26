@@ -84,4 +84,18 @@ class AiPreferences(
     fun hourlyAiRequestCount() = preferenceStore.getInt("hourly_ai_request_count", 0)
     fun isCircuitBreakerTripped() = preferenceStore.getBoolean("ai_circuit_breaker_tripped", false)
     fun isRequestPending() = preferenceStore.getBoolean("ai_request_pending", false)
+
+    // Mini Agent (floating 2D headphone orb)
+    fun enableMiniAgent() = preferenceStore.getBoolean("mini_agent_enabled", false)
+    fun miniAgentDefaultMode() = preferenceStore.getString("mini_agent_default_mode", "text")
+    fun miniAgentSpeakReplies() = preferenceStore.getBoolean("mini_agent_speak_replies", true)
+    fun miniAgentMoodAware() = preferenceStore.getBoolean("mini_agent_mood_aware", true)
+    fun miniAgentPlayfulness() = preferenceStore.getInt("mini_agent_playfulness", 65)
+    fun miniAgentOrbSize() = preferenceStore.getString("mini_agent_orb_size", "medium")
+    fun miniAgentMemoryEnabled() = preferenceStore.getBoolean("mini_agent_memory_enabled", true)
+    fun miniAgentAllowLibraryTools() = preferenceStore.getBoolean("mini_agent_allow_library_tools", true)
+    fun miniAgentAllowScheduleTools() = preferenceStore.getBoolean("mini_agent_allow_schedule_tools", true)
+    fun miniAgentAllowControlTools() = preferenceStore.getBoolean("mini_agent_allow_control_tools", true)
+    fun miniAgentOrbSideRight() = preferenceStore.getBoolean("mini_agent_orb_side_right", true)
+    fun miniAgentOrbYFraction() = preferenceStore.getFloat("mini_agent_orb_y_fraction", 0.68f)
 }
