@@ -163,7 +163,7 @@ fun IptvBrowseContent(
                 qualityHeight = qh,
                 qualityBadge = IptvChannelMeta.formatQualityBadge(qh),
                 langCodes = IptvChannelMeta.extractLanguageCodes(ch.language),
-                countryCode = ch.country?.trim()?.uppercase(Locale.US)?.takeIf { it.length == 2 },
+                countryCode = ch.country?.trim()?.uppercase(Locale.US)?.takeIf { IptvChannelMeta.isValidRegionCode(it) },
                 isUndefinedGroup = IptvChannelMeta.isUndefinedGroup(ch.groupTitle),
             )
         }
@@ -192,7 +192,7 @@ fun IptvBrowseContent(
         }
     }
 
-    val filteredWithoutGroup = remember(scopedIndexed, settings, effectiveCountry, searchQuery) {
+    val filteredWithoutGroup = remember(scopedIndexed, scopeFilter, settings, effectiveCountry, searchQuery) {
         val query = searchQuery?.trim().orEmpty()
         var list = scopedIndexed.filter { ic ->
             val ch = ic.channel
@@ -218,14 +218,18 @@ fun IptvBrowseContent(
             list = list.groupBy { it.displayName.lowercase(Locale.US) }
                 .values.map { dupes -> dupes.maxBy { it.qualityHeight * 10 + (if (it.channel.logoUrl.isNullOrBlank()) 0 else 1) } }
         }
-        when (settings.sortOrder) {
-            IptvSortOrder.SMART -> list.sortedByDescending {
-                IptvChannelMeta.recommendationScore(it.channel, settings, effectiveCountry, it.qualityHeight, it.langCodes)
+        if (scopeFilter == IptvScopeFilter.RECENT) {
+            list
+        } else {
+            when (settings.sortOrder) {
+                IptvSortOrder.SMART -> list.sortedByDescending {
+                    IptvChannelMeta.recommendationScore(it.channel, settings, effectiveCountry, it.qualityHeight, it.langCodes)
+                }
+                IptvSortOrder.NAME_ASC -> list.sortedBy { it.displayName.lowercase(Locale.US) }
+                IptvSortOrder.NUMBER -> list.sortedBy { it.channel.number }
+                IptvSortOrder.QUALITY -> list.sortedWith(compareByDescending<IndexedChannel> { it.qualityHeight }.thenBy { it.displayName.lowercase(Locale.US) })
+                IptvSortOrder.COUNTRY -> list.sortedWith(compareBy<IndexedChannel> { it.countryCode ?: "ZZ" }.thenBy { it.displayName.lowercase(Locale.US) })
             }
-            IptvSortOrder.NAME_ASC -> list.sortedBy { it.displayName.lowercase(Locale.US) }
-            IptvSortOrder.NUMBER -> list.sortedBy { it.channel.number }
-            IptvSortOrder.QUALITY -> list.sortedWith(compareByDescending<IndexedChannel> { it.qualityHeight }.thenBy { it.displayName.lowercase(Locale.US) })
-            IptvSortOrder.COUNTRY -> list.sortedWith(compareBy<IndexedChannel> { it.countryCode ?: "ZZ" }.thenBy { it.displayName.lowercase(Locale.US) })
         }
     }
 
@@ -242,9 +246,9 @@ fun IptvBrowseContent(
         if (selectedGroup == GROUP_ALL_SENTINEL) filteredWithoutGroup else filteredWithoutGroup.filter { it.channel.groupTitle == selectedGroup }
     }
 
-    val recommended = remember(indexedAll, settings, effectiveCountry) {
+    val recommended = remember(filteredWithoutGroup, settings, effectiveCountry) {
         if (effectiveCountry == null && settings.preferredLanguages.isEmpty()) emptyList()
-        else indexedAll
+        else filteredWithoutGroup
             .filter { ic ->
                 (!effectiveCountry.isNullOrBlank() && ic.countryCode == effectiveCountry) ||
                     (settings.preferredLanguages.isNotEmpty() && ic.langCodes.any { it in settings.preferredLanguages })
@@ -427,17 +431,22 @@ fun IptvBrowseContent(
                     activeFilterCount > 0 -> "No channels match your current filters."
                     else -> "No channels loaded yet. Tap refresh to sync your sources."
                 }
+                val hasSearch = !searchQuery.isNullOrBlank()
                 IptvEmptyState(
                     title = if (isRefreshing) "Syncing IPTV" else "No channels found",
                     message = emptyMsg,
                     actionLabel = when {
                         isRefreshing -> null
+                        activeFilterCount > 0 && hasSearch -> "Clear search & filters"
+                        hasSearch -> "Clear search"
                         activeFilterCount > 0 -> "Clear filters"
                         else -> "Refresh"
                     },
                     onAction = {
                         scope.launch {
-                            if (activeFilterCount > 0) repository.resetFilters() else repository.refreshAll()
+                            if (hasSearch) searchQuery = null
+                            if (activeFilterCount > 0) repository.resetFilters()
+                            else if (!hasSearch) repository.refreshAll()
                         }
                     },
                     modifier = Modifier.fillMaxSize(),
@@ -510,7 +519,7 @@ fun IptvBrowseContent(
             availableLanguages = availableLanguages,
             availableCountries = availableCountries,
             matchedCount = filteredChannels.size,
-            onUpdate = { transform -> scope.launch { repository.updateSettings(transform) } },
+            onUpdate = { transform -> scope.launch { if (!repository.updateSettings(transform)) context.toast("Could not save IPTV settings") } },
             onDetectLocation = { scope.launch { repository.refreshIpGeo(force = true) } },
             onResetFilters = { scope.launch { repository.resetFilters() } },
             onDismiss = { showFilterSheet = false },

@@ -33,6 +33,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -42,6 +43,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -73,7 +78,22 @@ fun IptvFilterSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val effectiveCountry = settings.effectiveCountry(geoInfo)
-    val nf = NumberFormat.getIntegerInstance()
+    val nf = remember { NumberFormat.getIntegerInstance() }
+    var countryQuery by remember { mutableStateOf("") }
+    var langQuery by remember { mutableStateOf("") }
+    val filteredCountries = remember(availableCountries, countryQuery) {
+        val q = countryQuery.trim()
+        if (q.isEmpty()) availableCountries
+        else availableCountries.filter { (code, _) -> code.contains(q, true) || IptvChannelMeta.formatCountryLabel(code).contains(q, true) }
+    }
+    val allLanguages = remember(availableLanguages) {
+        if (availableLanguages.isNotEmpty()) availableLanguages else IptvChannelMeta.popularLanguages.map { it to 0 }
+    }
+    val filteredLanguages = remember(allLanguages, langQuery) {
+        val q = langQuery.trim()
+        if (q.isEmpty()) allLanguages
+        else allLanguages.filter { (code, _) -> code.contains(q, true) || IptvChannelMeta.formatLanguageLabel(code).contains(q, true) }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -122,7 +142,7 @@ fun IptvFilterSheet(
                                             isDetectingLocation -> "Detecting country..."
                                             effectiveCountry != null && settings.manualCountryCode != null -> "Manual: ${IptvChannelMeta.formatCountryLabel(effectiveCountry)} ($effectiveCountry)"
                                             geoInfo != null -> "Detected: ${geoInfo.countryName} (${geoInfo.countryCode})"
-                                            else -> "Country lookup only · No GPS or stored IP"
+                                            else -> "Opt-in: sends IP to ipwho.is / get.geojs.io for country only"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -144,37 +164,29 @@ fun IptvFilterSheet(
                                 )
                             }
                             if (availableCountries.isNotEmpty()) {
+                                OutlinedTextField(value = countryQuery, onValueChange = { countryQuery = it }, placeholder = { Text("Search countries...") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                                 Text("Override region", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    FilterChip(
-                                        selected = settings.manualCountryCode == null,
-                                        onClick = { onUpdate { it.copy(manualCountryCode = null) } },
-                                        label = { Text("Auto") },
-                                    )
-                                    availableCountries.take(18).forEach { (code, _) ->
+                                    FilterChip(selected = settings.manualCountryCode == null, onClick = { onUpdate { it.copy(manualCountryCode = null) } }, label = { Text("Auto") })
+                                    filteredCountries.forEach { (code, _) ->
                                         FilterChip(
                                             selected = settings.manualCountryCode == code,
                                             onClick = { onUpdate { it.copy(manualCountryCode = if (it.manualCountryCode == code) null else code) } },
-                                            label = { Text(IptvChannelMeta.formatCountryLabel(code)) },
+                                            label = { Text(IptvChannelMeta.formatCountryLabel(code), maxLines = 1) },
                                         )
                                     }
                                 }
                             }
                         }
                     }
-                    if (availableCountries.isNotEmpty()) {
+                    if (filteredCountries.isNotEmpty()) {
                         Text("Filter by country", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            availableCountries.take(24).forEach { (code, count) ->
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            filteredCountries.forEach { (code, count) ->
                                 val selected = code in settings.selectedCountries
                                 FilterChip(
                                     selected = selected,
-                                    onClick = {
-                                        onUpdate {
-                                            val next = if (selected) it.selectedCountries - code else it.selectedCountries + code
-                                            it.copy(selectedCountries = next)
-                                        }
-                                    },
+                                    onClick = { onUpdate { it.copy(selectedCountries = if (selected) it.selectedCountries - code else it.selectedCountries + code) } },
                                     label = { Text("$code ($count)", maxLines = 1) },
                                 )
                             }
@@ -190,13 +202,9 @@ fun IptvFilterSheet(
                         checked = settings.strictLanguageFilter,
                         onCheckedChange = { checked -> onUpdate { it.copy(strictLanguageFilter = checked) } },
                     )
-                    val mergedLangs = if (availableLanguages.isNotEmpty()) {
-                        availableLanguages.take(20)
-                    } else {
-                        IptvChannelMeta.popularLanguages.map { it to 0 }
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        mergedLangs.forEach { (code, count) ->
+                    OutlinedTextField(value = langQuery, onValueChange = { langQuery = it }, placeholder = { Text("Search languages...") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        filteredLanguages.forEach { (code, count) ->
                             val norm = IptvChannelMeta.normalizeLangCode(code)
                             val selected = norm in settings.preferredLanguages
                             val label = IptvChannelMeta.formatLanguageLabel(norm)

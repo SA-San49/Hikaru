@@ -93,6 +93,7 @@ import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
 import eu.kanade.tachiyomi.ui.player.controls.PlayerControls
 import eu.kanade.tachiyomi.ui.player.settings.AdvancedPlayerPreferences
 import eu.kanade.tachiyomi.ui.player.settings.AudioPreferences
+import eu.kanade.tachiyomi.ui.player.settings.DecoderPreferences
 import eu.kanade.tachiyomi.ui.player.settings.GesturePreferences
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
 import eu.kanade.tachiyomi.ui.player.utils.ChapterUtils.Companion.getStringRes
@@ -161,6 +162,7 @@ class PlayerActivity : BaseActivity() {
     private val gesturePreferences: GesturePreferences by lazy { viewModel.gesturePreferences }
     private val playerPreferences: PlayerPreferences by lazy { viewModel.playerPreferences }
     private val audioPreferences: AudioPreferences = Injekt.get()
+    private val decoderPreferences: DecoderPreferences = Injekt.get()
     private val advancedPlayerPreferences: AdvancedPlayerPreferences = Injekt.get()
     private val networkPreferences: NetworkPreferences = Injekt.get()
     private val networkHelper: NetworkHelper = Injekt.get()
@@ -283,6 +285,8 @@ class PlayerActivity : BaseActivity() {
     private var iptvLiveCatchUp: Boolean = true
     private var iptvPreferHwDec: Boolean = true
     private var iptvCatchUpJob: Job? = null
+    @Volatile private var iptvCatchingUp: Boolean = false
+    private var iptvLivePropsApplied: Boolean = false
     // <-- AM (CONNECTIONS)
 
 
@@ -532,7 +536,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onPause() {
-        stopIptvCatchUp()
+        if (!isInPictureInPictureMode) stopIptvCatchUp()
         viewModel.saveCurrentEpisodeWatchingProgress()
 
         if (isInPictureInPictureMode) {
@@ -1567,6 +1571,7 @@ class PlayerActivity : BaseActivity() {
             applyIptvLiveOptions(video)
         } else {
             stopIptvCatchUp()
+            restoreNonLiveMpvOptions()
             applyTelegramStreamingOptions(video)
         }
 
@@ -1689,7 +1694,26 @@ class PlayerActivity : BaseActivity() {
             runCatching { MPVLib.setPropertyString(key, value) }
                 .onFailure { logcat(LogPriority.WARN, it) { "MPV live property $key=$value failed" } }
         }
+        iptvLivePropsApplied = true
         if (iptvLiveCatchUp) startIptvCatchUp() else stopIptvCatchUp()
+    }
+
+    private fun restoreNonLiveMpvOptions() {
+        if (!iptvLivePropsApplied) return
+        iptvLivePropsApplied = false
+        val hw = if (decoderPreferences.tryHWDecoding().get()) "mediacodec-copy,mediacodec" else "no"
+        listOf(
+            "cookies" to "yes",
+            "keep-open" to "yes",
+            "force-seekable" to "auto",
+            "demuxer-lavf-probesize" to "0",
+            "demuxer-lavf-analyzeduration" to "0",
+            "demuxer-lavf-o" to "",
+            "stream-lavf-o" to "",
+            "network-timeout" to "60",
+            "hwdec" to hw,
+        ).forEach { (k, v) -> runCatching { MPVLib.setPropertyString(k, v) } }
+        player.restoreCache()
     }
 
     private fun startIptvCatchUp() {
@@ -1697,21 +1721,24 @@ class PlayerActivity : BaseActivity() {
         val lagLimit = iptvLatencyProfile.catchUpLagSecs
         val resumeLimit = lagLimit * 0.55
         iptvCatchUpJob = lifecycleScope.launchIO {
-            var catchingUp = false
-            while (!player.isExiting && viewModel.isLiveStreamMode() && iptvLiveCatchUp) {
-                delay(4_000L)
-                if (player.paused == true || player.isExiting) continue
-                val cachedSecs = runCatching { MPVLib.getPropertyDouble("demuxer-cache-duration") }.getOrNull() ?: 0.0
-                if (!catchingUp && cachedSecs > lagLimit) {
-                    catchingUp = true
-                    runCatching { MPVLib.setPropertyDouble("speed", 1.05) }
-                } else if (catchingUp && cachedSecs <= resumeLimit) {
-                    catchingUp = false
+            try {
+                while (!player.isExiting && viewModel.isLiveStreamMode() && iptvLiveCatchUp) {
+                    delay(4_000L)
+                    if (player.paused == true || player.isExiting) continue
+                    val cachedSecs = runCatching { MPVLib.getPropertyDouble("demuxer-cache-duration") }.getOrNull() ?: 0.0
+                    if (!iptvCatchingUp && cachedSecs > lagLimit) {
+                        iptvCatchingUp = true
+                        runCatching { MPVLib.setPropertyDouble("speed", 1.05) }
+                    } else if (iptvCatchingUp && cachedSecs <= resumeLimit) {
+                        iptvCatchingUp = false
+                        runCatching { MPVLib.setPropertyDouble("speed", 1.0) }
+                    }
+                }
+            } finally {
+                if (iptvCatchingUp && !player.isExiting) {
+                    iptvCatchingUp = false
                     runCatching { MPVLib.setPropertyDouble("speed", 1.0) }
                 }
-            }
-            if (catchingUp && !player.isExiting) {
-                runCatching { MPVLib.setPropertyDouble("speed", 1.0) }
             }
         }
     }
@@ -1719,6 +1746,10 @@ class PlayerActivity : BaseActivity() {
     private fun stopIptvCatchUp() {
         iptvCatchUpJob?.cancel()
         iptvCatchUpJob = null
+        if (iptvCatchingUp && !player.isExiting) {
+            iptvCatchingUp = false
+            runCatching { MPVLib.setPropertyDouble("speed", 1.0) }
+        }
     }
 
     private fun applyTelegramStreamingOptions(video: Video) {

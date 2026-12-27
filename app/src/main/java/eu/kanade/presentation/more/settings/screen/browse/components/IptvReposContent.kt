@@ -527,6 +527,7 @@ fun IptvRepoCreateDialog(
                     } else {
                         onCreateXtream(name.trim(), url.trim(), username.trim(), password.trim(), streamFormat, userAgent.trim().takeIf { it.isNotEmpty() }, allowInsecureHttp)
                     }
+                    onDismissRequest()
                 },
             ) { Text(stringResource(MR.strings.action_add)) }
         },

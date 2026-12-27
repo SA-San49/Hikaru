@@ -45,7 +45,7 @@ enum class IptvViewMode(val label: String) {
 data class IptvFilterSettings(
     val preferredLanguages: Set<String> = emptySet(),
     val strictLanguageFilter: Boolean = false,
-    val ipRecommendationsEnabled: Boolean = true,
+    val ipRecommendationsEnabled: Boolean = false,
     val manualCountryCode: String? = null,
     val selectedCountries: Set<String> = emptySet(),
     val streamType: IptvStreamTypeFilter = IptvStreamTypeFilter.ALL,
@@ -106,7 +106,7 @@ data class IptvPreferencesState(
 object IptvChannelMeta {
     private val RES_TAG_REGEX = Regex("""\s*[\(\[]\s*(?:2160p|1440p|1080p|1080i|720p|576p|480p|360p|4K|UHD|FHD|HD|SD|Geo-blocked|Not 24/7)\s*[\)\]]""", RegexOption.IGNORE_CASE)
     private val EXTRA_TAG_REGEX = Regex("""\s{2,}""")
-    private val UNDEFINED_GROUPS = setOf("", "undefined", "unknown", "uncategorized", "n/a", "none", "other")
+    private val UNDEFINED_GROUPS = setOf("", "undefined", "unknown", "uncategorized", "n/a", "none", "other", "general")
     private val LANG_ALIASES = mapOf(
         "en" to "eng", "eng" to "eng", "hi" to "hin", "hin" to "hin", "ar" to "ara", "ara" to "ara",
         "ja" to "jpn", "jpn" to "jpn", "es" to "spa", "spa" to "spa", "fr" to "fra", "fre" to "fra", "fra" to "fra",
@@ -152,9 +152,31 @@ object IptvChannelMeta {
     fun cleanDisplayName(raw: String): String =
         raw.replace(RES_TAG_REGEX, "").replace(EXTRA_TAG_REGEX, " ").trim().ifEmpty { raw.trim() }
 
+    private val DYNAMIC_LANG_MAP: Map<String, String> by lazy {
+        val map = HashMap<String, String>(LANG_ALIASES)
+        LANG_LABELS.forEach { (iso3, label) -> map.putIfAbsent(label.lowercase(Locale.US), iso3) }
+        Locale.getISOLanguages().forEach { iso2 ->
+            val locale = Locale.forLanguageTag(iso2)
+            val iso3 = runCatching { locale.isO3Language.lowercase(Locale.US) }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: return@forEach
+            val canonical = LANG_ALIASES[iso3] ?: LANG_ALIASES[iso2.lowercase(Locale.US)] ?: iso3
+            map.putIfAbsent(iso2.lowercase(Locale.US), canonical)
+            map.putIfAbsent(iso3, canonical)
+            val display = locale.getDisplayLanguage(Locale.US).lowercase(Locale.US)
+            if (display.isNotBlank()) map.putIfAbsent(display, canonical)
+        }
+        map
+    }
+
     fun normalizeLangCode(raw: String): String {
         val clean = raw.trim().lowercase(Locale.US)
-        return LANG_ALIASES[clean] ?: clean
+        if (clean.isEmpty()) return ""
+        return DYNAMIC_LANG_MAP[clean]
+            ?: runCatching {
+                val base = clean.substringBefore('-').substringBefore('_')
+                DYNAMIC_LANG_MAP[base] ?: Locale.forLanguageTag(base).isO3Language.lowercase(Locale.US)
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: clean
     }
 
     fun extractLanguageCodes(raw: String?): Set<String> {
@@ -167,14 +189,21 @@ object IptvChannelMeta {
 
     fun formatLanguageLabel(code: String): String {
         val norm = normalizeLangCode(code)
-        return LANG_LABELS[norm] ?: norm.uppercase(Locale.US)
+        LANG_LABELS[norm]?.let { return it }
+        val display = runCatching { Locale.forLanguageTag(norm).getDisplayLanguage(Locale.US) }.getOrNull()
+        return if (!display.isNullOrBlank() && !display.equals(norm, true)) display else norm.uppercase(Locale.US)
+    }
+
+    fun isValidRegionCode(raw: String?): Boolean {
+        val clean = raw?.trim()?.uppercase(Locale.US) ?: return false
+        return clean.length == 2 && clean.all { it in 'A'..'Z' }
     }
 
     fun formatCountryLabel(code: String): String {
         val upper = code.trim().uppercase(Locale.US)
-        if (upper.length != 2) return upper
-        val name = Locale.Builder().setRegion(upper).build().getDisplayCountry(Locale.US)
-        return name.takeIf { it.isNotBlank() } ?: upper
+        if (!isValidRegionCode(upper)) return upper
+        val name = runCatching { Locale.Builder().setRegion(upper).build().getDisplayCountry(Locale.US) }.getOrNull()
+        return name?.takeIf { it.isNotBlank() && !it.equals(upper, true) } ?: upper
     }
 
     fun isUndefinedGroup(groupTitle: String): Boolean =

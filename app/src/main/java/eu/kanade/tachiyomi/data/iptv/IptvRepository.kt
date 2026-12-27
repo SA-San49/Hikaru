@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.await
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +35,7 @@ import java.io.StringReader
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 class IptvRepository(
     context: Context,
@@ -44,6 +46,7 @@ class IptvRepository(
     private val stateFile = File(storageDir, "iptv_state.json")
     private val prefsFile = File(storageDir, "iptv_prefs.json")
     private val geoMutex = Mutex()
+    @Volatile private var lastGeoFailureMs: Long = 0L
     private val stateMutex = Mutex()
     private val refreshMutex = Mutex()
     private val repoGenerations = HashMap<String, Long>()
@@ -56,6 +59,12 @@ class IptvRepository(
             interceptors().removeAll { it is HttpLoggingInterceptor }
             networkInterceptors().removeAll { it is HttpLoggingInterceptor }
         }
+        .build()
+
+    private val geoClient: OkHttpClient = iptvClient.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
         .build()
 
     // Catalog-supplied playlist client additionally blocks loopback/private-network targets & redirects.
@@ -251,12 +260,22 @@ class IptvRepository(
         }
     }
 
-    suspend fun updateSettings(transform: (IptvFilterSettings) -> IptvFilterSettings) {
+    suspend fun updateSettings(transform: (IptvFilterSettings) -> IptvFilterSettings): Boolean {
         ensureLoaded()
-        stateMutex.withLock {
+        return stateMutex.withLock {
             val next = transform(_settings.value)
-            persistPrefsSnapshot(next, _geoInfo.value)
-            _settings.value = next
+            try {
+                // Keep disk write + in-memory publish atomic against caller cancellation.
+                withContext(NonCancellable + Dispatchers.IO) {
+                    val payload = json.encodeToString(IptvPreferencesState(next, _geoInfo.value))
+                    writeAtomic(prefsFile, payload)
+                    _settings.value = next
+                }
+                true
+            } catch (e: Exception) {
+                logcat(LogPriority.WARN, e) { "Could not save IPTV filter settings" }
+                false
+            }
         }
     }
 
@@ -269,20 +288,31 @@ class IptvRepository(
     suspend fun refreshIpGeo(force: Boolean = false) {
         ensureLoaded()
         if (!_settings.value.ipRecommendationsEnabled && !force) return
+        val now = System.currentTimeMillis()
         val existing = _geoInfo.value
-        val ageMs = existing?.let { System.currentTimeMillis() - it.fetchedAtMs } ?: Long.MAX_VALUE
+        val ageMs = existing?.let { now - it.fetchedAtMs } ?: Long.MAX_VALUE
         if (!force && existing != null && ageMs in 0..GEO_CACHE_TTL_MS) return
+        if (!force && lastGeoFailureMs > 0L && (now - lastGeoFailureMs) in 0..GEO_FAIL_BACKOFF_MS) return
         if (!geoMutex.tryLock()) return
         _isDetectingLocation.value = true
         try {
-            val detected = withContext(Dispatchers.IO) { fetchCountryOnlyGeo() } ?: return
+            val detected = withContext(Dispatchers.IO) { fetchCountryOnlyGeo() }
+            if (detected == null) {
+                lastGeoFailureMs = System.currentTimeMillis()
+                return
+            }
+            lastGeoFailureMs = 0L
             stateMutex.withLock {
-                persistPrefsSnapshot(_settings.value, detected)
-                _geoInfo.value = detected
+                withContext(NonCancellable + Dispatchers.IO) {
+                    val payload = json.encodeToString(IptvPreferencesState(_settings.value, detected))
+                    writeAtomic(prefsFile, payload)
+                    _geoInfo.value = detected
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            lastGeoFailureMs = System.currentTimeMillis()
             logcat(LogPriority.WARN) { "IPTV region detection unavailable (${e::class.simpleName})" }
         } finally {
             _isDetectingLocation.value = false
@@ -297,7 +327,7 @@ class IptvRepository(
         )
         for ((url, keys) in candidates) {
             val result = runCatching {
-                val raw = downloadBoundedText(url, null, MAX_GEO_BYTES, iptvClient)
+                val raw = downloadBoundedText(url, null, MAX_GEO_BYTES, geoClient)
                 val obj = json.parseToJsonElement(raw).jsonObject
                 if (obj["success"]?.jsonPrimitive?.content == "false") return@runCatching null
                 val code = obj[keys.first]?.jsonPrimitive?.content?.trim()?.uppercase(Locale.US) ?: return@runCatching null
@@ -570,5 +600,6 @@ class IptvRepository(
         private const val MAX_RECENTS = 50
         private const val MAX_GEO_BYTES = 64 * 1024
         private const val GEO_CACHE_TTL_MS = 24L * 60 * 60 * 1000
+        private const val GEO_FAIL_BACKOFF_MS = 15L * 60 * 1000
     }
 }

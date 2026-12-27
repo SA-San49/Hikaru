@@ -119,8 +119,12 @@ class IptvParserTest {
         assertEquals(720, IptvChannelMeta.extractQualityHeight("Ajman TV HD"))
         assertEquals("Al Arabiya Business", IptvChannelMeta.cleanDisplayName("Al Arabiya Business (1080p) [Geo-blocked]"))
         assertEquals(setOf("ara", "eng"), IptvChannelMeta.extractLanguageCodes("ara;en"))
+        assertEquals(setOf("eng", "fra"), IptvChannelMeta.extractLanguageCodes("English;fre"))
+        assertEquals("1!", IptvChannelMeta.formatCountryLabel("1!"))
         assertEquals("India IPTV", IptvRepoUrlHelper.deriveRepoName("https://iptv-org.github.io/iptv/countries/in.m3u"))
         assertTrue(IptvChannelMeta.isUndefinedGroup("Undefined"))
+        assertTrue(IptvChannelMeta.isUndefinedGroup("General"))
+        assertFalse(IptvFilterSettings().ipRecommendationsEnabled)
 
         val localCh = IptvChannel("1", 1, "India News (1080p)", "https://a.example/1.m3u8", "News", logoUrl = "https://a.example/1.png", country = "IN", language = "hin;eng")
         val otherCh = IptvChannel("2", 2, "Other TV", "https://a.example/2.m3u8", "Undefined", country = "ZZ", language = "cat")
