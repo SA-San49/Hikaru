@@ -327,5 +327,18 @@ class CoarenaProxyTests(unittest.TestCase):
         self.assertEqual(cp.run_preflight(cfg, "gpt-6-2-sol"), 20)
 
 
+    def test_503_with_x_should_retry_false_does_not_retry(self) -> None:
+        self.upstream.mock.handler = lambda i, m, p, b: (
+            503,
+            b'{"error":{"code":"server_busy","message":"No retry"}}',
+            {"Content-Type": "application/json", "x-should-retry": "false"},
+        )
+        port, _, state = self._start_proxy()
+        st, _, hdrs = self._post(port, "/v1/chat/completions", {"model": "gpt-6-2-sol"})
+        self.assertEqual(st, 503)
+        self.assertEqual(self.upstream.mock.calls, 1)
+        self.assertEqual((hdrs.get("x-should-retry") or "").lower(), "false")
+        self.assertEqual(state.snapshot()["retries"], 0)
+
 if __name__ == "__main__":
     unittest.main()

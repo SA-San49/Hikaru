@@ -35,6 +35,7 @@ on:
 concurrency:
   group: mira-coarena-review-queue
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -101,6 +102,8 @@ jobs:
           TITLE="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("title",""))')"
           DRAFT="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print(str(json.load(sys.stdin).get("draft",False)).lower())')"
           AUTHOR="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["user"]["login"])')"
+          HEAD_REPO="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print((json.load(sys.stdin).get("head",{}).get("repo") or {}).get("full_name",""))')"
+          DEFAULT_BRANCH="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print((json.load(sys.stdin).get("base",{}).get("repo") or {}).get("default_branch","main"))')"
           PAUSED="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; labels=[l["name"].lower() for l in json.load(sys.stdin).get("labels",[])]; print("true" if "mira:pause" in labels else "false")')"
 
           SKIP="false"
@@ -123,6 +126,8 @@ jobs:
           echo "pr_number=${PR_NUM}" >> "$GITHUB_OUTPUT"
           echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
           echo "base_ref=${BASE_REF}" >> "$GITHUB_OUTPUT"
+          echo "head_repo=${HEAD_REPO}" >> "$GITHUB_OUTPUT"
+          echo "default_branch=${DEFAULT_BRANCH}" >> "$GITHUB_OUTPUT"
           echo "mergeable=${MERGEABLE}" >> "$GITHUB_OUTPUT"
           echo "max_concurrent=${CONC}" >> "$GITHUB_OUTPUT"
           echo "skip=${SKIP}" >> "$GITHUB_OUTPUT"
@@ -169,25 +174,35 @@ jobs:
           fi
           echo "skip_commit=false" >> "$GITHUB_OUTPUT"
 
-      - name: Stage operator-owned Mira config from base branch
+      - name: Stage operator-owned Mira config from base/default branch
         if: steps.meta.outputs.skip == 'false' && steps.gitprep.outputs.skip_commit == 'false'
         env:
           BASE_REF: ${{ steps.meta.outputs.base_ref }}
+          DEFAULT_BRANCH: ${{ steps.meta.outputs.default_branch }}
+          HEAD_REPO: ${{ steps.meta.outputs.head_repo }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           rm -rf /tmp/mira-cfg /tmp/mira-data
           mkdir -p /tmp/mira-cfg /tmp/mira-data
           chmod 777 /tmp/mira-data
+          if [ "$DEFAULT_BRANCH" != "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" || true
+          fi
           FILES=(mira.yaml models.json providers.json coarena_proxy.py post_review.py)
           for f in "${FILES[@]}"; do
             if git cat-file -e "origin/${BASE_REF}:.github/mira/${f}" 2>/dev/null; then
               git show "origin/${BASE_REF}:.github/mira/${f}" > "/tmp/mira-cfg/${f}"
               echo "Staged ${f} from origin/${BASE_REF}"
-            elif [ -f ".github/mira/${f}" ]; then
+            elif git cat-file -e "origin/${DEFAULT_BRANCH}:.github/mira/${f}" 2>/dev/null; then
+              git show "origin/${DEFAULT_BRANCH}:.github/mira/${f}" > "/tmp/mira-cfg/${f}"
+              echo "Staged ${f} from origin/${DEFAULT_BRANCH}"
+            elif [ "$EVENT_NAME" = "pull_request" ] && [ "$HEAD_REPO" = "$REPO" ] && [ -f ".github/mira/${f}" ]; then
               cp ".github/mira/${f}" "/tmp/mira-cfg/${f}"
-              echo "Staged ${f} from workspace fallback (not yet on origin/${BASE_REF})"
+              echo "Staged ${f} from same-repo setup PR workspace fallback"
             else
-              echo "ERROR: Missing required file .github/mira/${f}" >&2
+              echo "ERROR: Refusing untrusted workspace fallback for .github/mira/${f} (event=${EVENT_NAME}, head_repo=${HEAD_REPO})" >&2
               exit 1
             fi
           done
@@ -322,6 +337,15 @@ jobs:
                 sleep 0.5
               done
             fi
+          fi
+          if [ "${MIRA_EXIT:-0}" -ne 0 ] || [ ! -s /tmp/mira-result.json ]; then
+            echo "=== DIAGNOSTICS (sanitized) ==="
+            for logf in /tmp/mira-pull.log /tmp/mira-stderr.log /tmp/coarena-proxy.log /tmp/coarena-proxy-stats.json; do
+              if [ -f "$logf" ]; then
+                echo "--- ${logf} ---"
+                tail -n 60 "$logf" | sed -E 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/-]+=*/\1[REDACTED]/gi; s/(Authorization:[[:space:]]*)[^\r\n]+/\1[REDACTED]/gi; s/(MIRA_PROXY_TOKEN=)[^[:space:]]+/\1[REDACTED]/g; s/(COARENA_API_KEY=)[^[:space:]]+/\1[REDACTED]/g'
+              fi
+            done
           fi
           python3 /tmp/mira-cfg/post_review.py \
             --repo "$REPO" \

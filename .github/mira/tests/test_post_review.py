@@ -265,5 +265,57 @@ class PostReviewTests(unittest.TestCase):
         self.assertIn("Rotate COARENA_API_KEY", wt3)
 
 
+    def test_quoted_git_path_and_leading_dot_preserved(self) -> None:
+        diff = (
+            'diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n'
+            '--- a/.github/workflows/ci.yml\n'
+            '+++ b/.github/workflows/ci.yml\n'
+            '@@ -1,0 +2,2 @@\n'
+            '+name: test\n'
+            '+on: push\n'
+            'diff --git "a/caf\\303\\251.kt" "b/caf\\303\\251.kt"\n'
+            '--- "a/caf\\303\\251.kt"\n'
+            '+++ "b/caf\\303\\251.kt"\n'
+            '@@ -1,0 +1,1 @@\n'
+            '+val ok = true\n'
+        )
+        hunks = pr.parse_unified_diff_hunks(diff)
+        self.assertIn(".github/workflows/ci.yml", hunks)
+        self.assertIn("café.kt", hunks)
+        self.assertIsNotNone(pr.find_containing_hunk(hunks, ".github/workflows/ci.yml", 2, 2))
+        self.assertIsNotNone(pr.find_containing_hunk(hunks, "café.kt", 1, 1))
+
+    def test_compact_overflow_preserves_every_finding_title(self) -> None:
+        items = [
+            pr.format_overflow_item(
+                {"path": f"app/F{i}.kt", "start_line": i, "line": i, "severity": "warning", "category": "bug", "title": f"Finding {i}", "body": "B" * 4500, "confidence": 0.8, "suggestion": None},
+                f"{i:016x}",
+            )
+            for i in range(1, 16)
+        ]
+        body = pr.build_walkthrough_body(
+            verdict="🟡 Review Complete (Warnings Found)",
+            short_sha="12345678",
+            counts={"blocker": 0, "warning": 15, "suggestion": 0},
+            reviewed_files=15,
+            skipped_files=[],
+            failed_chunks=[],
+            inline_posted=0,
+            overflow_items=items,
+            unverified_items=[],
+            walkthrough_summary="ok",
+            sequence_diagram="",
+            summary_text="",
+            proxy_stats=None,
+            quota_err=None,
+            auth_err=None,
+            parse_err=None,
+            mergeable="true",
+            run_url="",
+        )
+        for i in range(1, 16):
+            self.assertIn(f"Finding {i}", body)
+        self.assertLess(len(body), 65536)
+
 if __name__ == "__main__":
     unittest.main()

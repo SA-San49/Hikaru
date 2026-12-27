@@ -736,21 +736,28 @@ class CoarenaProxyHandler(http.server.BaseHTTPRequestHandler):
                     self.state.record_request_id(req_id)
 
                     if is_stream and status == 200:
-                        self.send_response(200)
-                        ctype = resp_headers.get("Content-Type", "text/event-stream")
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        if req_id:
-                            self.send_header("x-coarena-request-id", req_id)
-                        self.end_headers()
+                        try:
+                            self.send_response(200)
+                            ctype = resp_headers.get("Content-Type", "text/event-stream")
+                            self.send_header("Content-Type", ctype)
+                            self.send_header("Cache-Control", "no-cache")
+                            self.send_header("Connection", "close")
+                            if req_id:
+                                self.send_header("x-coarena-request-id", req_id)
+                            self.end_headers()
+                        except OSError:
+                            return
                         tail = bytearray()
                         while True:
                             chunk = resp.read(4096)
                             if not chunk:
                                 break
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
+                            try:
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                            except OSError:
+                                # Downstream client disconnected; never replay upstream generation.
+                                return
                             tail.extend(chunk)
                             if len(tail) > 16384:
                                 del tail[:-16384]
@@ -807,12 +814,17 @@ class CoarenaProxyHandler(http.server.BaseHTTPRequestHandler):
                                 self._send_json(429, stripped_body, {"x-coarena-request-id": req_id} if req_id else None)
                                 return
                         elif err_code in TRANSIENT_ERROR_CODES:
+                            hdrs = {"x-coarena-request-id": req_id} if req_id else {}
+                            if should_retry_hdr == "false":
+                                hdrs["x-should-retry"] = "false"
+                                self._send_json(502, stripped_body, hdrs)
+                                return
                             if transient_retries < len(TRANSIENT_BACKOFF_SECS):
                                 retry_sleep = jitter(TRANSIENT_BACKOFF_SECS[transient_retries]) * cfg.backoff_scale
                                 transient_retries += 1
                                 self.state.record_retry()
                             else:
-                                self._send_json(502, stripped_body, {"x-coarena-request-id": req_id} if req_id else None)
+                                self._send_json(502, stripped_body, hdrs)
                                 return
                         else:
                             client_status = 404 if err_code == "model_not_found" else (413 if err_code == "request_too_large" else 400)
@@ -841,12 +853,17 @@ class CoarenaProxyHandler(http.server.BaseHTTPRequestHandler):
                     elif status in (408, 500, 502, 503, 504):
                         if status >= 500:
                             self.state.record_5xx()
+                        hdrs = {"x-coarena-request-id": req_id} if req_id else {}
+                        if should_retry_hdr == "false":
+                            hdrs["x-should-retry"] = "false"
+                            self._send_json(status, raw_body, hdrs)
+                            return
                         if transient_retries < len(TRANSIENT_BACKOFF_SECS):
                             retry_sleep = jitter(TRANSIENT_BACKOFF_SECS[transient_retries]) * cfg.backoff_scale
                             transient_retries += 1
                             self.state.record_retry()
                         else:
-                            self._send_json(status, raw_body, {"x-coarena-request-id": req_id} if req_id else None)
+                            self._send_json(status, raw_body, hdrs)
                             return
                     elif status in (400, 404, 413):
                         self._send_json(status, raw_body, {"x-coarena-request-id": req_id} if req_id else None)
@@ -859,14 +876,18 @@ class CoarenaProxyHandler(http.server.BaseHTTPRequestHandler):
                         if req_id:
                             hdrs["x-coarena-request-id"] = req_id
                         ctype = _get_header_ci(resp_headers, "Content-Type") or "application/json"
-                        self.send_response(status)
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Content-Length", str(len(stripped_body)))
-                        self.send_header("Connection", "close")
-                        for k, v in hdrs.items():
-                            self.send_header(k, v)
-                        self.end_headers()
-                        self.wfile.write(stripped_body)
+                        try:
+                            self.send_response(status)
+                            self.send_header("Content-Type", ctype)
+                            self.send_header("Content-Length", str(len(stripped_body)))
+                            self.send_header("Connection", "close")
+                            for k, v in hdrs.items():
+                                self.send_header(k, v)
+                            self.end_headers()
+                            self.wfile.write(stripped_body)
+                        except OSError:
+                            # Downstream disconnect after upstream completed; never retry generation.
+                            return
                         return
                 except (OSError, http.client.HTTPException, socket.timeout) as exc:
                     self.state.record_5xx()

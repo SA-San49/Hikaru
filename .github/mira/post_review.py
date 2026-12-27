@@ -57,8 +57,43 @@ SEVERITY_ORDER = {
 }
 
 
+def _normalize_repo_path(path: str) -> str:
+    p = (path or "").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _decode_git_path(raw: str) -> str:
+    """Decode Git C-style quoted diff paths (e.g. "b/caf\303\251.kt") to UTF-8."""
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        out = bytearray()
+        i = 0
+        escapes = {"n": 10, "r": 13, "t": 9, "b": 8, "f": 12, "a": 7, "v": 11, "\\": 92, '"': 34}
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt in "01234567" and i + 3 < len(inner) and all(c in "01234567" for c in inner[i + 1:i + 4]):
+                    out.append(int(inner[i + 1:i + 4], 8))
+                    i += 4
+                    continue
+                if nxt in escapes:
+                    out.append(escapes[nxt])
+                    i += 2
+                    continue
+            out.extend(ch.encode("utf-8"))
+            i += 1
+        s = out.decode("utf-8", errors="replace")
+    if s.startswith("b/"):
+        s = s[2:]
+    return _normalize_repo_path(s)
+
+
 def compute_fingerprint(path: str, line: int | None, title: str) -> str:
-    norm_path = path.strip().lstrip("./")
+    norm_path = _normalize_repo_path(path)
     norm_line = str(int(line)) if isinstance(line, int) and line > 0 else "0"
     norm_title = re.sub(r"\s+", " ", (title or "").strip().lower())
     digest = hashlib.sha256(f"{norm_path}|{norm_line}|{norm_title}".encode("utf-8")).hexdigest()
@@ -103,13 +138,11 @@ def parse_unified_diff_hunks(diff_text: str) -> dict[str, list[tuple[int, int]]]
             current_path = None
             continue
         if raw_line.startswith("+++ "):
-            target = raw_line[4:].strip()
+            target = raw_line[4:].split("\t", 1)[0].strip()
             if target == "/dev/null":
                 current_path = None
-            elif target.startswith("b/"):
-                current_path = target[2:]
             else:
-                current_path = target
+                current_path = _decode_git_path(target)
             continue
         if raw_line.startswith("@@ ") and current_path:
             m = HUNK_RE.match(raw_line)
@@ -139,9 +172,7 @@ def find_containing_hunk(
     start_line: int | None,
     end_line: int | None,
 ) -> tuple[int, int] | None:
-    norm = path.strip().lstrip("./")
-    if norm.startswith("b/"):
-        norm = norm[2:]
+    norm = _normalize_repo_path(path)
     file_hunks = hunks_by_path.get(norm)
     if not file_hunks or not end_line or end_line <= 0:
         return None
@@ -155,9 +186,7 @@ def find_containing_hunk(
 
 
 def _norm_finding(raw: dict[str, Any]) -> dict[str, Any]:
-    path = str(raw.get("path") or raw.get("file") or "").strip().lstrip("./")
-    if path.startswith("b/"):
-        path = path[2:]
+    path = _normalize_repo_path(str(raw.get("path") or raw.get("file") or ""))
 
     def _to_int(v: Any) -> int | None:
         try:
@@ -241,7 +270,16 @@ def format_inline_comment(f: dict[str, Any], fp: str) -> str:
     return "\n".join(lines)
 
 
-def format_overflow_item(f: dict[str, Any], fp: str) -> str:
+def format_overflow_compact(f: dict[str, Any], fp: str, marker_prefix: str = "mira-fp") -> str:
+    badge = SEVERITY_BADGE.get(f["severity"], "🔵 **Suggestion**")
+    loc = f"`{f['path']}`" if f["path"] else "`(general)`"
+    if f["line"]:
+        loc = f"`{f['path']}:{f['start_line']}-{f['line']}`" if f["start_line"] and f["start_line"] != f["line"] else f"`{f['path']}:{f['line']}`"
+    conf = f" · `{f['confidence']:.2f}`" if f["confidence"] is not None else ""
+    return f"- {badge} `{f['category']}`{conf} — {loc}: **{f['title']}** <!-- {marker_prefix}:{fp} -->"
+
+
+def format_overflow_item(f: dict[str, Any], fp: str, marker_prefix: str = "mira-fp") -> str:
     badge = SEVERITY_BADGE.get(f["severity"], "🔵 **Suggestion**")
     loc = f"`{f['path']}`" if f["path"] else "`(general)`"
     if f["line"]:
@@ -252,7 +290,7 @@ def format_overflow_item(f: dict[str, Any], fp: str) -> str:
         parts.append(f"  \n  {f['body'].replace(chr(10), chr(10) + '  ')}")
     if f["suggestion"]:
         parts.append("  \n  ```kotlin\n  " + f["suggestion"].rstrip("\n").replace("\n", "\n  ") + "\n  ```")
-    parts.append(f"  <!-- mira-fp:{fp} -->")
+    parts.append(f"  <!-- {marker_prefix}:{fp} -->")
     return "\n".join(parts)
 
 
@@ -327,7 +365,8 @@ class GitHubClient:
                     continue
                 return err.code, parsed, err.headers, err.headers.get("Link", "")
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                if attempt < 3:
+                # Only retry idempotent reads on ambiguous network failures to avoid duplicate reviews/comments.
+                if not is_mutation and attempt < 3:
                     time.sleep(min(15.0, 2.0 ** attempt))
                     continue
                 return 0, {"message": f"Network error: {type(exc).__name__}"}, {}, ""
@@ -341,24 +380,37 @@ class GitHubClient:
                 break
             status, body, _hdrs, link = self._request("GET", next_url)
             if status != 200 or not isinstance(body, list):
-                break
+                raise RuntimeError(f"Incomplete GitHub pagination for {path} (HTTP {status})")
             results.extend(item for item in body if isinstance(item, dict))
             m = re.search(r'<([^>]+)>;\s*rel="next"', link or "")
             next_url = m.group(1) if m else None
+        if next_url:
+            raise RuntimeError(f"GitHub pagination cap exceeded for {path}")
         return results
 
+    def _is_trusted_bot_comment(self, comment: dict[str, Any]) -> bool:
+        user = comment.get("user")
+        if not isinstance(user, dict):
+            return False
+        login = str(user.get("login") or "").strip().lower()
+        allowed = {os.environ.get("MIRA_BOT_LOGIN", "github-actions[bot]").strip().lower(), "github-actions[bot]"}
+        return login in allowed
+
     def get_existing_fingerprints_and_walkthrough(self, repo: str, pr_number: int) -> tuple[set[str], int | None]:
+        # Only collect durable inline fingerprints from trusted bot inline comments (never from the replaceable walkthrough).
         fps: set[str] = set()
         walkthrough_id: int | None = None
         for c in self.list_paginated(f"/repos/{repo}/pulls/{pr_number}/comments"):
+            if not self._is_trusted_bot_comment(c):
+                continue
             for fp in FP_RE.findall(str(c.get("body") or "")):
                 fps.add(fp)
         for c in self.list_paginated(f"/repos/{repo}/issues/{pr_number}/comments"):
+            if not self._is_trusted_bot_comment(c):
+                continue
             body = str(c.get("body") or "")
             if WALKTHROUGH_MARKER in body and isinstance(c.get("id"), int):
                 walkthrough_id = c["id"]
-            for fp in FP_RE.findall(body):
-                fps.add(fp)
         return fps, walkthrough_id
 
     def create_review(
@@ -517,7 +569,16 @@ def build_walkthrough_body(
     # Prioritized optional sections (lowest priority dropped/truncated first)
     sections: list[tuple[str, str]] = []
     if overflow_items:
-        sections.append(("overflow", "### Additional Findings (Off-diff / File-level / Fallback)\n\n" + "\n\n".join(overflow_items)))
+        full_ov = "\n\n".join(overflow_items)
+        if len(full_ov) > max(4000, max_chars // 2):
+            compact_ov = []
+            for item in overflow_items:
+                first_line = item.splitlines()[0].rstrip()
+                m_fp = re.search(r"<!--\s*(?:mira-fp|mira-unverified-fp):[0-9a-f]{16}\s*-->", item)
+                marker = f" {m_fp.group(0)}" if m_fp else ""
+                compact_ov.append(first_line + (marker if marker and marker.strip() not in first_line else ""))
+            full_ov = "\n".join(compact_ov) + "\n\n*(Full finding details available in the workflow diagnostic artifacts.)*"
+        sections.append(("overflow", "### Additional Findings (Off-diff / File-level / Fallback)\n\n" + full_ov))
     prose = walkthrough_summary or summary_text
     if prose:
         sections.append(("walkthrough", "### Walkthrough\n\n" + prose.strip()))
@@ -690,7 +751,7 @@ def process_review(
     for uv in raw_unverified[:10]:
         nf = _norm_finding(uv)
         fp = compute_fingerprint(nf["path"], nf["line"], nf["title"])
-        unverified_items.append(format_overflow_item(nf, fp))
+        unverified_items.append(format_overflow_item(nf, fp, marker_prefix="mira-unverified-fp"))
 
     inline_posted = 0
     fallback_422 = False
@@ -804,6 +865,10 @@ def main(argv: list[str] | None = None) -> int:
         request_changes_on_blocker=os.environ.get("MIRA_REQUEST_CHANGES_ON_BLOCKER", "").lower() == "true",
     )
     print(json.dumps(outcome, indent=2))
+    wt_status = outcome.get("walkthrough_status")
+    if wt_status not in (200, 201):
+        print(f"ERROR: Sticky walkthrough publication failed (HTTP {wt_status}).", file=sys.stderr)
+        return 1
     return 0
 
 
