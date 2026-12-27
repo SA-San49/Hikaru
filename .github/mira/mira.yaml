@@ -1,0 +1,159 @@
+# Operator-owned Mira configuration for SA-San49/Hikaru.
+# Loaded exclusively via --config /config/mira.yaml --trust-execution-settings
+# from origin/<base_ref> so untrusted PRs cannot modify reviewer behavior.
+# Reference: https://docs.miracode.ai/configuration/global-config
+
+llm:
+  provider: openai
+  api_style: chat
+  base_url: http://127.0.0.1:18080/v1
+  api_key_env: MIRA_PROXY_TOKEN
+  prompt_caching: false
+
+  # Verified free-tier Coarena models (bare IDs; zero paid-model exposure).
+  model: gpt-6-2-sol
+  review_model: gpt-6-2-sol
+  security_model: gpt-6-2-sol
+  indexing_model: deepseek-v4-1-flash-1017
+  fallback_model: gpt-6-1-sol
+
+  # High reasoning keeps deep analysis while conserving daily Coarena allowance on large PRs.
+  review_reasoning_effort: high
+  temperature: 0.2
+  # Explicit cap above Mira's legacy 4096 JSON truncation limit (issue #232).
+  max_tokens: 12288
+  max_context_tokens: 120000
+
+  # Let coarena_proxy.py own rate-limit pacing and retry/backoff logic.
+  max_retries: 2
+  request_timeout: 360
+  retry_min_wait: 5
+  retry_max_wait: 60
+
+filter:
+  # Precision tuned above CodeRabbit & Sourcery-AI defaults.
+  confidence_threshold: 0.72
+  category_confidence_thresholds:
+    security: 0.78
+    bug: 0.66
+    race-condition: 0.68
+    resource-leak: 0.68
+    performance: 0.72
+  max_comments: 15
+  min_severity: suggestion
+  exclude_deleted: true
+  # Matches CodeRabbit OSS upper cap (100-300 files) and doubles Free tier (150).
+  max_files: 300
+  blocked_authors:
+    - dependabot
+    - renovate
+    - github-actions
+  exclude_patterns:
+    - "*.lock"
+    - "*.lockb"
+    - "package-lock.json"
+    - "yarn.lock"
+    - "pnpm-lock.yaml"
+    - "Pipfile.lock"
+    - "poetry.lock"
+    - "go.sum"
+    - "*.min.js"
+    - "*.min.css"
+    - "*.map"
+    - "*.png"
+    - "*.jpg"
+    - "*.jpeg"
+    - "*.gif"
+    - "*.webp"
+    - "*.svg"
+    - "*.ico"
+    - "*.woff"
+    - "*.woff2"
+    - "*.ttf"
+    - "*.otf"
+    - "*.eot"
+    - "*.so"
+    - "*.jar"
+    - "*.aar"
+    - "*.apk"
+    - "*.aab"
+    - "*.dex"
+    - "*.pdf"
+    - "*.zip"
+    - "*.tar.gz"
+    - "*.jks"
+    - "*.keystore"
+    - ".env*"
+    - "local.properties"
+    - "gradle/wrapper/**"
+    - "logs*.zip"
+    - "runs*.json"
+    - "detekt_output.txt"
+    - "Build & Preview Artifacts/**"
+    - "attached_assets/**"
+    - "fastlane/**"
+    - "i18n*/**"
+    - "flagkit/**"
+    - ".tmp/**"
+    - ".github/mira/**"
+    - "CHANGELOG.md"
+    - "RELEASE_NOTES.md"
+
+review:
+  context_lines: 5
+  max_diff_size: 500000
+  max_file_size: 65000
+  max_chunks_per_review: 16
+  max_concurrent_chunks: 1
+  ensemble_runs: 1
+  include_summary: true
+  focus_only_on_problems: false
+  walkthrough: true
+  walkthrough_sequence_diagram: true
+  pr_summary: disable
+  code_context: true
+  context_token_budget: 14000
+  self_critique: true
+  show_unverified_findings: true
+  security_pass: true
+  security_agentic: true
+  osv_scan: true
+  secrets_scan: true
+  agentic_tools: true
+  agentic_max_hops: 10
+  second_look: true
+  jit_java_go: true
+  blast_radius: true
+  dependency_overlap: true
+  auto_resolve_conversations: true
+  review_on_synchronize: true
+  custom_instructions: |
+    Act as a Principal Android & Kotlin Engineer reviewing Hikaru, a multi-module Jetpack Compose anime client built on Aniyomi/Anikku architecture.
+
+    Ignore formatting, import ordering, KDoc, Weblate translations (i18n*/**), and Detekt/ktlint style items. Never ask contributors to change applicationId or ACRA_URI outside forks.
+
+    Before filing any finding, verify callers, overrides, DI/Injekt bindings, and lifecycle paths using read_file and grep_repo. For deep architectural PRs, also read .github/mira/REVIEW_RULES.md if available.
+
+    Focus strictly on real runtime, concurrency, storage, security, and architectural defects across these 8 Hikaru defect classes:
+    1. Coroutines & Concurrency: swallowed CancellationException, leaking scopes, blocking I/O/FFmpeg/SAF/SQLite on Dispatchers.Main, unsynchronized mutable state across threads, Flow invariant/race bugs.
+    2. Jetpack Compose & Lifecycle: unstable collections/lambdas triggering recomposition storms, side effects outside LaunchedEffect/DisposableEffect, leaking Activity/Context references, stale remembered state.
+    3. MPV Video Engine & Shaders: MPVLib calls after destroy/detach, surface/PiP lifecycle races, Anime4K shader fallback loops, MediaCodec/audio-focus/pitch-correction regressions, lost subtitle URI permissions, un-restored MPV options between live/non-live playback.
+    4. Downloader, HLS/DASH & SAF Storage: non-atomic _tmp renames, unclosed Streams/ParcelFileDescriptors/Cursors, BufferPool leaks, missing 200MB or 1.5x FFmpeg pre-flight disk checks, byte-range off-by-ones, AES-128 HLS key/IV bugs, slow DocumentFile traversal on Android 11+.
+    5. Cache, Memory & APK Size: unbounded OkHttp/Coil/in-memory caches, missing TTL/eviction bounds, bitmap retention, unnecessary native .so or bundled asset bloat.
+    6. Background Work & Android 12-15+: missing canScheduleExactAlarms() guards, WorkManager backoff/uniqueness bugs, missing ForegroundServiceType declarations on Android 14+, Direct Boot or reboot recovery gaps.
+    7. Security & Auth: hardcoded secrets/keys, client-side-only AniList/Commentum staff role checks, filename path traversal, unsafe Intents/deep-links/WebViews, SQL string interpolation, SSRF or redirect-bypass flaws.
+    8. Module Boundaries & Extension ABI: breaking source-api/extensions-lib binary compatibility, circular dependencies, or broken Injekt wiring.
+
+    Every finding MUST state:
+    - Exact failure trigger (inputs, state, or lifecycle sequence).
+    - Concrete runtime impact (crash, ANR, leak, data loss, security flaw, regression).
+    - Minimal drop-in Kotlin fix.
+
+    Prefer zero comments over speculative noise.
+
+index:
+  llm_concurrency: 1
+  max_file_size: 262144
+
+provider:
+  type: github

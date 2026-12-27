@@ -1,0 +1,15 @@
+{
+  "_comment": "Custom Mira provider profile overlay (loaded via MIRA_PROVIDERS_JSON_PATH). Matches the local Coarena rate-limit/resilience proxy by base_url. Mira receives only the ephemeral MIRA_PROXY_TOKEN, never COARENA_API_KEY.",
+  "coarena_proxy": {
+    "base_url": "http://127.0.0.1:18080/v1",
+    "api_key_env": "MIRA_PROXY_TOKEN",
+    "model_prefix": "strip",
+    "max_tokens_field": "max_tokens",
+    "extra_headers": {},
+    "reasoning_effort_map": {},
+    "reasoning_on_payload": {},
+    "reasoning_off_payload": {},
+    "reasoning_off_payload_responses": {},
+    "prompt_caching": null
+  }
+}
