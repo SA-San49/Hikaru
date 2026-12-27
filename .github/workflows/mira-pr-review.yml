@@ -276,6 +276,9 @@ jobs:
         if: steps.proxy.outputs.started == 'true'
         env:
           BASE_REF: ${{ steps.meta.outputs.base_ref }}
+          REPO: ${{ github.repository }}
+          PR_NUM: ${{ steps.meta.outputs.pr_number }}
+          GH_READ_TOKEN: ${{ github.token }}
         run: |
           set +e
           docker pull ghcr.io/miracodeai/mira:latest >/tmp/mira-pull.log 2>&1
@@ -286,29 +289,65 @@ jobs:
             echo "exit_code=${PULL_RC}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          docker run --rm \
-            --network host \
-            --entrypoint mira \
-            -v "${GITHUB_WORKSPACE}:/workspace:ro" \
-            -v "/tmp/mira-cfg:/config:ro" \
-            -v "/tmp/mira-data:/tmp/mira-data" \
-            -w /workspace \
-            -e "HOME=/tmp/mira-data" \
-            -e "TMPDIR=/tmp/mira-data" \
-            -e "XDG_CACHE_HOME=/tmp/mira-data/.cache" \
-            -e "GIT_CONFIG_COUNT=1" \
-            -e "GIT_CONFIG_KEY_0=safe.directory" \
-            -e "GIT_CONFIG_VALUE_0=/workspace" \
-            --env-file /tmp/mira-proxy.env \
-            -e "MIRA_MODELS_JSON_PATH=/config/models.json" \
-            -e "MIRA_PROVIDERS_JSON_PATH=/config/providers.json" \
-            ghcr.io/miracodeai/mira:latest \
-            review \
-              --base "origin/${BASE_REF}" \
-              --config /config/mira.yaml \
-              --trust-execution-settings \
-              --output json \
-            > /tmp/mira-result.json 2> /tmp/mira-stderr.log
+          MIRA_VER="$(docker run --rm --entrypoint mira ghcr.io/miracodeai/mira:latest --version 2>&1 | head -n 1)"
+          echo "Mira container version: ${MIRA_VER}"
+          echo "mira_version=${MIRA_VER}" >> "$GITHUB_OUTPUT"
+
+          HELP_TEXT="$(docker run --rm --entrypoint mira ghcr.io/miracodeai/mira:latest review --help 2>&1)"
+          if printf '%s' "$HELP_TEXT" | grep -q -- '--base'; then
+            echo "Using local --base origin/${BASE_REF} mode"
+            docker run --rm \
+              --network host \
+              --entrypoint mira \
+              -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+              -v "/tmp/mira-cfg:/config:ro" \
+              -v "/tmp/mira-data:/tmp/mira-data" \
+              -w /workspace \
+              -e "HOME=/tmp/mira-data" \
+              -e "TMPDIR=/tmp/mira-data" \
+              -e "XDG_CACHE_HOME=/tmp/mira-data/.cache" \
+              -e "GIT_CONFIG_COUNT=1" \
+              -e "GIT_CONFIG_KEY_0=safe.directory" \
+              -e "GIT_CONFIG_VALUE_0=/workspace" \
+              --env-file /tmp/mira-proxy.env \
+              -e "MIRA_MODELS_JSON_PATH=/config/models.json" \
+              -e "MIRA_PROVIDERS_JSON_PATH=/config/providers.json" \
+              ghcr.io/miracodeai/mira:latest \
+              review \
+                --base "origin/${BASE_REF}" \
+                --config /config/mira.yaml \
+                --trust-execution-settings \
+                --output json \
+              > /tmp/mira-result.json 2> /tmp/mira-stderr.log
+          else
+            # Released ghcr.io/miracodeai/mira:latest (v0.11.1) supports --pr --dry-run (with full agentic read_file/grep_repo).
+            echo "Using --pr https://github.com/${REPO}/pull/${PR_NUM} --dry-run mode (no --base flag in ${MIRA_VER})"
+            printf 'GITHUB_TOKEN=%s\n' "$GH_READ_TOKEN" >> /tmp/mira-proxy.env
+            docker run --rm \
+              --network host \
+              --entrypoint mira \
+              -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+              -v "/tmp/mira-cfg:/config:ro" \
+              -v "/tmp/mira-data:/tmp/mira-data" \
+              -w /workspace \
+              -e "HOME=/tmp/mira-data" \
+              -e "TMPDIR=/tmp/mira-data" \
+              -e "XDG_CACHE_HOME=/tmp/mira-data/.cache" \
+              -e "GIT_CONFIG_COUNT=1" \
+              -e "GIT_CONFIG_KEY_0=safe.directory" \
+              -e "GIT_CONFIG_VALUE_0=/workspace" \
+              --env-file /tmp/mira-proxy.env \
+              -e "MIRA_MODELS_JSON_PATH=/config/models.json" \
+              -e "MIRA_PROVIDERS_JSON_PATH=/config/providers.json" \
+              ghcr.io/miracodeai/mira:latest \
+              review \
+                --pr "https://github.com/${REPO}/pull/${PR_NUM}" \
+                --dry-run \
+                --config /config/mira.yaml \
+                --trust-execution-settings \
+                --output json \
+              > /tmp/mira-result.json 2> /tmp/mira-stderr.log
+          fi
           MIRA_RC=$?
           echo "exit_code=${MIRA_RC}" >> "$GITHUB_OUTPUT"
           echo "Mira exited with code ${MIRA_RC} (exit 1 indicates blockers found, not a crash)"
@@ -343,7 +382,7 @@ jobs:
             for logf in /tmp/mira-pull.log /tmp/mira-stderr.log /tmp/coarena-proxy.log /tmp/coarena-proxy-stats.json; do
               if [ -f "$logf" ]; then
                 echo "--- ${logf} ---"
-                tail -n 60 "$logf" | sed -E 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/-]+=*/\1[REDACTED]/gi; s/(Authorization:[[:space:]]*)[^\r\n]+/\1[REDACTED]/gi; s/(MIRA_PROXY_TOKEN=)[^[:space:]]+/\1[REDACTED]/g; s/(COARENA_API_KEY=)[^[:space:]]+/\1[REDACTED]/g'
+                tail -n 60 "$logf" | sed -E 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/-]+=*/\1[REDACTED]/gi; s/(Authorization:[[:space:]]*)[^\r\n]+/\1[REDACTED]/gi; s/(MIRA_PROXY_TOKEN=)[^[:space:]]+/\1[REDACTED]/g; s/(COARENA_API_KEY=)[^[:space:]]+/\1[REDACTED]/g; s/(GITHUB_TOKEN=)[^[:space:]]+/\1[REDACTED]/g'
               fi
             done
           fi
@@ -369,7 +408,7 @@ jobs:
           for src in /tmp/mira-result.json /tmp/mira-stderr.log /tmp/coarena-proxy.log /tmp/coarena-proxy-stats.json /tmp/coarena-quota-exhausted.json /tmp/coarena-auth-error.json; do
             if [ -f "$src" ]; then
               base="$(basename "$src")"
-              sed -E 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/-]+=*/\1[REDACTED]/gi; s/(Authorization:[[:space:]]*)[^\r\n]+/\1[REDACTED]/gi; s/(MIRA_PROXY_TOKEN=)[^[:space:]]+/\1[REDACTED]/g; s/(COARENA_API_KEY=)[^[:space:]]+/\1[REDACTED]/g' "$src" > "/tmp/mira-artifacts/${base}"
+              sed -E 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/-]+=*/\1[REDACTED]/gi; s/(Authorization:[[:space:]]*)[^\r\n]+/\1[REDACTED]/gi; s/(MIRA_PROXY_TOKEN=)[^[:space:]]+/\1[REDACTED]/g; s/(COARENA_API_KEY=)[^[:space:]]+/\1[REDACTED]/g; s/(GITHUB_TOKEN=)[^[:space:]]+/\1[REDACTED]/g' "$src" > "/tmp/mira-artifacts/${base}"
             fi
           done
 
