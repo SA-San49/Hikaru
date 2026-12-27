@@ -1,0 +1,205 @@
+package eu.kanade.tachiyomi.data.iptv
+
+import kotlinx.serialization.Serializable
+import java.util.Locale
+
+@Serializable
+enum class IptvLatencyProfile(val label: String, val subtitle: String, val cacheSecs: Int, val readaheadSecs: Int, val maxBytes: Long, val backBytes: Long, val probeSize: Int, val analyzeSecs: String, val timeoutSecs: Int, val reconnectDelayMax: Int, val catchUpLagSecs: Double) {
+    ULTRA_FAST("Ultra-Fast", "Instant zap, minimal buffer", 2, 3, 16L * 1024 * 1024, 4L * 1024 * 1024, 65_536, "0.5", 8, 2, 8.0),
+    BALANCED("Balanced", "Fast start & stable live", 5, 6, 32L * 1024 * 1024, 8L * 1024 * 1024, 131_072, "1.0", 12, 3, 14.0),
+    STABLE("Stable", "Extra buffer for weak Wi-Fi", 12, 15, 64L * 1024 * 1024, 16L * 1024 * 1024, 262_144, "1.5", 20, 5, 28.0),
+}
+
+@Serializable
+enum class IptvStreamTypeFilter(val label: String) {
+    ALL("All"),
+    LIVE_ONLY("Live"),
+    VOD_ONLY("VOD"),
+}
+
+@Serializable
+enum class IptvQualityFilter(val label: String, val minHeight: Int) {
+    ALL("Any", 0),
+    HD_720P("720p+", 720),
+    FHD_1080P("1080p+", 1080),
+    UHD_4K("4K", 2160),
+}
+
+@Serializable
+enum class IptvSortOrder(val label: String) {
+    SMART("Recommended"),
+    NAME_ASC("Name A–Z"),
+    NUMBER("Channel #"),
+    QUALITY("Quality"),
+    COUNTRY("Country"),
+}
+
+@Serializable
+enum class IptvViewMode(val label: String) {
+    LIST("Cards"),
+    COMPACT("Compact"),
+    GRID("Grid"),
+}
+
+@Serializable
+data class IptvFilterSettings(
+    val preferredLanguages: Set<String> = emptySet(),
+    val strictLanguageFilter: Boolean = false,
+    val ipRecommendationsEnabled: Boolean = true,
+    val manualCountryCode: String? = null,
+    val selectedCountries: Set<String> = emptySet(),
+    val streamType: IptvStreamTypeFilter = IptvStreamTypeFilter.ALL,
+    val minQuality: IptvQualityFilter = IptvQualityFilter.ALL,
+    val hideUndefinedGroups: Boolean = false,
+    val hideWithoutLogos: Boolean = false,
+    val deduplicateByName: Boolean = false,
+    val showResolutionBadges: Boolean = true,
+    val sortOrder: IptvSortOrder = IptvSortOrder.SMART,
+    val viewMode: IptvViewMode = IptvViewMode.LIST,
+    val latencyProfile: IptvLatencyProfile = IptvLatencyProfile.BALANCED,
+    val autoReconnect: Boolean = true,
+    val liveCatchUp: Boolean = true,
+    val preferHardwareDecoding: Boolean = true,
+) {
+    fun effectiveCountry(geo: IpGeoCache?): String? =
+        manualCountryCode?.trim()?.uppercase(Locale.US)?.takeIf { it.length == 2 }
+            ?: if (ipRecommendationsEnabled) geo?.countryCode?.uppercase(Locale.US)?.takeIf { it.length == 2 } else null
+
+    fun activeFilterCount(): Int {
+        var count = 0
+        if (preferredLanguages.isNotEmpty() && strictLanguageFilter) count++
+        if (selectedCountries.isNotEmpty()) count++
+        if (streamType != IptvStreamTypeFilter.ALL) count++
+        if (minQuality != IptvQualityFilter.ALL) count++
+        if (hideUndefinedGroups) count++
+        if (hideWithoutLogos) count++
+        if (deduplicateByName) count++
+        return count
+    }
+
+    fun resetFiltersOnly(): IptvFilterSettings = copy(
+        preferredLanguages = emptySet(),
+        strictLanguageFilter = false,
+        selectedCountries = emptySet(),
+        streamType = IptvStreamTypeFilter.ALL,
+        minQuality = IptvQualityFilter.ALL,
+        hideUndefinedGroups = false,
+        hideWithoutLogos = false,
+        deduplicateByName = false,
+        sortOrder = IptvSortOrder.SMART,
+    )
+}
+
+@Serializable
+data class IpGeoCache(
+    val countryCode: String,
+    val countryName: String,
+    val fetchedAtMs: Long,
+)
+
+@Serializable
+data class IptvPreferencesState(
+    val settings: IptvFilterSettings = IptvFilterSettings(),
+    val geoCache: IpGeoCache? = null,
+)
+
+object IptvChannelMeta {
+    private val RES_TAG_REGEX = Regex("""\s*[\(\[]\s*(?:2160p|1440p|1080p|1080i|720p|576p|480p|360p|4K|UHD|FHD|HD|SD|Geo-blocked|Not 24/7)\s*[\)\]]""", RegexOption.IGNORE_CASE)
+    private val EXTRA_TAG_REGEX = Regex("""\s{2,}""")
+    private val UNDEFINED_GROUPS = setOf("", "undefined", "unknown", "uncategorized", "n/a", "none", "other")
+    private val LANG_ALIASES = mapOf(
+        "en" to "eng", "eng" to "eng", "hi" to "hin", "hin" to "hin", "ar" to "ara", "ara" to "ara",
+        "ja" to "jpn", "jpn" to "jpn", "es" to "spa", "spa" to "spa", "fr" to "fra", "fre" to "fra", "fra" to "fra",
+        "de" to "deu", "ger" to "deu", "deu" to "deu", "pt" to "por", "por" to "por", "tr" to "tur", "tur" to "tur",
+        "ko" to "kor", "kor" to "kor", "ru" to "rus", "rus" to "rus", "it" to "ita", "ita" to "ita",
+        "bn" to "ben", "ben" to "ben", "ta" to "tam", "tam" to "tam", "te" to "tel", "tel" to "tel",
+        "ur" to "urd", "urd" to "urd", "ml" to "mal", "mal" to "mal", "mr" to "mar", "mar" to "mar",
+        "pa" to "pan", "pan" to "pan", "gu" to "guj", "guj" to "guj", "kn" to "kan", "kan" to "kan",
+        "zh" to "zho", "chi" to "zho", "zho" to "zho", "id" to "ind", "ind" to "ind", "fa" to "fas", "per" to "fas", "fas" to "fas",
+        "pl" to "pol", "pol" to "pol", "nl" to "nld", "dut" to "nld", "nld" to "nld", "ca" to "cat", "cat" to "cat",
+    )
+    private val LANG_LABELS = mapOf(
+        "eng" to "English", "hin" to "Hindi", "ara" to "Arabic", "jpn" to "Japanese", "spa" to "Spanish",
+        "fra" to "French", "deu" to "German", "por" to "Portuguese", "tur" to "Turkish", "kor" to "Korean",
+        "rus" to "Russian", "ita" to "Italian", "ben" to "Bengali", "tam" to "Tamil", "tel" to "Telugu",
+        "urd" to "Urdu", "mal" to "Malayalam", "mar" to "Marathi", "pan" to "Punjabi", "guj" to "Gujarati",
+        "kan" to "Kannada", "zho" to "Chinese", "ind" to "Indonesian", "fas" to "Persian", "pol" to "Polish",
+        "nld" to "Dutch", "cat" to "Catalan",
+    )
+    val popularLanguages = listOf("eng", "hin", "ara", "jpn", "spa", "fra", "deu", "por", "tur", "kor", "ben", "tam", "tel", "urd")
+
+    fun extractQualityHeight(name: String): Int {
+        val lower = name.lowercase(Locale.US)
+        return when {
+            lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") -> 2160
+            lower.contains("1440p") || lower.contains("2k") -> 1440
+            lower.contains("1080p") || lower.contains("1080i") || lower.contains("fhd") -> 1080
+            lower.contains("720p") || Regex("""\bhd\b""").containsMatchIn(lower) -> 720
+            lower.contains("576p") || lower.contains("480p") || Regex("""\bsd\b""").containsMatchIn(lower) -> 480
+            else -> 0
+        }
+    }
+
+    fun formatQualityBadge(height: Int): String? = when {
+        height >= 2160 -> "4K"
+        height >= 1440 -> "2K"
+        height >= 1080 -> "1080p"
+        height >= 720 -> "720p"
+        height >= 480 -> "SD"
+        else -> null
+    }
+
+    fun cleanDisplayName(raw: String): String =
+        raw.replace(RES_TAG_REGEX, "").replace(EXTRA_TAG_REGEX, " ").trim().ifEmpty { raw.trim() }
+
+    fun normalizeLangCode(raw: String): String {
+        val clean = raw.trim().lowercase(Locale.US)
+        return LANG_ALIASES[clean] ?: clean
+    }
+
+    fun extractLanguageCodes(raw: String?): Set<String> {
+        if (raw.isNullOrBlank()) return emptySet()
+        return raw.split(';', ',', '/', '|')
+            .map { normalizeLangCode(it) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+    }
+
+    fun formatLanguageLabel(code: String): String {
+        val norm = normalizeLangCode(code)
+        return LANG_LABELS[norm] ?: norm.uppercase(Locale.US)
+    }
+
+    fun formatCountryLabel(code: String): String {
+        val upper = code.trim().uppercase(Locale.US)
+        if (upper.length != 2) return upper
+        val name = Locale.Builder().setRegion(upper).build().getDisplayCountry(Locale.US)
+        return name.takeIf { it.isNotBlank() } ?: upper
+    }
+
+    fun isUndefinedGroup(groupTitle: String): Boolean =
+        groupTitle.trim().lowercase(Locale.US) in UNDEFINED_GROUPS
+
+    fun recommendationScore(
+        channel: IptvChannel,
+        settings: IptvFilterSettings,
+        effectiveCountry: String?,
+        qualityHeight: Int,
+        langCodes: Set<String>,
+    ): Int {
+        var score = 0
+        val chCountry = channel.country?.trim()?.uppercase(Locale.US)
+        if (!effectiveCountry.isNullOrBlank() && chCountry == effectiveCountry) score += 120
+        if (settings.preferredLanguages.isNotEmpty() && langCodes.any { it in settings.preferredLanguages }) score += 80
+        if (!channel.isVod) score += 15
+        if (!channel.logoUrl.isNullOrBlank()) score += 10
+        if (!isUndefinedGroup(channel.groupTitle)) score += 8
+        score += when {
+            qualityHeight >= 2160 -> 20
+            qualityHeight >= 1080 -> 16
+            qualityHeight >= 720 -> 10
+            else -> 0
+        }
+        return score
+    }
+}

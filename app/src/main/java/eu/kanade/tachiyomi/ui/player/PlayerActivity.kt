@@ -72,6 +72,8 @@ import eu.kanade.tachiyomi.animesource.model.ChapterType
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SerializableHoster.Companion.serialize
 import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.data.iptv.IptvLatencyProfile
+import kotlinx.coroutines.Job
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.PlayerData
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
@@ -202,6 +204,10 @@ class PlayerActivity : BaseActivity() {
         private const val EXTRA_DIRECT_HEIGHT = "directHeight"
         private const val EXTRA_DIRECT_IPTV = "directIptv"
         private const val EXTRA_DIRECT_LIVE = "directLive"
+        private const val EXTRA_DIRECT_LATENCY = "directIptvLatency"
+        private const val EXTRA_DIRECT_AUTO_RECONNECT = "directIptvReconnect"
+        private const val EXTRA_DIRECT_LIVE_CATCHUP = "directIptvCatchUp"
+        private const val EXTRA_DIRECT_HWDEC = "directIptvHwDec"
         private const val TG_DEMUXER_MAX_BYTES = 20 * 1024 * 1024
         private const val TG_DEMUXER_BACK_BYTES = 6 * 1024 * 1024
         private const val TG_EXT_DEMUXER_MAX_BYTES = 24 * 1024 * 1024
@@ -242,6 +248,10 @@ class PlayerActivity : BaseActivity() {
             height: Int = 0,
             isIptv: Boolean = false,
             isLiveStream: Boolean = false,
+            iptvLatencyProfile: String = IptvLatencyProfile.BALANCED.name,
+            iptvAutoReconnect: Boolean = true,
+            iptvLiveCatchUp: Boolean = true,
+            iptvPreferHwDec: Boolean = true,
         ): Intent {
             return Intent(context, PlayerActivity::class.java).apply {
                 putExtra(EXTRA_DIRECT_URL, videoUrl)
@@ -251,6 +261,10 @@ class PlayerActivity : BaseActivity() {
                 putExtra(EXTRA_DIRECT_HEIGHT, height)
                 putExtra(EXTRA_DIRECT_IPTV, isIptv || isLiveStream)
                 putExtra(EXTRA_DIRECT_LIVE, isLiveStream)
+                putExtra(EXTRA_DIRECT_LATENCY, iptvLatencyProfile)
+                putExtra(EXTRA_DIRECT_AUTO_RECONNECT, iptvAutoReconnect)
+                putExtra(EXTRA_DIRECT_LIVE_CATCHUP, iptvLiveCatchUp)
+                putExtra(EXTRA_DIRECT_HWDEC, iptvPreferHwDec)
                 if (headers.isNotEmpty()) {
                     putStringArrayListExtra(
                         EXTRA_DIRECT_HEADERS,
@@ -264,6 +278,11 @@ class PlayerActivity : BaseActivity() {
 
     // AM (CONNECTIONS) -->
     private val connectionsPreferences: ConnectionsPreferences = Injekt.get()
+    private var iptvLatencyProfile: IptvLatencyProfile = IptvLatencyProfile.BALANCED
+    private var iptvAutoReconnect: Boolean = true
+    private var iptvLiveCatchUp: Boolean = true
+    private var iptvPreferHwDec: Boolean = true
+    private var iptvCatchUpJob: Job? = null
     // <-- AM (CONNECTIONS)
 
 
@@ -276,6 +295,11 @@ class PlayerActivity : BaseActivity() {
         val directHeight = intent.getIntExtra(EXTRA_DIRECT_HEIGHT, 0)
         val isLiveStream = intent.getBooleanExtra(EXTRA_DIRECT_LIVE, false)
         val isIptv = intent.getBooleanExtra(EXTRA_DIRECT_IPTV, isLiveStream)
+        val latencyName = intent.getStringExtra(EXTRA_DIRECT_LATENCY)
+        iptvLatencyProfile = IptvLatencyProfile.entries.firstOrNull { it.name == latencyName } ?: IptvLatencyProfile.BALANCED
+        iptvAutoReconnect = intent.getBooleanExtra(EXTRA_DIRECT_AUTO_RECONNECT, true)
+        iptvLiveCatchUp = intent.getBooleanExtra(EXTRA_DIRECT_LIVE_CATCHUP, true)
+        iptvPreferHwDec = intent.getBooleanExtra(EXTRA_DIRECT_HWDEC, true)
         val headerLines = intent.getStringArrayListExtra(EXTRA_DIRECT_HEADERS).orEmpty()
         val headersBuilder = Headers.Builder()
         headerLines.forEach { line ->
@@ -475,6 +499,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        stopIptvCatchUp()
         player.isExiting = true
         PlayerStats.reset()
 
@@ -507,6 +532,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onPause() {
+        stopIptvCatchUp()
         viewModel.saveCurrentEpisodeWatchingProgress()
 
         if (isInPictureInPictureMode) {
@@ -1540,6 +1566,7 @@ class PlayerActivity : BaseActivity() {
         if (viewModel.isLiveStreamMode()) {
             applyIptvLiveOptions(video)
         } else {
+            stopIptvCatchUp()
             applyTelegramStreamingOptions(video)
         }
 
@@ -1633,20 +1660,65 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun applyIptvLiveOptions(video: Video) {
+        val p = iptvLatencyProfile
+        val isHttp = video.videoUrl.startsWith("http", ignoreCase = true)
         val props = buildList {
             add("cache" to "yes")
-            add("demuxer-readahead-secs" to "15")
-            add("demuxer-max-bytes" to "52428800")
-            add("network-timeout" to "20")
+            add("cache-secs" to "${p.cacheSecs}")
+            add("demuxer-readahead-secs" to "${p.readaheadSecs}")
+            add("demuxer-max-bytes" to "${p.maxBytes}")
+            add("demuxer-max-back-bytes" to "${p.backBytes}")
+            add("demuxer-lavf-probesize" to "${p.probeSize}")
+            add("demuxer-lavf-analyzeduration" to p.analyzeSecs)
+            add("hls-bitrate" to "max")
+            add("framedrop" to "vo")
+            add("cookies" to "no")
+            add("keep-open" to "no")
+            add("network-timeout" to "${p.timeoutSecs}")
             add("force-seekable" to "no")
-            if (video.videoUrl.startsWith("http", ignoreCase = true)) {
-                add("stream-lavf-o" to "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+            add("hwdec" to if (iptvPreferHwDec) "mediacodec-copy,mediacodec" else "no")
+            add("demuxer-lavf-o" to "fflags=+nobuffer+discardcorrupt+genpts")
+            if (isHttp && iptvAutoReconnect) {
+                val rwMicros = p.timeoutSecs * 1_000_000L
+                add("stream-lavf-o" to "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=${p.reconnectDelayMax},rw_timeout=$rwMicros")
+            } else if (isHttp) {
+                add("stream-lavf-o" to "rw_timeout=${p.timeoutSecs * 1_000_000L}")
             }
         }
         props.forEach { (key, value) ->
             runCatching { MPVLib.setPropertyString(key, value) }
                 .onFailure { logcat(LogPriority.WARN, it) { "MPV live property $key=$value failed" } }
         }
+        if (iptvLiveCatchUp) startIptvCatchUp() else stopIptvCatchUp()
+    }
+
+    private fun startIptvCatchUp() {
+        stopIptvCatchUp()
+        val lagLimit = iptvLatencyProfile.catchUpLagSecs
+        val resumeLimit = lagLimit * 0.55
+        iptvCatchUpJob = lifecycleScope.launchIO {
+            var catchingUp = false
+            while (!player.isExiting && viewModel.isLiveStreamMode() && iptvLiveCatchUp) {
+                delay(4_000L)
+                if (player.paused == true || player.isExiting) continue
+                val cachedSecs = runCatching { MPVLib.getPropertyDouble("demuxer-cache-duration") }.getOrNull() ?: 0.0
+                if (!catchingUp && cachedSecs > lagLimit) {
+                    catchingUp = true
+                    runCatching { MPVLib.setPropertyDouble("speed", 1.05) }
+                } else if (catchingUp && cachedSecs <= resumeLimit) {
+                    catchingUp = false
+                    runCatching { MPVLib.setPropertyDouble("speed", 1.0) }
+                }
+            }
+            if (catchingUp && !player.isExiting) {
+                runCatching { MPVLib.setPropertyDouble("speed", 1.0) }
+            }
+        }
+    }
+
+    private fun stopIptvCatchUp() {
+        iptvCatchUpJob?.cancel()
+        iptvCatchUpJob = null
     }
 
     private fun applyTelegramStreamingOptions(video: Video) {
@@ -1712,8 +1784,10 @@ class PlayerActivity : BaseActivity() {
         val rawHeaders = video.headers ?: source?.headers
         if (rawHeaders == null || rawHeaders.size == 0) {
             if (viewModel.isIptvMode()) {
-                MPVLib.setOptionString("http-header-fields", "")
-                MPVLib.setOptionString("user-agent", networkHelper.defaultUserAgentProvider())
+                runCatching {
+                    MPVLib.setPropertyString("http-header-fields", "")
+                    MPVLib.setPropertyString("user-agent", networkHelper.defaultUserAgentProvider())
+                }
             }
             return
         }
@@ -1735,11 +1809,18 @@ class PlayerActivity : BaseActivity() {
             it.key + ": " + it.value.replace(",", "\\,")
         }.joinToString(",")
 
-        MPVLib.setOptionString("http-header-fields", httpHeaderString)
-        // Also set the global user-agent for this specific video request to be safe,
-        // as some MPV versions prioritize it over the fields string.
-        userAgent?.let {
-            MPVLib.setOptionString("user-agent", it)
+        if (viewModel.isIptvMode()) {
+            runCatching {
+                MPVLib.setPropertyString("http-header-fields", httpHeaderString)
+                userAgent?.let { MPVLib.setPropertyString("user-agent", it) }
+            }
+        } else {
+            MPVLib.setOptionString("http-header-fields", httpHeaderString)
+            // Also set the global user-agent for this specific video request to be safe,
+            // as some MPV versions prioritize it over the fields string.
+            userAgent?.let {
+                MPVLib.setOptionString("user-agent", it)
+            }
         }
     }
 

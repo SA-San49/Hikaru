@@ -14,6 +14,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import logcat.LogPriority
 import okhttp3.CacheControl
 import okhttp3.CookieJar
@@ -40,6 +42,8 @@ class IptvRepository(
 ) {
     private val storageDir = File(context.filesDir, "iptv")
     private val stateFile = File(storageDir, "iptv_state.json")
+    private val prefsFile = File(storageDir, "iptv_prefs.json")
+    private val geoMutex = Mutex()
     private val stateMutex = Mutex()
     private val refreshMutex = Mutex()
     private val repoGenerations = HashMap<String, Long>()
@@ -81,6 +85,12 @@ class IptvRepository(
     val recentIds: StateFlow<List<String>> = _recentIds.asStateFlow()
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+    private val _settings = MutableStateFlow(IptvFilterSettings())
+    val settings: StateFlow<IptvFilterSettings> = _settings.asStateFlow()
+    private val _geoInfo = MutableStateFlow<IpGeoCache?>(null)
+    val geoInfo: StateFlow<IpGeoCache?> = _geoInfo.asStateFlow()
+    private val _isDetectingLocation = MutableStateFlow(false)
+    val isDetectingLocation: StateFlow<Boolean> = _isDetectingLocation.asStateFlow()
 
     @Volatile
     private var loaded = false
@@ -96,6 +106,9 @@ class IptvRepository(
                 _favoriteIds.value = userState.favoriteChannelIds
                 _recentIds.value = userState.recentChannelIds
                 _channels.value = loadCachedChannelsLocked(userState.repos)
+                val prefs = readPrefsLocked()
+                _settings.value = prefs.settings
+                _geoInfo.value = prefs.geoCache
                 userState.repos.forEach { repoGenerations[it.id] = 1L }
                 loaded = true
             }
@@ -236,6 +249,66 @@ class IptvRepository(
             persistStateSnapshot(_repos.value, next, _recentIds.value)
             _favoriteIds.value = next
         }
+    }
+
+    suspend fun updateSettings(transform: (IptvFilterSettings) -> IptvFilterSettings) {
+        ensureLoaded()
+        stateMutex.withLock {
+            val next = transform(_settings.value)
+            persistPrefsSnapshot(next, _geoInfo.value)
+            _settings.value = next
+        }
+    }
+
+    suspend fun resetFilters() = updateSettings { it.resetFiltersOnly() }
+
+    /**
+     * Fetches approximate country code only via HTTPS using the isolated cookie-free client.
+     * Never requests GPS permissions and never persists or exposes the user's raw IP address.
+     */
+    suspend fun refreshIpGeo(force: Boolean = false) {
+        ensureLoaded()
+        if (!_settings.value.ipRecommendationsEnabled && !force) return
+        val existing = _geoInfo.value
+        val ageMs = existing?.let { System.currentTimeMillis() - it.fetchedAtMs } ?: Long.MAX_VALUE
+        if (!force && existing != null && ageMs in 0..GEO_CACHE_TTL_MS) return
+        if (!geoMutex.tryLock()) return
+        _isDetectingLocation.value = true
+        try {
+            val detected = withContext(Dispatchers.IO) { fetchCountryOnlyGeo() } ?: return
+            stateMutex.withLock {
+                persistPrefsSnapshot(_settings.value, detected)
+                _geoInfo.value = detected
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN) { "IPTV region detection unavailable (${e::class.simpleName})" }
+        } finally {
+            _isDetectingLocation.value = false
+            geoMutex.unlock()
+        }
+    }
+
+    private suspend fun fetchCountryOnlyGeo(): IpGeoCache? {
+        val candidates = listOf(
+            "https://ipwho.is/" to ("country_code" to "country"),
+            "https://get.geojs.io/v1/ip/country.json" to ("country" to "name"),
+        )
+        for ((url, keys) in candidates) {
+            val result = runCatching {
+                val raw = downloadBoundedText(url, null, MAX_GEO_BYTES, iptvClient)
+                val obj = json.parseToJsonElement(raw).jsonObject
+                if (obj["success"]?.jsonPrimitive?.content == "false") return@runCatching null
+                val code = obj[keys.first]?.jsonPrimitive?.content?.trim()?.uppercase(Locale.US) ?: return@runCatching null
+                if (code.length != 2 || !code.all { it in 'A'..'Z' }) return@runCatching null
+                val name = obj[keys.second]?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: IptvChannelMeta.formatCountryLabel(code)
+                IpGeoCache(countryCode = code, countryName = name, fetchedAtMs = System.currentTimeMillis())
+            }.getOrNull()
+            if (result != null) return result
+        }
+        return null
     }
 
     suspend fun recordRecent(channelId: String) {
@@ -411,6 +484,18 @@ class IptvRepository(
         repoGenerations[repoId] = (repoGenerations[repoId] ?: 0L) + 1L
     }
 
+    private fun readPrefsLocked(): IptvPreferencesState {
+        if (!prefsFile.exists()) return IptvPreferencesState()
+        return runCatching {
+            json.decodeFromString<IptvPreferencesState>(prefsFile.readText(Charsets.UTF_8))
+        }.getOrElse { IptvPreferencesState() }
+    }
+
+    private suspend fun persistPrefsSnapshot(settings: IptvFilterSettings, geo: IpGeoCache?) {
+        val payload = json.encodeToString(IptvPreferencesState(settings, geo))
+        withContext(Dispatchers.IO) { writeAtomic(prefsFile, payload) }
+    }
+
     private fun readStateLocked(): IptvUserState {
         if (!stateFile.exists()) return IptvUserState()
         return try {
@@ -483,5 +568,7 @@ class IptvRepository(
         private const val MAX_JSON_BYTES = 2 * 1024 * 1024
         private const val MAX_CATALOG_PLAYLISTS = 20
         private const val MAX_RECENTS = 50
+        private const val MAX_GEO_BYTES = 64 * 1024
+        private const val GEO_CACHE_TTL_MS = 24L * 60 * 60 * 1000
     }
 }

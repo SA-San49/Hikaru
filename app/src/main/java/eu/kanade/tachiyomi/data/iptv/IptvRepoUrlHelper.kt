@@ -184,11 +184,14 @@ object IptvRepoUrlHelper {
         val seg = parsed.pathSegments.lastOrNull { it.isNotBlank() }
             ?.removeSuffix(".m3u8")?.removeSuffix(".m3u")?.removeSuffix(".json")
             ?.replace('_', ' ')?.replace('-', ' ')?.trim()
-        return if (!seg.isNullOrBlank() && seg.lowercase(Locale.US) !in setOf("index", "playlist", "get.php")) {
-            seg.replaceFirstChar { it.titlecase(Locale.US) }
-        } else {
-            parsed.host
+        if (!seg.isNullOrBlank() && seg.lowercase(Locale.US) !in setOf("index", "playlist", "get.php")) {
+            if (seg.length == 2 && seg.all { it.isLetter() }) {
+                val country = IptvChannelMeta.formatCountryLabel(seg)
+                if (country != seg.uppercase(Locale.US)) return "$country IPTV"
+            }
+            return seg.replaceFirstChar { it.titlecase(Locale.US) }
         }
+        return parsed.host
     }
 
     fun sanitizeHeaderValue(raw: String?): String? {
