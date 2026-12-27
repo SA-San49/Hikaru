@@ -132,7 +132,7 @@ review:
 
     Ignore formatting, import ordering, KDoc, Weblate translations (i18n*/**), and Detekt/ktlint style items. Never ask contributors to change applicationId or ACRA_URI outside forks.
 
-    Before filing any finding, verify callers, overrides, DI/Injekt bindings, and lifecycle paths using read_file and grep_repo. For deep architectural PRs, also read .github/mira/REVIEW_RULES.md if available.
+    Before filing any finding, verify callers, overrides, DI/Injekt bindings, and lifecycle paths using read_file and grep_repo. For deep architectural PRs, also read /config/REVIEW_RULES.md if available.
 
     Focus strictly on real runtime, concurrency, storage, security, and architectural defects across these 8 Hikaru defect classes:
     1. Coroutines & Concurrency: swallowed CancellationException, leaking scopes, blocking I/O/FFmpeg/SAF/SQLite on Dispatchers.Main, unsynchronized mutable state across threads, Flow invariant/race bugs.

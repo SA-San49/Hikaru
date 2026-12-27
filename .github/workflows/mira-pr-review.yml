@@ -41,7 +41,6 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
-  checks: write
 
 jobs:
   mira-review:
@@ -73,12 +72,13 @@ jobs:
           DISPATCH_CONC: ${{ inputs.max_concurrent }}
           ISSUE_PR: ${{ github.event.issue.number }}
           EVENT_PR: ${{ github.event.pull_request.number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "issue_comment" ]; then
-            TRIMMED="$(printf '%s' "$COMMENT_BODY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-            if ! printf '%s' "$TRIMMED" | grep -qE '^/mira review($|[[:space:]])'; then
+            FIRST_LINE="$(printf '%s\n' "$COMMENT_BODY" | awk 'NF { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); print; exit }')"
+            if ! grep -qE '^/mira review($|[[:space:]])' <<< "$FIRST_LINE"; then
               echo "skip=true" >> "$GITHUB_OUTPUT"
               echo "reason=Comment does not start with /mira review" >> "$GITHUB_OUTPUT"
               exit 0
@@ -96,26 +96,36 @@ jobs:
           fi
 
           PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUM}")"
-          HEAD_SHA="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["head"]["sha"])')"
-          BASE_REF="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["base"]["ref"])')"
-          MERGEABLE="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; v=json.load(sys.stdin).get("mergeable"); print("unknown" if v is None else str(v).lower())')"
-          TITLE="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("title",""))')"
-          DRAFT="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print(str(json.load(sys.stdin).get("draft",False)).lower())')"
-          AUTHOR="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["user"]["login"])')"
-          HEAD_REPO="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print((json.load(sys.stdin).get("head",{}).get("repo") or {}).get("full_name",""))')"
-          DEFAULT_BRANCH="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; print((json.load(sys.stdin).get("base",{}).get("repo") or {}).get("default_branch","main"))')"
-          PAUSED="$(printf '%s' "$PR_JSON" | python3 -c 'import sys,json; labels=[l["name"].lower() for l in json.load(sys.stdin).get("labels",[])]; print("true" if "mira:pause" in labels else "false")')"
+          MERGEABLE="$(python3 -c 'import sys,json; v=json.load(sys.stdin).get("mergeable"); print("unknown" if v is None else str(v).lower())' <<< "$PR_JSON")"
+          if [ "$MERGEABLE" = "unknown" ]; then
+            sleep 2
+            PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUM}")"
+            MERGEABLE="$(python3 -c 'import sys,json; v=json.load(sys.stdin).get("mergeable"); print("unknown" if v is None else str(v).lower())' <<< "$PR_JSON")"
+          fi
+          PR_STATE="$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("state","open").lower())' <<< "$PR_JSON")"
+          HEAD_SHA="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["head"]["sha"])' <<< "$PR_JSON")"
+          BASE_REF="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["base"]["ref"])' <<< "$PR_JSON")"
+          TITLE="$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("title",""))' <<< "$PR_JSON")"
+          DRAFT="$(python3 -c 'import sys,json; print(str(json.load(sys.stdin).get("draft",False)).lower())' <<< "$PR_JSON")"
+          AUTHOR="$(python3 -c 'import sys,json; print(json.load(sys.stdin)["user"]["login"])' <<< "$PR_JSON")"
+          HEAD_REPO="$(python3 -c 'import sys,json; print((json.load(sys.stdin).get("head",{}).get("repo") or {}).get("full_name",""))' <<< "$PR_JSON")"
+          DEFAULT_BRANCH="$(python3 -c 'import sys,json; print((json.load(sys.stdin).get("base",{}).get("repo") or {}).get("default_branch","main"))' <<< "$PR_JSON")"
+          PAUSED="$(python3 -c 'import sys,json; labels=[l["name"].lower() for l in json.load(sys.stdin).get("labels",[])]; print("true" if "mira:pause" in labels else "false")' <<< "$PR_JSON")"
 
           SKIP="false"
           REASON=""
           if [ "$PAUSED" = "true" ]; then
             SKIP="true"; REASON="PR has mira:pause label"
           elif [ "$EVENT_NAME" = "pull_request" ]; then
-            if [ "$DRAFT" = "true" ]; then
+            if [ "$PR_STATE" != "open" ]; then
+              SKIP="true"; REASON="PR is ${PR_STATE}"
+            elif [ -n "${EVENT_HEAD_SHA:-}" ] && [ "$EVENT_HEAD_SHA" != "$HEAD_SHA" ]; then
+              SKIP="true"; REASON="Superseded PR commit (${EVENT_HEAD_SHA:0:8} -> ${HEAD_SHA:0:8})"
+            elif [ "$DRAFT" = "true" ]; then
               SKIP="true"; REASON="Draft PR"
             elif [[ "$AUTHOR" == "dependabot[bot]" || "$AUTHOR" == "renovate[bot]" || "$AUTHOR" == "github-actions[bot]" ]]; then
               SKIP="true"; REASON="Bot author ($AUTHOR)"
-            elif printf '%s' "$TITLE" | grep -qiE '\[skip mira\]|\[mira skip\]'; then
+            elif grep -qiE '\[skip mira\]|\[mira skip\]' <<< "$TITLE"; then
               SKIP="true"; REASON="Skip marker in PR title"
             fi
           fi
@@ -136,8 +146,22 @@ jobs:
             echo "::notice::Skipping Mira review for PR #${PR_NUM}: ${REASON}"
           fi
 
-      - name: Check out PR head (no persisted credentials)
+      - name: Check Coarena API key availability
+        id: has_key
         if: steps.meta.outputs.skip == 'false'
+        env:
+          COARENA_API_KEY: ${{ secrets.COARENA_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${COARENA_API_KEY:-}" ]; then
+            echo "::notice::COARENA_API_KEY secret is not configured (or unavailable on fork PR); skipping Mira review."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out PR head (no persisted credentials)
+        if: steps.meta.outputs.skip == 'false' && steps.has_key.outputs.ok == 'true'
         # Pinned to actions/checkout v4 commit SHA (verified 2026-12-27).
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -146,7 +170,7 @@ jobs:
           persist-credentials: false
 
       - name: Fetch PR head fallback and base ref for merge-base
-        if: steps.meta.outputs.skip == 'false'
+        if: steps.meta.outputs.skip == 'false' && steps.has_key.outputs.ok == 'true'
         id: gitprep
         env:
           PR_NUM: ${{ steps.meta.outputs.pr_number }}
@@ -164,9 +188,13 @@ jobs:
             git fetch --no-tags --unshallow origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" || true
             git fetch --no-tags --unshallow origin "refs/pull/${PR_NUM}/head" || true
           fi
+          if ! git merge-base "origin/${BASE_REF}" HEAD >/dev/null 2>&1; then
+            echo "ERROR: Could not compute merge-base between origin/${BASE_REF} and HEAD." >&2
+            exit 1
+          fi
           if [ "$EVENT_NAME" = "pull_request" ]; then
             HEAD_MSG="$(git log -1 --pretty=%B)"
-            if printf '%s' "$HEAD_MSG" | grep -qiE '\[skip mira\]|\[mira skip\]'; then
+            if grep -qiE '\[skip mira\]|\[mira skip\]' <<< "$HEAD_MSG"; then
               echo "::notice::Skipping Mira review due to skip marker in HEAD commit message."
               echo "skip_commit=true" >> "$GITHUB_OUTPUT"
               exit 0
@@ -175,7 +203,7 @@ jobs:
           echo "skip_commit=false" >> "$GITHUB_OUTPUT"
 
       - name: Stage operator-owned Mira config from base/default branch
-        if: steps.meta.outputs.skip == 'false' && steps.gitprep.outputs.skip_commit == 'false'
+        if: steps.meta.outputs.skip == 'false' && steps.has_key.outputs.ok == 'true' && steps.gitprep.outputs.skip_commit == 'false'
         env:
           BASE_REF: ${{ steps.meta.outputs.base_ref }}
           DEFAULT_BRANCH: ${{ steps.meta.outputs.default_branch }}
@@ -190,7 +218,7 @@ jobs:
           if [ "$DEFAULT_BRANCH" != "$BASE_REF" ]; then
             git fetch --no-tags --depth=1 origin "refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" || true
           fi
-          FILES=(mira.yaml models.json providers.json coarena_proxy.py post_review.py)
+          FILES=(mira.yaml REVIEW_RULES.md models.json providers.json coarena_proxy.py post_review.py)
           for f in "${FILES[@]}"; do
             if git cat-file -e "origin/${BASE_REF}:.github/mira/${f}" 2>/dev/null; then
               git show "origin/${BASE_REF}:.github/mira/${f}" > "/tmp/mira-cfg/${f}"
@@ -210,21 +238,18 @@ jobs:
 
       - name: Coarena API pre-flight check (scoped secret)
         id: preflight
-        if: steps.meta.outputs.skip == 'false' && steps.gitprep.outputs.skip_commit == 'false'
+        if: steps.meta.outputs.skip == 'false' && steps.has_key.outputs.ok == 'true' && steps.gitprep.outputs.skip_commit == 'false'
         env:
           COARENA_API_KEY: ${{ secrets.COARENA_API_KEY }}
         run: |
           set -uo pipefail
-          if [ -z "${COARENA_API_KEY:-}" ]; then
-            echo "::notice::COARENA_API_KEY secret is not configured (or unavailable on fork PR); skipping Mira review."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "has_secret=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           echo "has_secret=true" >> "$GITHUB_OUTPUT"
           rm -f /tmp/coarena-quota-exhausted.json /tmp/coarena-auth-error.json /tmp/coarena-proxy-stats.json
-          python3 /tmp/mira-cfg/coarena_proxy.py --preflight --model gpt-6-2-sol
-          RC=$?
+          if python3 /tmp/mira-cfg/coarena_proxy.py --preflight --model gpt-6-2-sol; then
+            RC=0
+          else
+            RC=$?
+          fi
           echo "rc=${RC}" >> "$GITHUB_OUTPUT"
           if [ "$RC" -eq 0 ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
@@ -241,7 +266,7 @@ jobs:
           PROXY_MAX_CONCURRENT: ${{ steps.meta.outputs.max_concurrent }}
         run: |
           set -euo pipefail
-          TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          TOKEN="$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))')"
           echo "::add-mask::${TOKEN}"
           umask 077
           printf 'MIRA_PROXY_TOKEN=%s\n' "$TOKEN" > /tmp/mira-proxy.env
@@ -261,7 +286,7 @@ jobs:
           echo "started=true" >> "$GITHUB_OUTPUT"
 
           for i in $(seq 1 30); do
-            if curl -sfS "http://127.0.0.1:18080/healthz" >/dev/null 2>&1; then
+            if curl -sfS --max-time 2 "http://127.0.0.1:18080/healthz" >/dev/null 2>&1; then
               echo "Proxy healthy on attempt ${i}"
               exit 0
             fi
@@ -293,8 +318,17 @@ jobs:
           echo "Mira container version: ${MIRA_VER}"
           echo "mira_version=${MIRA_VER}" >> "$GITHUB_OUTPUT"
 
-          HELP_TEXT="$(docker run --rm --entrypoint mira ghcr.io/miracodeai/mira:latest review --help 2>&1)"
-          if printf '%s' "$HELP_TEXT" | grep -q -- '--base'; then
+          if HELP_TEXT="$(docker run --rm --entrypoint mira ghcr.io/miracodeai/mira:latest review --help 2>&1)"; then
+            HELP_RC=0
+          else
+            HELP_RC=$?
+          fi
+          if [ "$HELP_RC" -ne 0 ]; then
+            echo "ERROR: 'mira review --help' failed with exit code ${HELP_RC}" >&2
+            echo "exit_code=${HELP_RC}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -q -- '--base' <<< "$HELP_TEXT"; then
             echo "Using local --base origin/${BASE_REF} mode"
             docker run --rm \
               --network host \
@@ -353,17 +387,8 @@ jobs:
           echo "Mira exited with code ${MIRA_RC} (exit 1 indicates blockers found, not a crash)"
           exit 0
 
-      - name: Stop proxy cleanly and post atomic PR review
-        if: always() && steps.meta.outputs.skip == 'false' && steps.gitprep.outputs.skip_commit == 'false' && steps.preflight.outputs.has_secret == 'true'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUM: ${{ steps.meta.outputs.pr_number }}
-          BASE_REF: ${{ steps.meta.outputs.base_ref }}
-          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
-          PR_MERGEABLE: ${{ steps.meta.outputs.mergeable }}
-          MIRA_EXIT: ${{ steps.mira.outputs.exit_code }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      - name: Stop proxy cleanly (cancellation-safe)
+        if: always() && steps.meta.outputs.skip == 'false' && steps.has_key.outputs.ok == 'true' && steps.gitprep.outputs.skip_commit == 'false'
         run: |
           set +e
           rm -f /tmp/mira-proxy.env
@@ -377,14 +402,35 @@ jobs:
               done
             fi
           fi
+
+      - name: Post atomic PR review
+        if: (success() || failure()) && steps.meta.outputs.skip == 'false' && steps.has_key.outputs.ok == 'true' && steps.gitprep.outputs.skip_commit == 'false' && steps.preflight.outputs.has_secret == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUM: ${{ steps.meta.outputs.pr_number }}
+          BASE_REF: ${{ steps.meta.outputs.base_ref }}
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+          PR_MERGEABLE: ${{ steps.meta.outputs.mergeable }}
+          PREFLIGHT_RC: ${{ steps.preflight.outputs.rc }}
+          MIRA_EXIT: ${{ steps.mira.outputs.exit_code }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set +e
+          if [ "${PREFLIGHT_RC:-0}" -ne 0 ] && [ ! -f /tmp/coarena-quota-exhausted.json ] && [ ! -f /tmp/coarena-auth-error.json ]; then
+            echo "::warning::Coarena pre-flight failed with setup exit code ${PREFLIGHT_RC} (Mira was not invoked)."
+          fi
           if [ "${MIRA_EXIT:-0}" -ne 0 ] || [ ! -s /tmp/mira-result.json ]; then
+            STOP_TOKEN="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
             echo "=== DIAGNOSTICS (sanitized) ==="
+            echo "::stop-commands::${STOP_TOKEN}"
             for logf in /tmp/mira-pull.log /tmp/mira-stderr.log /tmp/coarena-proxy.log /tmp/coarena-proxy-stats.json; do
               if [ -f "$logf" ]; then
                 echo "--- ${logf} ---"
                 tail -n 60 "$logf" | sed -E 's/(Bearer[[:space:]]+)[A-Za-z0-9._~+\/-]+=*/\1[REDACTED]/gi; s/(Authorization:[[:space:]]*)[^\r\n]+/\1[REDACTED]/gi; s/(MIRA_PROXY_TOKEN=)[^[:space:]]+/\1[REDACTED]/g; s/(COARENA_API_KEY=)[^[:space:]]+/\1[REDACTED]/g; s/(GITHUB_TOKEN=)[^[:space:]]+/\1[REDACTED]/g'
               fi
             done
+            echo "::${STOP_TOKEN}::"
           fi
           python3 /tmp/mira-cfg/post_review.py \
             --repo "$REPO" \
@@ -401,7 +447,7 @@ jobs:
             --run-url "$RUN_URL"
 
       - name: Sanitize and upload diagnostic artifacts
-        if: always() && steps.meta.outputs.skip == 'false' && steps.gitprep.outputs.skip_commit == 'false' && steps.preflight.outputs.has_secret == 'true'
+        if: always() && steps.meta.outputs.skip == 'false' && steps.has_key.outputs.ok == 'true' && steps.gitprep.outputs.skip_commit == 'false' && steps.preflight.outputs.has_secret == 'true'
         run: |
           set -euo pipefail
           mkdir -p /tmp/mira-artifacts
@@ -413,11 +459,11 @@ jobs:
           done
 
       - name: Upload sanitized Mira artifacts
-        if: always() && steps.meta.outputs.skip == 'false' && steps.gitprep.outputs.skip_commit == 'false' && steps.preflight.outputs.has_secret == 'true'
+        if: always() && steps.meta.outputs.skip == 'false' && steps.has_key.outputs.ok == 'true' && steps.gitprep.outputs.skip_commit == 'false' && steps.preflight.outputs.has_secret == 'true'
         # Pinned to actions/upload-artifact v4 commit SHA (verified 2026-12-27).
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: mira-review-artifacts-${{ steps.meta.outputs.pr_number }}-${{ github.run_id }}
+          name: mira-review-artifacts-${{ steps.meta.outputs.pr_number }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: /tmp/mira-artifacts/
           retention-days: 7
           if-no-files-found: ignore
