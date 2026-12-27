@@ -1,0 +1,76 @@
+{
+  "_comment": "Custom Mira model registry overlay for Coarena free-tier models (loaded via MIRA_MODELS_JSON_PATH). Verified against live GET https://coarena.ai/api/v1/models on 2026-12-27. Paid models (gpt-6-2-astra, gpt-6-3-astra, gpt-6-astra) are intentionally excluded.",
+  "gpt-6-2-sol": {
+    "label": "GPT-6.2 Sol (Coarena Free, 1.05M ctx)",
+    "provider": "openai",
+    "max_input_tokens": 922000,
+    "max_output_tokens": 16384,
+    "input_cost_per_1m": 0.0,
+    "output_cost_per_1m": 0.0,
+    "supports_json_mode": true,
+    "purposes": [
+      "review",
+      "indexing"
+    ],
+    "recommended_for": [
+      "review"
+    ]
+  },
+  "gpt-6-1-sol": {
+    "label": "GPT-6.1 Sol (Coarena Free Fallback, 1.05M ctx)",
+    "provider": "openai",
+    "max_input_tokens": 922000,
+    "max_output_tokens": 16384,
+    "input_cost_per_1m": 0.0,
+    "output_cost_per_1m": 0.0,
+    "supports_json_mode": true,
+    "purposes": [
+      "review"
+    ],
+    "recommended_for": []
+  },
+  "deepseek-v4-1-flash-1017": {
+    "label": "DeepSeek V4.1 Flash 1017 (Coarena Free Indexing, 1M ctx)",
+    "provider": "openai",
+    "max_input_tokens": 1000000,
+    "max_output_tokens": 16384,
+    "input_cost_per_1m": 0.0,
+    "output_cost_per_1m": 0.0,
+    "supports_json_mode": true,
+    "purposes": [
+      "indexing",
+      "review"
+    ],
+    "recommended_for": [
+      "indexing"
+    ]
+  },
+  "gpt-6-1-terra": {
+    "label": "GPT-6.1 Terra (Coarena Free, 1.05M ctx)",
+    "provider": "openai",
+    "max_input_tokens": 922000,
+    "max_output_tokens": 16384,
+    "input_cost_per_1m": 0.0,
+    "output_cost_per_1m": 0.0,
+    "supports_json_mode": true,
+    "purposes": [
+      "indexing",
+      "review"
+    ],
+    "recommended_for": []
+  },
+  "gpt-6-luna": {
+    "label": "GPT-6 Luna (Coarena Free, 1.05M ctx)",
+    "provider": "openai",
+    "max_input_tokens": 922000,
+    "max_output_tokens": 16384,
+    "input_cost_per_1m": 0.0,
+    "output_cost_per_1m": 0.0,
+    "supports_json_mode": true,
+    "purposes": [
+      "indexing",
+      "review"
+    ],
+    "recommended_for": []
+  }
+}
