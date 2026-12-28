@@ -5,9 +5,9 @@ import java.util.Locale
 
 @Serializable
 enum class IptvLatencyProfile(val label: String, val subtitle: String, val cacheSecs: Int, val readaheadSecs: Int, val maxBytes: Long, val backBytes: Long, val probeSize: Int, val analyzeSecs: String, val timeoutSecs: Int, val reconnectDelayMax: Int, val catchUpLagSecs: Double) {
-    ULTRA_FAST("Ultra-Fast", "Instant zap, minimal buffer", 2, 3, 16L * 1024 * 1024, 4L * 1024 * 1024, 65_536, "0.5", 8, 2, 8.0),
-    BALANCED("Balanced", "Fast start & stable live", 5, 6, 32L * 1024 * 1024, 8L * 1024 * 1024, 131_072, "1.0", 12, 3, 14.0),
-    STABLE("Stable", "Extra buffer for weak Wi-Fi", 12, 15, 64L * 1024 * 1024, 16L * 1024 * 1024, 262_144, "1.5", 20, 5, 28.0),
+    ULTRA_FAST("Ultra-Fast", "Fast channel switching, lighter buffer", 3, 4, 16L * 1024 * 1024, 4L * 1024 * 1024, 262_144, "1.0", 10, 2, 8.0),
+    BALANCED("Balanced", "Reliable startup & smooth live playback", 6, 8, 32L * 1024 * 1024, 8L * 1024 * 1024, 524_288, "2.0", 15, 3, 14.0),
+    STABLE("Stable", "Extra buffer for unstable connections", 12, 16, 64L * 1024 * 1024, 16L * 1024 * 1024, 1_048_576, "3.0", 25, 5, 28.0),
 }
 
 @Serializable
@@ -65,6 +65,9 @@ data class IptvFilterSettings(
         manualCountryCode?.trim()?.uppercase(Locale.US)?.takeIf { it.length == 2 }
             ?: if (ipRecommendationsEnabled) geo?.countryCode?.uppercase(Locale.US)?.takeIf { it.length == 2 } else null
 
+    fun hasActiveChanges(): Boolean =
+        activeFilterCount() > 0 || manualCountryCode != null || sortOrder != IptvSortOrder.SMART || preferredLanguages.isNotEmpty()
+
     fun activeFilterCount(): Int {
         var count = 0
         if (preferredLanguages.isNotEmpty() && strictLanguageFilter) count++
@@ -80,6 +83,7 @@ data class IptvFilterSettings(
     fun resetFiltersOnly(): IptvFilterSettings = copy(
         preferredLanguages = emptySet(),
         strictLanguageFilter = false,
+        manualCountryCode = null,
         selectedCountries = emptySet(),
         streamType = IptvStreamTypeFilter.ALL,
         minQuality = IptvQualityFilter.ALL,

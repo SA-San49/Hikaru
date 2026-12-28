@@ -134,4 +134,33 @@ class IptvParserTest {
         val otherScore = IptvChannelMeta.recommendationScore(otherCh, prefs, "IN", 0, setOf("cat"))
         assertTrue(localScore > otherScore)
     }
+
+    @Test
+    fun filterResetAndSafeLatencyProfilesWork() {
+        val customized = IptvFilterSettings(
+            preferredLanguages = setOf("hin"),
+            strictLanguageFilter = true,
+            ipRecommendationsEnabled = true,
+            manualCountryCode = "IN",
+            selectedCountries = setOf("IN"),
+            streamType = IptvStreamTypeFilter.LIVE_ONLY,
+            minQuality = IptvQualityFilter.FHD_1080P,
+            hideUndefinedGroups = true,
+            hideWithoutLogos = true,
+            deduplicateByName = true,
+            sortOrder = IptvSortOrder.QUALITY,
+        )
+        assertTrue(customized.hasActiveChanges())
+        assertEquals(7, customized.activeFilterCount())
+        val reset = customized.resetFiltersOnly()
+        assertFalse(reset.hasActiveChanges())
+        assertEquals(0, reset.activeFilterCount())
+        assertNull(reset.manualCountryCode)
+        assertTrue(reset.ipRecommendationsEnabled)
+        IptvLatencyProfile.entries.forEach { profile ->
+            assertTrue(profile.probeSize >= 262_144)
+            assertTrue(profile.analyzeSecs.toDouble() >= 1.0)
+            assertTrue(profile.timeoutSecs >= 10)
+        }
+    }
 }

@@ -287,6 +287,8 @@ class PlayerActivity : BaseActivity() {
     private var iptvCatchUpJob: Job? = null
     @Volatile private var iptvCatchingUp: Boolean = false
     private var iptvLivePropsApplied: Boolean = false
+    private var iptvReconnectAttempts: Int = 0
+    private var iptvWatchdogJob: Job? = null
     // <-- AM (CONNECTIONS)
 
 
@@ -339,6 +341,7 @@ class PlayerActivity : BaseActivity() {
             isIptv = isIptv,
             isLiveStream = isLiveStream,
         )
+        iptvReconnectAttempts = 0
         setVideo(videos.firstOrNull { it.preferred } ?: videos.first(), 0L)
         setIntent(intent)
         return true
@@ -503,6 +506,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        stopIptvWatchdog()
         stopIptvCatchUp()
         player.isExiting = true
         PlayerStats.reset()
@@ -536,7 +540,10 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onPause() {
-        if (!isInPictureInPictureMode) stopIptvCatchUp()
+        if (!isInPictureInPictureMode) {
+            stopIptvWatchdog()
+            stopIptvCatchUp()
+        }
         viewModel.saveCurrentEpisodeWatchingProgress()
 
         if (isInPictureInPictureMode) {
@@ -1581,20 +1588,26 @@ class PlayerActivity : BaseActivity() {
             MPVLib.setOptionString("android-mime-type", it)
         }
 
-        if (viewModel.isLoadingEpisode.value) {
-            viewModel.currentEpisode.value?.let { episode ->
-                val preservePos = playerPreferences.preserveWatchingPosition().get()
-                val resumePosition = position
-                    ?: if (episode.seen && !preservePos) {
-                        0L
-                    } else {
-                        episode.last_second_seen
-                    }
-                MPVLib.command(arrayOf("set", "start", "${resumePosition / 1000F}"))
-            }
+        if (viewModel.isLiveStreamMode()) {
+            runCatching { MPVLib.setPropertyString("start", "none") }
+            startIptvWatchdog(video)
         } else {
-            player.timePos?.let {
-                MPVLib.command(arrayOf("set", "start", "${player.timePos}"))
+            stopIptvWatchdog()
+            if (viewModel.isLoadingEpisode.value) {
+                viewModel.currentEpisode.value?.let { episode ->
+                    val preservePos = playerPreferences.preserveWatchingPosition().get()
+                    val resumePosition = position
+                        ?: if (episode.seen && !preservePos) {
+                            0L
+                        } else {
+                            episode.last_second_seen
+                        }
+                    MPVLib.command(arrayOf("set", "start", "${resumePosition / 1000F}"))
+                }
+            } else {
+                player.timePos?.let {
+                    MPVLib.command(arrayOf("set", "start", "${player.timePos}"))
+                }
             }
         }
         if (video.videoUrl.startsWith(TorrentServerUtils.hostUrl) ||
@@ -1664,31 +1677,55 @@ class PlayerActivity : BaseActivity() {
             viewModel.currentSource.value is ExternalCatalogueSource
     }
 
+    private fun isHlsStreamUrl(url: String): Boolean {
+        val clean = url.substringBefore('#').lowercase(java.util.Locale.US)
+        val path = clean.substringBefore('?')
+        return path.endsWith(".m3u8") || path.endsWith(".m3u") || path.contains(".smil/") || clean.contains("format=m3u8") || clean.contains("output=m3u8")
+    }
+
     private fun applyIptvLiveOptions(video: Video) {
         val p = iptvLatencyProfile
         val isHttp = video.videoUrl.startsWith("http", ignoreCase = true)
+        val isHls = isHlsStreamUrl(video.videoUrl)
+        val rwMicros = p.timeoutSecs * 1_000_000L
+        // Never set reconnect_at_eof=1 on HTTP/HLS streams: FFmpeg treats normal
+        // playlist/segment EOF as a dropped socket and loops forever trying to reconnect.
+        val demuxerFlags = if (p == IptvLatencyProfile.ULTRA_FAST && !isHls) {
+            "fflags=+nobuffer+discardcorrupt+genpts"
+        } else {
+            "fflags=+discardcorrupt+genpts"
+        }
+        val streamLavfOpts = when {
+            !isHttp -> ""
+            // HLS demuxer handles playlist reload and segment retries natively.
+            isHls -> "rw_timeout=$rwMicros"
+            iptvAutoReconnect -> "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=${p.reconnectDelayMax},rw_timeout=$rwMicros"
+            else -> "rw_timeout=$rwMicros"
+        }
         val props = buildList {
             add("cache" to "yes")
+            add("cache-pause" to "yes")
+            add("cache-pause-initial" to "no")
+            add("cache-pause-wait" to "1")
             add("cache-secs" to "${p.cacheSecs}")
             add("demuxer-readahead-secs" to "${p.readaheadSecs}")
             add("demuxer-max-bytes" to "${p.maxBytes}")
             add("demuxer-max-back-bytes" to "${p.backBytes}")
             add("demuxer-lavf-probesize" to "${p.probeSize}")
             add("demuxer-lavf-analyzeduration" to p.analyzeSecs)
-            add("hls-bitrate" to "max")
+            add("hls-bitrate" to when (p) {
+                IptvLatencyProfile.ULTRA_FAST -> "min"
+                IptvLatencyProfile.BALANCED -> "no"
+                IptvLatencyProfile.STABLE -> "max"
+            })
             add("framedrop" to "vo")
             add("cookies" to "no")
             add("keep-open" to "no")
             add("network-timeout" to "${p.timeoutSecs}")
             add("force-seekable" to "no")
             add("hwdec" to if (iptvPreferHwDec) "mediacodec-copy,mediacodec" else "no")
-            add("demuxer-lavf-o" to "fflags=+nobuffer+discardcorrupt+genpts")
-            if (isHttp && iptvAutoReconnect) {
-                val rwMicros = p.timeoutSecs * 1_000_000L
-                add("stream-lavf-o" to "reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=${p.reconnectDelayMax},rw_timeout=$rwMicros")
-            } else if (isHttp) {
-                add("stream-lavf-o" to "rw_timeout=${p.timeoutSecs * 1_000_000L}")
-            }
+            add("demuxer-lavf-o" to demuxerFlags)
+            add("stream-lavf-o" to streamLavfOpts)
         }
         props.forEach { (key, value) ->
             runCatching { MPVLib.setPropertyString(key, value) }
@@ -1696,6 +1733,42 @@ class PlayerActivity : BaseActivity() {
         }
         iptvLivePropsApplied = true
         if (iptvLiveCatchUp) startIptvCatchUp() else stopIptvCatchUp()
+    }
+
+    private fun startIptvWatchdog(video: Video) {
+        stopIptvWatchdog()
+        val timeoutMs = (iptvLatencyProfile.timeoutSecs.coerceAtLeast(10) + 6) * 1_000L
+        iptvWatchdogJob = lifecycleScope.launchIO {
+            delay(timeoutMs)
+            if (player.isExiting || !viewModel.isLiveStreamMode()) return@launchIO
+            val stillLoading = viewModel.isLoadingEpisode.value || viewModel.isLoading.value
+            val hasVideo = (MPVLib.getPropertyInt("width") ?: 0) > 0
+            val hasPos = (player.timePos ?: 0) > 0
+            if (stillLoading && !hasVideo && !hasPos) {
+                if (iptvAutoReconnect && iptvReconnectAttempts < 1) {
+                    iptvReconnectAttempts++
+                    withUIContext {
+                        if (!player.isExiting) {
+                            showToast("Stream slow to respond, retrying...")
+                            setVideo(video, 0L)
+                        }
+                    }
+                } else {
+                    withUIContext {
+                        if (!player.isExiting) {
+                            viewModel.updateIsLoadingEpisode(false)
+                            viewModel.isLoading.update { false }
+                            showToast("Channel timed out or may be offline / geo-blocked")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopIptvWatchdog() {
+        iptvWatchdogJob?.cancel()
+        iptvWatchdogJob = null
     }
 
     private fun restoreNonLiveMpvOptions() {
@@ -1706,11 +1779,14 @@ class PlayerActivity : BaseActivity() {
             "cookies" to "yes",
             "keep-open" to "yes",
             "force-seekable" to "auto",
+            "cache-pause-initial" to "no",
+            "cache-pause-wait" to "1",
             "demuxer-lavf-probesize" to "0",
             "demuxer-lavf-analyzeduration" to "0",
             "demuxer-lavf-o" to "",
             "stream-lavf-o" to "",
             "network-timeout" to "60",
+            "hls-bitrate" to "max",
             "hwdec" to hw,
         ).forEach { (k, v) -> runCatching { MPVLib.setPropertyString(k, v) } }
         player.restoreCache()
@@ -1841,8 +1917,12 @@ class PlayerActivity : BaseActivity() {
         }.joinToString(",")
 
         if (viewModel.isIptvMode()) {
+            val nonUaHeaderString = headers
+                .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+                .map { it.key + ": " + it.value.replace(",", "\\,") }
+                .joinToString(",")
             runCatching {
-                MPVLib.setPropertyString("http-header-fields", httpHeaderString)
+                MPVLib.setPropertyString("http-header-fields", nonUaHeaderString)
                 userAgent?.let { MPVLib.setPropertyString("user-agent", it) }
             }
         } else {
@@ -1916,6 +1996,8 @@ class PlayerActivity : BaseActivity() {
         setupChapters()
         ensureRealVideoTrackSelected()
         setupTracks()
+        stopIptvWatchdog()
+        iptvReconnectAttempts = 0
         viewModel.isLoading.update { viewModel.pausedForCache.value }
         val activeVideoUrl = viewModel.currentVideo.value?.videoUrl.orEmpty()
         val isTelegramStream = !viewModel.isIptvMode() && (viewModel.isDirectVideoMode() ||
@@ -2063,10 +2145,27 @@ class PlayerActivity : BaseActivity() {
     }
     fun onVideoError(errorMessage: String) {
         if (player.isExiting) return
+        stopIptvWatchdog()
+        if (viewModel.isLiveStreamMode() && iptvAutoReconnect && iptvReconnectAttempts < 1) {
+            val active = viewModel.currentVideo.value
+            if (active != null) {
+                iptvReconnectAttempts++
+                logcat(LogPriority.WARN) { "IPTV live error, retrying once: $errorMessage" }
+                setVideo(active, 0L)
+                return
+            }
+        }
         logcat(LogPriority.ERROR) { errorMessage }
         showToast(errorMessage)
 
         viewModel.setCurrentVideoError()
+
+        if (viewModel.isIptvMode()) {
+            viewModel.updateIsLoadingEpisode(false)
+            viewModel.isLoading.value = false
+            viewModel.setIsStopped(true)
+            return
+        }
 
         if (playerPreferences.switchOnFailure().get()) {
             if (!viewModel.loadBestVideo()) {
