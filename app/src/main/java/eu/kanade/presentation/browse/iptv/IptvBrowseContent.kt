@@ -79,6 +79,8 @@ import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.components.AppBarTitle
 import eu.kanade.presentation.components.SearchToolbar
 import eu.kanade.tachiyomi.data.iptv.IptvChannel
+import eu.kanade.tachiyomi.data.iptv.IptvChannelHealth
+import eu.kanade.tachiyomi.data.iptv.IptvHealthStatus
 import eu.kanade.tachiyomi.data.iptv.IptvChannelMeta
 import eu.kanade.tachiyomi.data.iptv.IptvQualityFilter
 import eu.kanade.tachiyomi.data.iptv.IptvRepoUrlHelper
@@ -113,6 +115,9 @@ private data class IndexedChannel(
     val displayName: String,
     val qualityHeight: Int,
     val qualityBadge: String?,
+    val isQualityVerified: Boolean,
+    val isLowBitrate: Boolean,
+    val health: IptvChannelHealth?,
     val langCodes: Set<String>,
     val countryCode: String?,
     val isUndefinedGroup: Boolean,
@@ -143,6 +148,8 @@ fun IptvBrowseContent(
     val settings by repository.settings.collectAsState()
     val geoInfo by repository.geoInfo.collectAsState()
     val isDetectingLocation by repository.isDetectingLocation.collectAsState()
+    val healthMap by repository.healthMap.collectAsState()
+    val scanProgress by repository.scanProgress.collectAsState()
 
     var searchQuery by rememberSaveable { mutableStateOf<String?>(null) }
     var scopeFilterName by rememberSaveable { mutableStateOf(IptvScopeFilter.ALL.name) }
@@ -162,6 +169,17 @@ fun IptvBrowseContent(
         repository.ensureLoaded()
         if (repository.settings.value.ipRecommendationsEnabled) repository.refreshIpGeo()
     }
+    LaunchedEffect(channels, visibleRepos.size) {
+        if (channels.isNotEmpty() && visibleRepos.isNotEmpty()) {
+            val favSet = favoriteIds
+            val recSet = recentIds.toSet()
+            val prioritized = buildList {
+                addAll(channels.filter { it.id in favSet || it.id in recSet })
+                addAll(channels.filterNot { it.id in favSet || it.id in recSet })
+            }
+            repository.startHealthScan(prioritized, force = false)
+        }
+    }
 
     val visibleRepos = remember(repos) { repos.filter { it.isVisible } }
     LaunchedEffect(visibleRepos, selectedRepoId) {
@@ -169,17 +187,36 @@ fun IptvBrowseContent(
     }
 
     // Pre-index metadata once per playlist refresh so filtering 11,000+ channels stays instant.
-    val indexedAll = remember(channels) {
+    val baseIndexedAll = remember(channels) {
         channels.map { ch ->
-            val qh = IptvChannelMeta.extractQualityHeight(ch.name)
+            val nameQh = IptvChannelMeta.extractQualityHeight(ch.name)
             IndexedChannel(
                 channel = ch,
                 displayName = IptvChannelMeta.cleanDisplayName(ch.name),
-                qualityHeight = qh,
-                qualityBadge = IptvChannelMeta.formatQualityBadge(qh),
+                qualityHeight = nameQh,
+                qualityBadge = IptvChannelMeta.formatAccurateQualityBadge(nameQh, isVerified = false),
+                isQualityVerified = false,
+                isLowBitrate = false,
+                health = null,
                 langCodes = IptvChannelMeta.extractLanguageCodes(ch.language),
                 countryCode = ch.country?.trim()?.uppercase(Locale.US)?.takeIf { IptvChannelMeta.isValidRegionCode(it) },
                 isUndefinedGroup = IptvChannelMeta.isUndefinedGroup(ch.groupTitle),
+            )
+        }
+    }
+    val indexedAll = remember(baseIndexedAll, healthMap) {
+        if (healthMap.isEmpty()) baseIndexedAll
+        else baseIndexedAll.map { ic ->
+            val h = healthMap[ic.channel.id] ?: return@map ic
+            val verified = h.measuredHeight > 0
+            val effQh = if (verified) h.measuredHeight else ic.qualityHeight
+            val lowBr = verified && IptvChannelMeta.isLowBitrateForHeight(effQh, h.measuredBitrateKbps)
+            ic.copy(
+                qualityHeight = effQh,
+                qualityBadge = IptvChannelMeta.formatAccurateQualityBadge(effQh, verified, h.measuredBitrateKbps),
+                isQualityVerified = verified,
+                isLowBitrate = lowBr,
+                health = h,
             )
         }
     }
@@ -229,6 +266,7 @@ fun IptvBrowseContent(
             if (settings.minQuality.minHeight > 0 && ic.qualityHeight < settings.minQuality.minHeight) return@filter false
             if (settings.hideUndefinedGroups && ic.isUndefinedGroup) return@filter false
             if (settings.hideWithoutLogos && ch.logoUrl.isNullOrBlank()) return@filter false
+            if (settings.hideOfflineChannels && ic.health?.status == IptvHealthStatus.OFFLINE) return@filter false
             if (settings.selectedCountries.isNotEmpty() && ic.countryCode !in settings.selectedCountries) return@filter false
             if (settings.strictLanguageFilter && settings.preferredLanguages.isNotEmpty() && ic.langCodes.none { it in settings.preferredLanguages }) return@filter false
             if (query.isNotEmpty()) {
@@ -255,7 +293,13 @@ fun IptvBrowseContent(
         } else {
             when (settings.sortOrder) {
                 IptvSortOrder.SMART -> list.sortedByDescending {
-                    IptvChannelMeta.recommendationScore(it.channel, settings, effectiveCountry, it.qualityHeight, it.langCodes)
+                    val healthBoost = when (it.health?.status) {
+                        IptvHealthStatus.ONLINE -> 60
+                        IptvHealthStatus.SLOW -> 20
+                        IptvHealthStatus.OFFLINE -> -200
+                        else -> 0
+                    }
+                    IptvChannelMeta.recommendationScore(it.channel, settings, effectiveCountry, it.qualityHeight, it.langCodes) + healthBoost
                 }
                 IptvSortOrder.NAME_ASC -> list.sortedBy { it.displayName.lowercase(Locale.US) }
                 IptvSortOrder.NUMBER -> list.sortedBy { it.channel.number }
@@ -316,6 +360,7 @@ fun IptvBrowseContent(
             iptvAutoReconnect = settings.autoReconnect,
             iptvLiveCatchUp = settings.liveCatchUp,
             iptvPreferHwDec = settings.preferHardwareDecoding,
+            iptvChannelId = channel.id,
         )
         context.startActivity(intent)
     }
@@ -373,6 +418,10 @@ fun IptvBrowseContent(
                                 },
                             ),
                             AppBar.OverflowAction("Refresh playlists") { scope.launch { repository.refreshAll() } },
+                            AppBar.OverflowAction(if (scanProgress.isScanning) "Stop health scan" else "Scan channel health") {
+                                if (scanProgress.isScanning) repository.cancelHealthScan()
+                                else repository.startHealthScan(filteredChannels.map { it.channel } + channels, force = true)
+                            },
                             AppBar.OverflowAction("Manage IPTV sources", onManageRepos),
                             AppBar.OverflowAction("Switch to Extensions", onSwitchToRegular),
                         ),
@@ -395,6 +444,15 @@ fun IptvBrowseContent(
         Column(modifier = Modifier.fillMaxSize().padding(paddingValues)) {
             if (isRefreshing) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp))
+            } else if (scanProgress.isScanning && scanProgress.total > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = MaterialTheme.padding.medium, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LinearProgressIndicator(progress = { (scanProgress.scanned.toFloat() / scanProgress.total).coerceIn(0f, 1f) }, modifier = Modifier.weight(1f).height(3.dp))
+                    Text("${scanProgress.onlineCount} live · ${scanProgress.scanned}/${scanProgress.total}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                }
             }
 
             // Primary row: calm tonal segmented switcher + compact source dropdown when multiple repos exist.
@@ -463,6 +521,7 @@ fun IptvBrowseContent(
             // Compact active filter strip (only shown when user has narrowed results).
             val hasQuickTags = settings.streamType != IptvStreamTypeFilter.ALL ||
                 settings.minQuality.minHeight > 0 ||
+                settings.hideOfflineChannels ||
                 settings.selectedCountries.isNotEmpty() ||
                 (settings.strictLanguageFilter && settings.preferredLanguages.isNotEmpty())
             if (hasQuickTags) {
@@ -476,6 +535,7 @@ fun IptvBrowseContent(
                 ) {
                     if (settings.streamType != IptvStreamTypeFilter.ALL) ActiveFilterTag(settings.streamType.label) { scope.launch { repository.updateSettings { it.copy(streamType = IptvStreamTypeFilter.ALL) } } }
                     if (settings.minQuality.minHeight > 0) ActiveFilterTag(settings.minQuality.label) { scope.launch { repository.updateSettings { it.copy(minQuality = IptvQualityFilter.ALL) } } }
+                    if (settings.hideOfflineChannels) ActiveFilterTag("Online only") { scope.launch { repository.updateSettings { it.copy(hideOfflineChannels = false) } } }
                     if (settings.strictLanguageFilter) settings.preferredLanguages.take(3).forEach { code -> ActiveFilterTag(IptvChannelMeta.formatLanguageLabel(code)) { scope.launch { repository.updateSettings { it.copy(preferredLanguages = it.preferredLanguages - code) } } } }
                     settings.selectedCountries.take(3).forEach { code -> ActiveFilterTag(IptvChannelMeta.formatCountryLabel(code)) { scope.launch { repository.updateSettings { it.copy(selectedCountries = it.selectedCountries - code) } } } }
                     TextButton(onClick = { scope.launch { repository.resetFilters() } }, contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.height(28.dp)) {
@@ -518,7 +578,7 @@ fun IptvBrowseContent(
                 val showRecs = scopeFilter == IptvScopeFilter.ALL && selectedGroup == GROUP_ALL_SENTINEL && searchQuery.isNullOrBlank() && recommended.isNotEmpty()
                 if (settings.viewMode == IptvViewMode.GRID) {
                     LazyVerticalGrid(
-                        columns = GridCells.Adaptive(112.dp),
+                        columns = if (settings.gridColumns in 2..6) GridCells.Fixed(settings.gridColumns) else GridCells.Adaptive(112.dp),
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(horizontal = MaterialTheme.padding.medium, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -588,8 +648,14 @@ private fun ActiveFilterTag(label: String, onRemove: () -> Unit) {
 }
 
 @Composable
-private fun LiveStatusDot(isVod: Boolean) {
-    Box(Modifier.size(6.dp).clip(CircleShape).background(if (isVod) MaterialTheme.colorScheme.tertiary else Color(0xFFE53935)))
+private fun LiveStatusDot(isVod: Boolean, health: IptvChannelHealth?) {
+    val color = when (health?.status) {
+        IptvHealthStatus.ONLINE -> Color(0xFF43A047)
+        IptvHealthStatus.SLOW -> Color(0xFFFFB300)
+        IptvHealthStatus.OFFLINE -> Color(0xFFE53935)
+        else -> if (isVod) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+    }
+    Box(Modifier.size(6.dp).clip(CircleShape).background(color))
 }
 
 @Composable
@@ -623,9 +689,12 @@ private fun IptvRecommendedCard(indexed: IndexedChannel, showBadge: Boolean, onP
         Column(modifier = Modifier.padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 IptvChannelLogo(indexed.channel.logoUrl, indexed.displayName, Modifier.size(48.dp).align(Alignment.Center))
-                if (showBadge && indexed.qualityBadge != null) {
-                    Surface(shape = RoundedCornerShape(6.dp), color = cs.primaryContainer, modifier = Modifier.align(Alignment.TopEnd)) {
-                        Text(indexed.qualityBadge, style = MaterialTheme.typography.labelSmall, color = cs.onPrimaryContainer, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
+                val recBadge = indexed.qualityBadge
+                if (showBadge && recBadge != null) {
+                    val bg = if (indexed.isLowBitrate) cs.errorContainer else if (indexed.isQualityVerified) cs.primaryContainer else cs.surfaceContainerHighest
+                    val fg = if (indexed.isLowBitrate) cs.onErrorContainer else if (indexed.isQualityVerified) cs.onPrimaryContainer else cs.onSurfaceVariant
+                    Surface(shape = RoundedCornerShape(6.dp), color = bg, modifier = Modifier.align(Alignment.TopEnd)) {
+                        Text(recBadge, style = MaterialTheme.typography.labelSmall, color = fg, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
                     }
                 }
             }
@@ -649,9 +718,19 @@ private fun IptvChannelGridCard(indexed: IndexedChannel, isFavorite: Boolean, sh
             }
             Text(indexed.displayName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                LiveStatusDot(indexed.channel.isVod)
-                Text(if (indexed.channel.isVod) "VOD" else "LIVE", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
-                if (showBadge && indexed.qualityBadge != null) Text("· ${indexed.qualityBadge}", style = MaterialTheme.typography.labelSmall, color = cs.primary, fontWeight = FontWeight.Medium)
+                val health = indexed.health
+                val qBadge = indexed.qualityBadge
+                LiveStatusDot(indexed.channel.isVod, health)
+                val statusLabel = when (health?.status) {
+                    IptvHealthStatus.OFFLINE -> "OFF"
+                    IptvHealthStatus.SLOW -> "SLOW"
+                    else -> if (indexed.channel.isVod) "VOD" else "LIVE"
+                }
+                Text(statusLabel, style = MaterialTheme.typography.labelSmall, color = if (health?.status == IptvHealthStatus.OFFLINE) Color(0xFFEF5350) else cs.onSurfaceVariant)
+                if (showBadge && qBadge != null) {
+                    val qColor = if (indexed.isLowBitrate) cs.error else if (indexed.isQualityVerified) cs.primary else cs.onSurfaceVariant
+                    Text("· ${qBadge.replace(" · Low", "!")}", style = MaterialTheme.typography.labelSmall, color = qColor, fontWeight = if (indexed.isQualityVerified) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+                }
             }
         }
     }
@@ -677,11 +756,26 @@ private fun IptvChannelRow(indexed: IndexedChannel, compact: Boolean, showBadge:
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(indexed.displayName, style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    LiveStatusDot(channel.isVod)
-                    Text(if (channel.isVod) "VOD" else "LIVE", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = if (channel.isVod) cs.tertiary else Color(0xFFEF5350))
+                    val health = indexed.health
+                    LiveStatusDot(channel.isVod, health)
+                    val rowStatus = when (health?.status) {
+                        IptvHealthStatus.ONLINE -> if (health.latencyMs > 0) "LIVE · ${health.latencyMs}ms" else "LIVE"
+                        IptvHealthStatus.SLOW -> "SLOW"
+                        IptvHealthStatus.OFFLINE -> "OFFLINE"
+                        else -> if (channel.isVod) "VOD" else "LIVE"
+                    }
+                    val rowStatusColor = when (indexed.health?.status) {
+                        IptvHealthStatus.ONLINE -> Color(0xFF66BB6A)
+                        IptvHealthStatus.SLOW -> Color(0xFFFFCA28)
+                        IptvHealthStatus.OFFLINE -> Color(0xFFEF5350)
+                        else -> if (channel.isVod) cs.tertiary else cs.onSurfaceVariant
+                    }
+                    Text(rowStatus, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = rowStatusColor)
                     if (showBadge && indexed.qualityBadge != null) {
-                        Surface(shape = RoundedCornerShape(5.dp), color = cs.secondaryContainer) {
-                            Text(indexed.qualityBadge, style = MaterialTheme.typography.labelSmall, color = cs.onSecondaryContainer, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
+                        val bg = if (indexed.isLowBitrate) cs.errorContainer else if (indexed.isQualityVerified) cs.secondaryContainer else cs.surfaceContainerHighest
+                        val fg = if (indexed.isLowBitrate) cs.onErrorContainer else if (indexed.isQualityVerified) cs.onSecondaryContainer else cs.onSurfaceVariant
+                        Surface(shape = RoundedCornerShape(5.dp), color = bg) {
+                            Text(indexed.qualityBadge, style = MaterialTheme.typography.labelSmall, color = fg, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
                         }
                     }
                     if (subtitle.isNotEmpty()) Text("· $subtitle", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)

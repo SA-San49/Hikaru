@@ -52,10 +52,12 @@ data class IptvFilterSettings(
     val minQuality: IptvQualityFilter = IptvQualityFilter.ALL,
     val hideUndefinedGroups: Boolean = false,
     val hideWithoutLogos: Boolean = false,
+    val hideOfflineChannels: Boolean = false,
     val deduplicateByName: Boolean = false,
     val showResolutionBadges: Boolean = true,
     val sortOrder: IptvSortOrder = IptvSortOrder.SMART,
     val viewMode: IptvViewMode = IptvViewMode.LIST,
+    val gridColumns: Int = 0,
     val latencyProfile: IptvLatencyProfile = IptvLatencyProfile.BALANCED,
     val autoReconnect: Boolean = true,
     val liveCatchUp: Boolean = true,
@@ -76,6 +78,7 @@ data class IptvFilterSettings(
         if (minQuality != IptvQualityFilter.ALL) count++
         if (hideUndefinedGroups) count++
         if (hideWithoutLogos) count++
+        if (hideOfflineChannels) count++
         if (deduplicateByName) count++
         return count
     }
@@ -89,6 +92,7 @@ data class IptvFilterSettings(
         minQuality = IptvQualityFilter.ALL,
         hideUndefinedGroups = false,
         hideWithoutLogos = false,
+        hideOfflineChannels = false,
         deduplicateByName = false,
         sortOrder = IptvSortOrder.SMART,
     )
@@ -156,7 +160,28 @@ object IptvChannelMeta {
         height >= 1080 -> "1080p"
         height >= 720 -> "720p"
         height >= 480 -> "SD"
+        height in 1..479 -> "${height}p"
         else -> null
+    }
+
+    fun isLowBitrateForHeight(height: Int, bitrateKbps: Int): Boolean {
+        if (bitrateKbps <= 0) return false
+        return when {
+            height >= 2160 -> bitrateKbps < 8000
+            height >= 1440 -> bitrateKbps < 5000
+            height >= 1080 -> bitrateKbps < 3200
+            height >= 720 -> bitrateKbps < 1500
+            else -> false
+        }
+    }
+
+    fun formatAccurateQualityBadge(height: Int, isVerified: Boolean, bitrateKbps: Int = 0): String? {
+        val base = formatQualityBadge(height) ?: return null
+        return when {
+            !isVerified -> "~$base"
+            isLowBitrateForHeight(height, bitrateKbps) -> "$base · Low"
+            else -> base
+        }
     }
 
     fun cleanDisplayName(raw: String): String =

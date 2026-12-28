@@ -171,4 +171,32 @@ class IptvParserTest {
             assertTrue(profile.timeoutSecs >= 10)
         }
     }
+
+    @Test
+    fun healthManifestMetricsQualityBadgesAndGridColumnsWork() {
+        val master = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480
+            low.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=2998050,RESOLUTION=1920x1080
+            high.m3u8
+        """.trimIndent()
+        val metrics = IptvHealthChecker.parseHlsManifestMetrics(master)
+        assertTrue(metrics.hasPlayableEntry)
+        assertEquals(1080, metrics.maxHeight)
+        assertEquals(2998, metrics.maxBitrateKbps)
+        assertFalse(IptvHealthChecker.parseHlsManifestMetrics("#EXTM3U\n#EXT-X-ERROR").hasPlayableEntry)
+
+        assertEquals("~1080p", IptvChannelMeta.formatAccurateQualityBadge(1080, isVerified = false))
+        assertEquals("1080p · Low", IptvChannelMeta.formatAccurateQualityBadge(1080, isVerified = true, bitrateKbps = 2998))
+        assertEquals("1080p", IptvChannelMeta.formatAccurateQualityBadge(1080, isVerified = true, bitrateKbps = 5500))
+        assertTrue(IptvChannelMeta.isLowBitrateForHeight(2160, 4500))
+        assertFalse(IptvChannelMeta.isLowBitrateForHeight(720, 2200))
+
+        val s = IptvFilterSettings(hideOfflineChannels = true, gridColumns = 4)
+        assertEquals(1, s.activeFilterCount())
+        val reset = s.resetFiltersOnly()
+        assertFalse(reset.hideOfflineChannels)
+        assertEquals(4, reset.gridColumns)
+    }
 }

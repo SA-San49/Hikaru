@@ -79,3 +79,25 @@ object IptvPresets {
         IptvQuickAddPreset("IPTV-Org Animation", "https://iptv-org.github.io/iptv/categories/animation.m3u", "Animation & anime channels"),
     )
 }
+
+@Serializable
+enum class IptvHealthStatus { UNKNOWN, ONLINE, SLOW, OFFLINE }
+
+@Serializable
+data class IptvChannelHealth(
+    val status: IptvHealthStatus = IptvHealthStatus.UNKNOWN,
+    val latencyMs: Int = 0,
+    val checkedAtMs: Long = 0L,
+    val measuredHeight: Int = 0,
+    val measuredBitrateKbps: Int = 0,
+    val isPlaybackVerified: Boolean = false,
+    val httpCode: Int = 0,
+)
+
+data class IptvScanProgress(
+    val isScanning: Boolean = false,
+    val scanned: Int = 0,
+    val total: Int = 0,
+    val onlineCount: Int = 0,
+    val offlineCount: Int = 0,
+)

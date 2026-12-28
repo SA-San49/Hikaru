@@ -210,6 +210,7 @@ class PlayerActivity : BaseActivity() {
         private const val EXTRA_DIRECT_AUTO_RECONNECT = "directIptvReconnect"
         private const val EXTRA_DIRECT_LIVE_CATCHUP = "directIptvCatchUp"
         private const val EXTRA_DIRECT_HWDEC = "directIptvHwDec"
+        private const val EXTRA_DIRECT_CHANNEL_ID = "directIptvChannelId"
         private const val TG_DEMUXER_MAX_BYTES = 20 * 1024 * 1024
         private const val TG_DEMUXER_BACK_BYTES = 6 * 1024 * 1024
         private const val TG_EXT_DEMUXER_MAX_BYTES = 24 * 1024 * 1024
@@ -254,6 +255,7 @@ class PlayerActivity : BaseActivity() {
             iptvAutoReconnect: Boolean = true,
             iptvLiveCatchUp: Boolean = true,
             iptvPreferHwDec: Boolean = true,
+            iptvChannelId: String? = null,
         ): Intent {
             return Intent(context, PlayerActivity::class.java).apply {
                 putExtra(EXTRA_DIRECT_URL, videoUrl)
@@ -267,6 +269,7 @@ class PlayerActivity : BaseActivity() {
                 putExtra(EXTRA_DIRECT_AUTO_RECONNECT, iptvAutoReconnect)
                 putExtra(EXTRA_DIRECT_LIVE_CATCHUP, iptvLiveCatchUp)
                 putExtra(EXTRA_DIRECT_HWDEC, iptvPreferHwDec)
+                iptvChannelId?.let { putExtra(EXTRA_DIRECT_CHANNEL_ID, it) }
                 if (headers.isNotEmpty()) {
                     putStringArrayListExtra(
                         EXTRA_DIRECT_HEADERS,
@@ -284,6 +287,8 @@ class PlayerActivity : BaseActivity() {
     private var iptvAutoReconnect: Boolean = true
     private var iptvLiveCatchUp: Boolean = true
     private var iptvPreferHwDec: Boolean = true
+    private var iptvChannelId: String? = null
+    private var iptvMetricsJob: Job? = null
     private var iptvCatchUpJob: Job? = null
     @Volatile private var iptvCatchingUp: Boolean = false
     @Volatile private var iptvBaseSpeed: Double = 1.0
@@ -309,6 +314,7 @@ class PlayerActivity : BaseActivity() {
         iptvAutoReconnect = intent.getBooleanExtra(EXTRA_DIRECT_AUTO_RECONNECT, true)
         iptvLiveCatchUp = intent.getBooleanExtra(EXTRA_DIRECT_LIVE_CATCHUP, true)
         iptvPreferHwDec = intent.getBooleanExtra(EXTRA_DIRECT_HWDEC, true)
+        iptvChannelId = intent.getStringExtra(EXTRA_DIRECT_CHANNEL_ID)
         val headerLines = intent.getStringArrayListExtra(EXTRA_DIRECT_HEADERS).orEmpty()
         val headersBuilder = Headers.Builder()
         headerLines.forEach { line ->
@@ -1696,10 +1702,11 @@ class PlayerActivity : BaseActivity() {
         val rwMicros = p.timeoutSecs * 1_000_000L
         // Never set reconnect_at_eof=1 on HTTP/HLS streams: FFmpeg treats normal
         // playlist/segment EOF as a dropped socket and loops forever trying to reconnect.
-        val demuxerFlags = if (p == IptvLatencyProfile.ULTRA_FAST && !isHls) {
-            "fflags=+nobuffer+discardcorrupt+genpts"
-        } else {
-            "fflags=+discardcorrupt+genpts"
+        val demuxerFlags = when {
+            // Leave HLS fflags clean: +discardcorrupt drops H.264 packets and causes macroblocking.
+            isHls -> ""
+            p == IptvLatencyProfile.ULTRA_FAST -> "fflags=+nobuffer+genpts"
+            else -> "fflags=+genpts"
         }
         val streamLavfOpts = when {
             !isHttp -> ""
@@ -1719,11 +1726,7 @@ class PlayerActivity : BaseActivity() {
             add("demuxer-max-back-bytes" to "${p.backBytes}")
             add("demuxer-lavf-probesize" to "${p.probeSize}")
             add("demuxer-lavf-analyzeduration" to p.analyzeSecs)
-            add("hls-bitrate" to when (p) {
-                IptvLatencyProfile.ULTRA_FAST -> "min"
-                IptvLatencyProfile.BALANCED -> "no"
-                IptvLatencyProfile.STABLE -> "max"
-            })
+            add("hls-bitrate" to if (p == IptvLatencyProfile.ULTRA_FAST) "min" else "max")
             add("framedrop" to "vo")
             add("cookies" to "no")
             add("keep-open" to "no")
@@ -1778,6 +1781,7 @@ class PlayerActivity : BaseActivity() {
     private fun stopIptvWatchdog() {
         iptvWatchdogJob?.cancel(); iptvWatchdogJob = null
         iptvStableJob?.cancel(); iptvStableJob = null
+        iptvMetricsJob?.cancel(); iptvMetricsJob = null
     }
 
     private fun restoreNonLiveMpvOptions() {
@@ -2010,6 +2014,31 @@ class PlayerActivity : BaseActivity() {
                 delay(10_000L)
                 if (!player.isExiting && viewModel.currentVideo.value == loadedVideo && ((MPVLib.getPropertyInt("width") ?: 0) > 0 || (player.timePos ?: 0) > 0)) {
                     iptvReconnectAttempts = 0
+                }
+            }
+        }
+        val chId = iptvChannelId
+        if (viewModel.isIptvMode() && !chId.isNullOrBlank() && loadedVideo != null) {
+            iptvMetricsJob = lifecycleScope.launchIO {
+                var h = 0
+                repeat(6) {
+                    delay(1_500L)
+                    if (player.isExiting || viewModel.currentVideo.value != loadedVideo) return@launchIO
+                    h = (MPVLib.getPropertyInt("video-params/h") ?: MPVLib.getPropertyInt("height") ?: 0)
+                    if (h > 0) {
+                        val bps = runCatching { MPVLib.getPropertyDouble("video-bitrate") }.getOrNull()
+                            ?: runCatching { MPVLib.getPropertyDouble("current-tracks/video/demux-bitrate") }.getOrNull()
+                            ?: 0.0
+                        val hlsBps = runCatching { MPVLib.getPropertyDouble("current-tracks/video/hls-bitrate") }.getOrNull() ?: 0.0
+                        val effectiveKbps = ((if (bps > 0.0) bps else hlsBps) / 1000.0).toInt()
+                        if (effectiveKbps > 0 || it >= 2) {
+                            runCatching {
+                                Injekt.get<eu.kanade.tachiyomi.data.iptv.IptvRepository>()
+                                    .recordPlaybackMetrics(chId, h, effectiveKbps)
+                            }
+                            return@launchIO
+                        }
+                    }
                 }
             }
         }

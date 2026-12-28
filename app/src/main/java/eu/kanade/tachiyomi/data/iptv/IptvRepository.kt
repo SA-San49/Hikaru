@@ -5,6 +5,9 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.await
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -45,6 +49,10 @@ class IptvRepository(
     private val storageDir = File(context.filesDir, "iptv")
     private val stateFile = File(storageDir, "iptv_state.json")
     private val prefsFile = File(storageDir, "iptv_prefs.json")
+    private val healthFile = File(storageDir, "iptv_health.json")
+    private val healthMutex = Mutex()
+    private val healthScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scanJob: Job? = null
     private val geoMutex = Mutex()
     @Volatile private var lastGeoFailureMs: Long = 0L
     private val stateMutex = Mutex()
@@ -100,6 +108,11 @@ class IptvRepository(
     val geoInfo: StateFlow<IpGeoCache?> = _geoInfo.asStateFlow()
     private val _isDetectingLocation = MutableStateFlow(false)
     val isDetectingLocation: StateFlow<Boolean> = _isDetectingLocation.asStateFlow()
+    private val _healthMap = MutableStateFlow<Map<String, IptvChannelHealth>>(emptyMap())
+    val healthMap: StateFlow<Map<String, IptvChannelHealth>> = _healthMap.asStateFlow()
+    private val _scanProgress = MutableStateFlow(IptvScanProgress())
+    val scanProgress: StateFlow<IptvScanProgress> = _scanProgress.asStateFlow()
+    private val healthChecker: IptvHealthChecker by lazy { IptvHealthChecker(iptvClient) }
 
     @Volatile
     private var loaded = false
@@ -118,6 +131,7 @@ class IptvRepository(
                 val prefs = readPrefsLocked()
                 _settings.value = prefs.settings
                 _geoInfo.value = prefs.geoCache
+                _healthMap.value = readHealthLocked()
                 userState.repos.forEach { repoGenerations[it.id] = 1L }
                 loaded = true
             }
@@ -229,6 +243,11 @@ class IptvRepository(
             val nextRepos = _repos.value.filterNot { it.id == repoId }
             val nextFavorites = _favoriteIds.value - removedIds
             val nextRecents = _recentIds.value.filterNot { it in removedIds }
+            if (removedIds.isNotEmpty()) {
+                val cleaned = _healthMap.value - removedIds
+                _healthMap.value = cleaned
+                healthScope.launch { persistHealthSnapshot(cleaned) }
+            }
             // Persist state BEFORE deleting cache so a failed save never leaves an empty restored repo.
             persistStateSnapshot(nextRepos, nextFavorites, nextRecents)
             _repos.value = nextRepos
@@ -280,6 +299,90 @@ class IptvRepository(
     }
 
     suspend fun resetFilters() = updateSettings { it.resetFiltersOnly() }
+
+    /**
+     * Launches a non-blocking, prioritized two-stage health & HLS resolution scan.
+     * Priority channels (favorites, recents, active category/repo) run first so users see
+     * working vs dead indicators within seconds even on 25,000+ channel playlists.
+     */
+    fun startHealthScan(orderedChannels: List<IptvChannel>, force: Boolean = false) {
+        if (orderedChannels.isEmpty()) return
+        if (!force && scanJob?.isActive == true) return
+        scanJob?.cancel()
+        scanJob = healthScope.launch {
+            ensureLoaded()
+            val snapshot = _healthMap.value
+            val merged = HashMap(snapshot)
+            var dirtyBatches = 0
+            try {
+                healthChecker.scanBatch(orderedChannels, snapshot, force) { updates, progress ->
+                    if (updates.isNotEmpty()) {
+                        merged.putAll(updates)
+                        _healthMap.value = HashMap(merged)
+                        dirtyBatches++
+                    }
+                    _scanProgress.value = progress
+                    if (dirtyBatches >= 4 || (!progress.isScanning && dirtyBatches > 0)) {
+                        dirtyBatches = 0
+                        val toPersist = HashMap(merged)
+                        healthScope.launch { persistHealthSnapshot(toPersist) }
+                    }
+                }
+            } catch (e: CancellationException) {
+                _scanProgress.value = _scanProgress.value.copy(isScanning = false)
+                throw e
+            } finally {
+                if (dirtyBatches > 0) persistHealthSnapshot(HashMap(merged))
+            }
+        }
+    }
+
+    fun cancelHealthScan() {
+        scanJob?.cancel()
+        scanJob = null
+        _scanProgress.value = _scanProgress.value.copy(isScanning = false)
+    }
+
+    /**
+     * Stores actual decoded resolution and video bitrate measured by MPV during live playback.
+     * Playback measurements override name-based tags and unverified manifest hints.
+     */
+    suspend fun recordPlaybackMetrics(channelId: String, height: Int, bitrateKbps: Int) {
+        if (channelId.isBlank() || height <= 0) return
+        ensureLoaded()
+        healthMutex.withLock {
+            val current = _healthMap.value
+            val prev = current[channelId]
+            val updated = IptvChannelHealth(
+                status = if (prev?.status == IptvHealthStatus.SLOW) IptvHealthStatus.SLOW else IptvHealthStatus.ONLINE,
+                latencyMs = prev?.latencyMs ?: 0,
+                checkedAtMs = System.currentTimeMillis(),
+                measuredHeight = height,
+                measuredBitrateKbps = bitrateKbps.coerceAtLeast(0),
+                isPlaybackVerified = true,
+                httpCode = prev?.httpCode ?: 200,
+            )
+            val next = HashMap(current).apply { put(channelId, updated) }
+            _healthMap.value = next
+            persistHealthSnapshot(next)
+        }
+    }
+
+    private fun readHealthLocked(): Map<String, IptvChannelHealth> {
+        if (!healthFile.exists()) return emptyMap()
+        return runCatching {
+            json.decodeFromString<Map<String, IptvChannelHealth>>(healthFile.readText(Charsets.UTF_8))
+        }.getOrElse { emptyMap() }
+    }
+
+    private suspend fun persistHealthSnapshot(snapshot: Map<String, IptvChannelHealth>) {
+        healthMutex.withLock {
+            runCatching {
+                val payload = json.encodeToString(snapshot)
+                withContext(NonCancellable + Dispatchers.IO) { writeAtomic(healthFile, payload) }
+            }.onFailure { e -> logcat(LogPriority.WARN, e) { "Could not save IPTV health cache" } }
+        }
+    }
 
     /**
      * Fetches approximate country code only via HTTPS using the isolated cookie-free client.

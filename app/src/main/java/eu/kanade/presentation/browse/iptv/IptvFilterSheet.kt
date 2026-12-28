@@ -225,6 +225,16 @@ fun IptvFilterSheet(
                                     }
                                 }
                             }
+                            AnimatedVisibility(visible = settings.viewMode == IptvViewMode.GRID) {
+                                Column(modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    LabeledSegmentedOption(
+                                        "Channels per row",
+                                        listOf(0, 2, 3, 4, 5, 6),
+                                        settings.gridColumns.takeIf { it in 2..6 } ?: 0,
+                                        { if (it == 0) "Auto" else "$it" },
+                                    ) { cols -> onUpdate { it.copy(gridColumns = cols) } }
+                                }
+                            }
                         }
                         SettingsGroupCard("Sort order") {
                             IptvSortOrder.entries.forEachIndexed { idx, order ->
@@ -236,6 +246,8 @@ fun IptvFilterSheet(
                             SheetSwitchItem("Hide uncategorized groups", "Filter out Undefined and General noise", settings.hideUndefinedGroups) { v -> onUpdate { it.copy(hideUndefinedGroups = v) } }
                             CardDivider()
                             SheetSwitchItem("Only channels with logos", "Hide entries missing artwork", settings.hideWithoutLogos) { v -> onUpdate { it.copy(hideWithoutLogos = v) } }
+                            CardDivider()
+                            SheetSwitchItem("Hide offline channels", "Hide channels that failed health scan", settings.hideOfflineChannels) { v -> onUpdate { it.copy(hideOfflineChannels = v) } }
                             CardDivider()
                             SheetSwitchItem("Deduplicate mirrors", "Keep highest quality stream per name", settings.deduplicateByName) { v -> onUpdate { it.copy(deduplicateByName = v) } }
                             CardDivider()
