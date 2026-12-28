@@ -58,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -89,7 +90,9 @@ import eu.kanade.tachiyomi.ui.player.PlayerActivity
 import eu.kanade.tachiyomi.util.system.copyToClipboard
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.components.material.padding
 import uy.kohesive.injekt.Injekt
@@ -213,9 +216,13 @@ fun IptvBrowseContent(
         }
     }
 
-    val filteredWithoutGroup = remember(scopedIndexed, scopeFilter, settings, effectiveCountry, searchQuery) {
-        val query = searchQuery?.trim().orEmpty()
-        var list = scopedIndexed.filter { ic ->
+    val filteredWithoutGroup by produceState(
+        if (settings.activeFilterCount() == 0 && searchQuery.isNullOrBlank()) scopedIndexed else emptyList(),
+        scopedIndexed, scopeFilter, settings, effectiveCountry, searchQuery,
+    ) {
+        value = withContext(Dispatchers.Default) {
+            val query = searchQuery?.trim().orEmpty()
+            var list = scopedIndexed.filter { ic ->
             val ch = ic.channel
             if (settings.streamType == IptvStreamTypeFilter.LIVE_ONLY && ch.isVod) return@filter false
             if (settings.streamType == IptvStreamTypeFilter.VOD_ONLY && !ch.isVod) return@filter false
@@ -255,6 +262,7 @@ fun IptvBrowseContent(
                 IptvSortOrder.QUALITY -> list.sortedWith(compareByDescending<IndexedChannel> { it.qualityHeight }.thenBy { it.displayName.lowercase(Locale.US) })
                 IptvSortOrder.COUNTRY -> list.sortedWith(compareBy<IndexedChannel> { it.countryCode ?: "ZZ" }.thenBy { it.displayName.lowercase(Locale.US) })
             }
+        }
         }
     }
 

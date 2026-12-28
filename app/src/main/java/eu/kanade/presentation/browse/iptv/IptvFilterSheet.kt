@@ -185,7 +185,7 @@ fun IptvFilterSheet(
                         }
 
                         SettingsGroupCard("Languages") {
-                            SheetSwitchItem("Only show preferred", if (settings.strictLanguageFilter) "Hiding other languages" else "Boosting preferred languages to the top", settings.strictLanguageFilter, Icons.Outlined.Language) { v ->
+                            SheetSwitchItem("Only show preferred", if (settings.strictLanguageFilter) "Hiding other languages" else "Boosting preferred languages in Recommended sort", settings.strictLanguageFilter, Icons.Outlined.Language) { v ->
                                 onUpdate { it.copy(strictLanguageFilter = v) }
                             }
                             CardDivider()

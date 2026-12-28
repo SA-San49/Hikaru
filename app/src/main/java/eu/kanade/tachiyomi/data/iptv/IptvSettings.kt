@@ -132,14 +132,20 @@ object IptvChannelMeta {
     )
     val popularLanguages = listOf("eng", "hin", "ara", "jpn", "spa", "fra", "deu", "por", "tur", "kor", "ben", "tam", "tel", "urd")
 
+    private val Q_4K = Regex("""\b(2160p|4k|uhd)\b""")
+    private val Q_2K = Regex("""\b(1440p|2k)\b""")
+    private val Q_FHD = Regex("""\b(1080p|1080i|fhd)\b""")
+    private val Q_HD = Regex("""\b(720p|hd)\b""")
+    private val Q_SD = Regex("""\b(576p|480p|sd)\b""")
+
     fun extractQualityHeight(name: String): Int {
         val lower = name.lowercase(Locale.US)
         return when {
-            lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") -> 2160
-            lower.contains("1440p") || lower.contains("2k") -> 1440
-            lower.contains("1080p") || lower.contains("1080i") || lower.contains("fhd") -> 1080
-            lower.contains("720p") || Regex("""\bhd\b""").containsMatchIn(lower) -> 720
-            lower.contains("576p") || lower.contains("480p") || Regex("""\bsd\b""").containsMatchIn(lower) -> 480
+            Q_4K.containsMatchIn(lower) -> 2160
+            Q_2K.containsMatchIn(lower) -> 1440
+            Q_FHD.containsMatchIn(lower) -> 1080
+            Q_HD.containsMatchIn(lower) -> 720
+            Q_SD.containsMatchIn(lower) -> 480
             else -> 0
         }
     }

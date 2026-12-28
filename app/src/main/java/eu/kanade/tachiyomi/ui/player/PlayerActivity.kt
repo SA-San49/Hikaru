@@ -286,9 +286,12 @@ class PlayerActivity : BaseActivity() {
     private var iptvPreferHwDec: Boolean = true
     private var iptvCatchUpJob: Job? = null
     @Volatile private var iptvCatchingUp: Boolean = false
+    @Volatile private var iptvBaseSpeed: Double = 1.0
+    private var iptvSavedMpvProps: Map<String, String>? = null
     private var iptvLivePropsApplied: Boolean = false
     private var iptvReconnectAttempts: Int = 0
     private var iptvWatchdogJob: Job? = null
+    private var iptvStableJob: Job? = null
     // <-- AM (CONNECTIONS)
 
 
@@ -889,12 +892,15 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onResume() {
+        val wasExiting = player.isExiting
+        player.isExiting = false
         if (player.initialized && player.paused == false) {
             val activeVideo = viewModel.currentVideo.value
             if (activeVideo != null && isTelegramVideo(activeVideo)) {
                 applyTelegramStreamingOptions(activeVideo)
             } else if (activeVideo != null && viewModel.isLiveStreamMode()) {
                 applyIptvLiveOptions(activeVideo)
+                if (viewModel.isLoadingEpisode.value || viewModel.isLoading.value) startIptvWatchdog(activeVideo)
             } else {
                 player.restoreCache()
             }
@@ -907,13 +913,8 @@ class PlayerActivity : BaseActivity() {
 
         updateDiscordRPC(exitingPlayer = false)
 
-        if (!player.isExiting) {
-            super.onResume()
-            return
-        }
-
-        player.isExiting = false
         super.onResume()
+        if (!wasExiting) return
 
         viewModel.currentVolume.update {
             audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).also {
@@ -1014,6 +1015,11 @@ class PlayerActivity : BaseActivity() {
                     }
                 } else if (!value && player.paused == false) {
                     viewModel.unpause()
+                    if (viewModel.isLiveStreamMode()) {
+                        if (iptvLiveCatchUp && iptvCatchUpJob?.isActive != true) startIptvCatchUp()
+                        val active = viewModel.currentVideo.value
+                        if (active != null && (viewModel.isLoadingEpisode.value || viewModel.isLoading.value)) startIptvWatchdog(active)
+                    }
                     runOnUiThread {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         if (isPipSupportedAndEnabled) {
@@ -1080,7 +1086,7 @@ class PlayerActivity : BaseActivity() {
     internal fun onObserverEvent(property: String, value: Double) {
         if (player.isExiting || !player.initialized) return
         when (property) {
-            "speed" -> viewModel.playbackSpeed.update { value.toFloat() }
+            "speed" -> if (!iptvCatchingUp) viewModel.playbackSpeed.update { value.toFloat() }
             "video-zoom" -> viewModel.videoZoom.update { value.toFloat() }
             "video-pan-x" -> viewModel.videoPanX.update { value.toFloat() }
             "video-pan-y" -> viewModel.videoPanY.update { value.toFloat() }
@@ -1727,6 +1733,9 @@ class PlayerActivity : BaseActivity() {
             add("demuxer-lavf-o" to demuxerFlags)
             add("stream-lavf-o" to streamLavfOpts)
         }
+        if (iptvSavedMpvProps == null) {
+            iptvSavedMpvProps = props.associate { (k, _) -> k to runCatching { MPVLib.getPropertyString(k) }.getOrNull().orEmpty() }
+        }
         props.forEach { (key, value) ->
             runCatching { MPVLib.setPropertyString(key, value) }
                 .onFailure { logcat(LogPriority.WARN, it) { "MPV live property $key=$value failed" } }
@@ -1748,14 +1757,14 @@ class PlayerActivity : BaseActivity() {
                 if (iptvAutoReconnect && iptvReconnectAttempts < 1) {
                     iptvReconnectAttempts++
                     withUIContext {
-                        if (!player.isExiting) {
+                        if (!player.isExiting && viewModel.currentVideo.value == video) {
                             showToast("Stream slow to respond, retrying...")
                             setVideo(video, 0L)
                         }
                     }
                 } else {
                     withUIContext {
-                        if (!player.isExiting) {
+                        if (!player.isExiting && viewModel.currentVideo.value == video) {
                             viewModel.updateIsLoadingEpisode(false)
                             viewModel.isLoading.update { false }
                             showToast("Channel timed out or may be offline / geo-blocked")
@@ -1767,28 +1776,27 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun stopIptvWatchdog() {
-        iptvWatchdogJob?.cancel()
-        iptvWatchdogJob = null
+        iptvWatchdogJob?.cancel(); iptvWatchdogJob = null
+        iptvStableJob?.cancel(); iptvStableJob = null
     }
 
     private fun restoreNonLiveMpvOptions() {
         if (!iptvLivePropsApplied) return
         iptvLivePropsApplied = false
+        val saved = iptvSavedMpvProps
+        iptvSavedMpvProps = null
         val hw = if (decoderPreferences.tryHWDecoding().get()) "mediacodec-copy,mediacodec" else "no"
-        listOf(
-            "cookies" to "yes",
-            "keep-open" to "yes",
-            "force-seekable" to "auto",
-            "cache-pause-initial" to "no",
-            "cache-pause-wait" to "1",
-            "demuxer-lavf-probesize" to "0",
-            "demuxer-lavf-analyzeduration" to "0",
-            "demuxer-lavf-o" to "",
-            "stream-lavf-o" to "",
-            "network-timeout" to "60",
-            "hls-bitrate" to "max",
-            "hwdec" to hw,
-        ).forEach { (k, v) -> runCatching { MPVLib.setPropertyString(k, v) } }
+        val defaults = mapOf(
+            "cache" to "yes", "cache-pause" to "yes", "cache-pause-initial" to "no", "cache-pause-wait" to "1",
+            "cache-secs" to "60", "demuxer-readahead-secs" to "60", "framedrop" to "no", "cookies" to "yes",
+            "keep-open" to "yes", "force-seekable" to "auto", "demuxer-lavf-probesize" to "0",
+            "demuxer-lavf-analyzeduration" to "0", "demuxer-lavf-o" to "", "stream-lavf-o" to "",
+            "network-timeout" to "60", "hls-bitrate" to "max", "hwdec" to hw,
+        )
+        defaults.forEach { (k, fallback) ->
+            val v = saved?.get(k)?.takeIf { it.isNotEmpty() } ?: fallback
+            runCatching { MPVLib.setPropertyString(k, v) }
+        }
         player.restoreCache()
     }
 
@@ -1803,28 +1811,28 @@ class PlayerActivity : BaseActivity() {
                     if (player.paused == true || player.isExiting) continue
                     val cachedSecs = runCatching { MPVLib.getPropertyDouble("demuxer-cache-duration") }.getOrNull() ?: 0.0
                     if (!iptvCatchingUp && cachedSecs > lagLimit) {
+                        iptvBaseSpeed = viewModel.playbackSpeed.value.toDouble().coerceAtLeast(0.25)
                         iptvCatchingUp = true
-                        runCatching { MPVLib.setPropertyDouble("speed", 1.05) }
+                        runCatching { MPVLib.setPropertyDouble("speed", (iptvBaseSpeed * 1.05).coerceAtMost(4.0)) }
                     } else if (iptvCatchingUp && cachedSecs <= resumeLimit) {
                         iptvCatchingUp = false
-                        runCatching { MPVLib.setPropertyDouble("speed", 1.0) }
+                        runCatching { MPVLib.setPropertyDouble("speed", iptvBaseSpeed) }
                     }
                 }
             } finally {
                 if (iptvCatchingUp && !player.isExiting) {
                     iptvCatchingUp = false
-                    runCatching { MPVLib.setPropertyDouble("speed", 1.0) }
+                    runCatching { MPVLib.setPropertyDouble("speed", iptvBaseSpeed) }
                 }
             }
         }
     }
 
     private fun stopIptvCatchUp() {
-        iptvCatchUpJob?.cancel()
-        iptvCatchUpJob = null
+        iptvCatchUpJob?.cancel(); iptvCatchUpJob = null
         if (iptvCatchingUp && !player.isExiting) {
             iptvCatchingUp = false
-            runCatching { MPVLib.setPropertyDouble("speed", 1.0) }
+            runCatching { MPVLib.setPropertyDouble("speed", iptvBaseSpeed) }
         }
     }
 
@@ -1996,7 +2004,15 @@ class PlayerActivity : BaseActivity() {
         ensureRealVideoTrackSelected()
         setupTracks()
         stopIptvWatchdog()
-        iptvReconnectAttempts = 0
+        val loadedVideo = viewModel.currentVideo.value
+        if (viewModel.isLiveStreamMode() && loadedVideo != null) {
+            iptvStableJob = lifecycleScope.launchIO {
+                delay(10_000L)
+                if (!player.isExiting && viewModel.currentVideo.value == loadedVideo && ((MPVLib.getPropertyInt("width") ?: 0) > 0 || (player.timePos ?: 0) > 0)) {
+                    iptvReconnectAttempts = 0
+                }
+            }
+        }
         viewModel.isLoading.update { viewModel.pausedForCache.value }
         val activeVideoUrl = viewModel.currentVideo.value?.videoUrl.orEmpty()
         val isTelegramStream = !viewModel.isIptvMode() && (viewModel.isDirectVideoMode() ||
