@@ -359,32 +359,14 @@ fun IptvBrowseContent(
                                 title = "Filters & Settings",
                                 onClick = { showFilterSheet = true },
                                 iconContent = {
-                                    BadgedBox(
-                                        badge = {
-                                            if (activeFilterCount > 0) {
-                                                Badge(
-                                                    containerColor = MaterialTheme.colorScheme.primary,
-                                                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                                                ) { Text("$activeFilterCount") }
-                                            }
-                                        },
-                                    ) {
-                                        Icon(Icons.Outlined.Tune, contentDescription = "Filters & Settings")
+                                    BadgedBox(badge = { if (activeFilterCount > 0) Badge(containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) { Text("$activeFilterCount") } }) {
+                                        Icon(Icons.Outlined.Tune, "Filters & Settings")
                                     }
                                 },
                             ),
-                            AppBar.OverflowAction(
-                                title = "Refresh playlists",
-                                onClick = { scope.launch { repository.refreshAll() } },
-                            ),
-                            AppBar.OverflowAction(
-                                title = "Manage IPTV sources",
-                                onClick = onManageRepos,
-                            ),
-                            AppBar.OverflowAction(
-                                title = "Switch to Extensions",
-                                onClick = onSwitchToRegular,
-                            ),
+                            AppBar.OverflowAction("Refresh playlists") { scope.launch { repository.refreshAll() } },
+                            AppBar.OverflowAction("Manage IPTV sources", onManageRepos),
+                            AppBar.OverflowAction("Switch to Extensions", onSwitchToRegular),
                         ),
                     )
                 },
@@ -415,101 +397,38 @@ fun IptvBrowseContent(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                TonalSegmentedBar(
+                    options = IptvScopeFilter.entries,
+                    selected = scopeFilter,
+                    labelFor = { it.label },
+                    onSelect = { scopeFilterName = it.name },
                     modifier = Modifier.weight(1f),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        IptvScopeFilter.entries.forEach { item ->
-                            val selected = scopeFilter == item
-                            Surface(
-                                shape = RoundedCornerShape(9.dp),
-                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .clickable { scopeFilterName = item.name },
-                            ) {
-                                Text(
-                                    text = item.label,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp),
-                                )
-                            }
-                        }
-                    }
-                }
+                )
 
                 if (visibleRepos.size > 1) {
+                    val cs = MaterialTheme.colorScheme
                     val activeRepoName = visibleRepos.firstOrNull { it.id == selectedRepoId }?.name ?: "All sources"
+                    val isScoped = selectedRepoId != null
                     Box {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (selectedRepoId != null) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { showRepoMenu = true },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Text(
-                                    text = activeRepoName,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (selectedRepoId != null) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 104.dp),
-                                )
-                                Icon(
-                                    imageVector = Icons.Outlined.KeyboardArrowDown,
-                                    contentDescription = "Choose source",
-                                    tint = if (selectedRepoId != null) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                        Surface(shape = RoundedCornerShape(12.dp), color = if (isScoped) cs.secondaryContainer else cs.surfaceContainerHigh, modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { showRepoMenu = true }) {
+                            Row(modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(activeRepoName, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = if (isScoped) cs.onSecondaryContainer else cs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 104.dp))
+                                Icon(Icons.Outlined.KeyboardArrowDown, "Choose source", tint = if (isScoped) cs.onSecondaryContainer else cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
                             }
                         }
                         DropdownMenu(expanded = showRepoMenu, onDismissRequest = { showRepoMenu = false }) {
-                            DropdownMenuItem(
-                                text = {
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("All sources", fontWeight = if (selectedRepoId == null) FontWeight.SemiBold else FontWeight.Normal)
-                                        Spacer(modifier = Modifier.width(12.dp))
-                                        Text(formatCompactCount(indexedAll.size), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                },
-                                onClick = { selectedRepoId = null; showRepoMenu = false },
-                            )
-                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                            visibleRepos.forEach { repo ->
-                                val count = repoCounts[repo.id] ?: 0
+                            val entries = listOf(Triple<String?, String, Int>(null, "All sources", indexedAll.size)) + visibleRepos.map { Triple(it.id, it.name, repoCounts[it.id] ?: 0) }
+                            entries.forEachIndexed { idx, (id, name, count) ->
+                                if (idx == 1) HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = cs.outlineVariant.copy(alpha = 0.4f))
                                 DropdownMenuItem(
                                     text = {
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text(
-                                                text = repo.name,
-                                                fontWeight = if (selectedRepoId == repo.id) FontWeight.SemiBold else FontWeight.Normal,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                            )
-                                            Spacer(modifier = Modifier.width(12.dp))
-                                            Text(formatCompactCount(count), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(name, fontWeight = if (selectedRepoId == id) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                            Spacer(Modifier.width(12.dp))
+                                            Text(formatCompactCount(count), color = cs.onSurfaceVariant)
                                         }
                                     },
-                                    onClick = { selectedRepoId = repo.id; showRepoMenu = false },
+                                    onClick = { selectedRepoId = id; showRepoMenu = false },
                                 )
                             }
                         }
@@ -517,46 +436,16 @@ fun IptvBrowseContent(
                 }
             }
 
-            // Secondary row: soft borderless category strip (only when playlist has multiple categories).
             if (groups.size > 2) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = MaterialTheme.padding.medium, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                val cs = MaterialTheme.colorScheme
+                Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = MaterialTheme.padding.medium, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     groups.forEach { (group, count) ->
                         val selected = selectedGroup == group
-                        val label = if (group == GROUP_ALL_SENTINEL) "All" else group
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { selectedGroup = group },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                                Text(
-                                    text = formatCompactCount(count),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.72f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
+                        val fg = if (selected) cs.onSecondaryContainer else cs.onSurfaceVariant
+                        Surface(shape = RoundedCornerShape(10.dp), color = if (selected) cs.secondaryContainer else cs.surfaceContainer, modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { selectedGroup = group }) {
+                            Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(if (group == GROUP_ALL_SENTINEL) "All" else group, style = MaterialTheme.typography.labelMedium, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, color = fg, maxLines = 1, softWrap = false)
+                                Text(formatCompactCount(count), style = MaterialTheme.typography.labelSmall, color = fg.copy(alpha = if (selected) 0.72f else 0.65f), maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -577,40 +466,17 @@ fun IptvBrowseContent(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (settings.streamType != IptvStreamTypeFilter.ALL) {
-                        ActiveFilterTag(settings.streamType.label) {
-                            scope.launch { repository.updateSettings { it.copy(streamType = IptvStreamTypeFilter.ALL) } }
-                        }
-                    }
-                    if (settings.minQuality.minHeight > 0) {
-                        ActiveFilterTag(settings.minQuality.label) {
-                            scope.launch { repository.updateSettings { it.copy(minQuality = IptvQualityFilter.ALL) } }
-                        }
-                    }
-                    if (settings.strictLanguageFilter) {
-                        settings.preferredLanguages.take(3).forEach { code ->
-                            ActiveFilterTag(IptvChannelMeta.formatLanguageLabel(code)) {
-                                scope.launch { repository.updateSettings { it.copy(preferredLanguages = it.preferredLanguages - code) } }
-                            }
-                        }
-                    }
-                    settings.selectedCountries.take(3).forEach { code ->
-                        ActiveFilterTag(IptvChannelMeta.formatCountryLabel(code)) {
-                            scope.launch { repository.updateSettings { it.copy(selectedCountries = it.selectedCountries - code) } }
-                        }
-                    }
-                    TextButton(
-                        onClick = { scope.launch { repository.resetFilters() } },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp),
-                    ) {
+                    if (settings.streamType != IptvStreamTypeFilter.ALL) ActiveFilterTag(settings.streamType.label) { scope.launch { repository.updateSettings { it.copy(streamType = IptvStreamTypeFilter.ALL) } } }
+                    if (settings.minQuality.minHeight > 0) ActiveFilterTag(settings.minQuality.label) { scope.launch { repository.updateSettings { it.copy(minQuality = IptvQualityFilter.ALL) } } }
+                    if (settings.strictLanguageFilter) settings.preferredLanguages.take(3).forEach { code -> ActiveFilterTag(IptvChannelMeta.formatLanguageLabel(code)) { scope.launch { repository.updateSettings { it.copy(preferredLanguages = it.preferredLanguages - code) } } } }
+                    settings.selectedCountries.take(3).forEach { code -> ActiveFilterTag(IptvChannelMeta.formatCountryLabel(code)) { scope.launch { repository.updateSettings { it.copy(selectedCountries = it.selectedCountries - code) } } } }
+                    TextButton(onClick = { scope.launch { repository.resetFilters() } }, contentPadding = PaddingValues(horizontal = 8.dp), modifier = Modifier.height(28.dp)) {
                         Text("Clear", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(4.dp))
-
+            Spacer(Modifier.height(4.dp))
             if (filteredChannels.isEmpty()) {
                 val hasSearch = !searchQuery.isNullOrBlank()
                 val emptyMsg = when {
@@ -621,30 +487,27 @@ fun IptvBrowseContent(
                     activeFilterCount > 0 -> "No channels match your active filters."
                     else -> "No channels loaded yet. Refresh to sync your playlists."
                 }
+                val emptyAction = when {
+                    isRefreshing -> null
+                    activeFilterCount > 0 && hasSearch -> "Clear search & filters"
+                    hasSearch -> "Clear search"
+                    activeFilterCount > 0 -> "Clear filters"
+                    else -> "Refresh"
+                }
                 IptvEmptyState(
                     title = if (isRefreshing) "Syncing playlists" else "Nothing here yet",
                     message = emptyMsg,
-                    actionLabel = when {
-                        isRefreshing -> null
-                        activeFilterCount > 0 && hasSearch -> "Clear search & filters"
-                        hasSearch -> "Clear search"
-                        activeFilterCount > 0 -> "Clear filters"
-                        else -> "Refresh"
-                    },
+                    actionLabel = emptyAction,
                     onAction = {
                         scope.launch {
                             if (hasSearch) searchQuery = null
-                            if (activeFilterCount > 0) repository.resetFilters()
-                            else if (!hasSearch) repository.refreshAll()
+                            if (activeFilterCount > 0) repository.resetFilters() else if (!hasSearch) repository.refreshAll()
                         }
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
-                val showRecs = scopeFilter == IptvScopeFilter.ALL &&
-                    selectedGroup == GROUP_ALL_SENTINEL &&
-                    searchQuery.isNullOrBlank() &&
-                    recommended.isNotEmpty()
+                val showRecs = scopeFilter == IptvScopeFilter.ALL && selectedGroup == GROUP_ALL_SENTINEL && searchQuery.isNullOrBlank() && recommended.isNotEmpty()
                 if (settings.viewMode == IptvViewMode.GRID) {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(112.dp),
@@ -653,24 +516,11 @@ fun IptvBrowseContent(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        if (showRecs) {
-                            item(key = "iptv_recommended_strip_grid", span = { GridItemSpan(maxLineSpan) }) {
-                                RecommendedStrip(
-                                    effectiveCountry = effectiveCountry,
-                                    recommended = recommended,
-                                    showBadge = settings.showResolutionBadges,
-                                    onPlay = ::playChannel,
-                                )
-                            }
+                        if (showRecs) item(key = "iptv_recommended_strip_grid", span = { GridItemSpan(maxLineSpan) }) {
+                            RecommendedStrip(effectiveCountry, recommended, settings.showResolutionBadges, ::playChannel)
                         }
                         gridItems(items = filteredChannels, key = { it.channel.id }) { ic ->
-                            IptvChannelGridCard(
-                                indexed = ic,
-                                isFavorite = ic.channel.id in favoriteIds,
-                                showBadge = settings.showResolutionBadges,
-                                onPlay = { playChannel(ic.channel) },
-                                onToggleFavorite = { scope.launch { repository.toggleFavorite(ic.channel.id) } },
-                            )
+                            IptvChannelGridCard(ic, ic.channel.id in favoriteIds, settings.showResolutionBadges, { playChannel(ic.channel) }) { scope.launch { repository.toggleFavorite(ic.channel.id) } }
                         }
                     }
                 } else {
@@ -679,16 +529,7 @@ fun IptvBrowseContent(
                         contentPadding = PaddingValues(horizontal = MaterialTheme.padding.medium, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(if (settings.viewMode == IptvViewMode.COMPACT) 6.dp else 10.dp),
                     ) {
-                        if (showRecs) {
-                            item(key = "iptv_recommended_strip") {
-                                RecommendedStrip(
-                                    effectiveCountry = effectiveCountry,
-                                    recommended = recommended,
-                                    showBadge = settings.showResolutionBadges,
-                                    onPlay = ::playChannel,
-                                )
-                            }
-                        }
+                        if (showRecs) item(key = "iptv_recommended_strip") { RecommendedStrip(effectiveCountry, recommended, settings.showResolutionBadges, ::playChannel) }
                         items(items = filteredChannels, key = { it.channel.id }) { ic ->
                             IptvChannelRow(
                                 indexed = ic,
@@ -698,10 +539,7 @@ fun IptvBrowseContent(
                                 onPlay = { playChannel(ic.channel) },
                                 onToggleFavorite = { scope.launch { repository.toggleFavorite(ic.channel.id) } },
                                 onPlayExternal = { playExternal(ic.channel) },
-                                onCopyUrl = {
-                                    val safe = IptvRepoUrlHelper.redactQueryCredentials(ic.channel.streamUrl)
-                                    context.copyToClipboard(safe, safe)
-                                },
+                                onCopyUrl = { val safe = IptvRepoUrlHelper.redactQueryCredentials(ic.channel.streamUrl); context.copyToClipboard(safe, safe) },
                             )
                         }
                     }
@@ -732,53 +570,29 @@ fun IptvBrowseContent(
 
 @Composable
 private fun ActiveFilterTag(label: String, onRemove: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
-        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onRemove),
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                maxLines = 1,
-            )
-            Icon(
-                imageVector = Icons.Outlined.Close,
-                contentDescription = "Remove $label",
-                tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                modifier = Modifier.size(13.dp),
-            )
+    val cs = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(8.dp), color = cs.primaryContainer.copy(alpha = 0.72f), modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onRemove)) {
+        Row(modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = cs.onPrimaryContainer, maxLines = 1)
+            Icon(Icons.Outlined.Close, "Remove $label", tint = cs.onPrimaryContainer.copy(alpha = 0.8f), modifier = Modifier.size(13.dp))
         }
     }
 }
 
 @Composable
-private fun RecommendedStrip(
-    effectiveCountry: String?,
-    recommended: List<IndexedChannel>,
-    showBadge: Boolean,
-    onPlay: (IptvChannel) -> Unit,
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+private fun LiveStatusDot(isVod: Boolean) {
+    Box(Modifier.size(6.dp).clip(CircleShape).background(if (isVod) MaterialTheme.colorScheme.tertiary else Color(0xFFE53935)))
+}
+
+@Composable
+private fun RecommendedStrip(effectiveCountry: String?, recommended: List<IndexedChannel>, showBadge: Boolean, onPlay: (IptvChannel) -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Icon(Icons.Outlined.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-            val recTitle = effectiveCountry?.let { "For ${IptvChannelMeta.formatCountryLabel(it)}" } ?: "Recommended"
-            Text(recTitle, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Icon(Icons.Outlined.Public, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+            Text(effectiveCountry?.let { "For ${IptvChannelMeta.formatCountryLabel(it)}" } ?: "Recommended", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(items = recommended, key = { "rec_${it.channel.id}" }) { ic ->
-                IptvRecommendedCard(ic, showBadge) { onPlay(ic.channel) }
-            }
+            items(items = recommended, key = { "rec_${it.channel.id}" }) { ic -> IptvRecommendedCard(ic, showBadge) { onPlay(ic.channel) } }
         }
     }
 }
@@ -786,149 +600,58 @@ private fun RecommendedStrip(
 @Composable
 private fun IptvChannelLogo(logoUrl: String?, contentDescription: String, modifier: Modifier = Modifier) {
     var loaded by remember(logoUrl) { mutableStateOf(false) }
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (loaded) Color.White.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceContainerHighest),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (!loaded) {
-            Icon(
-                imageVector = Icons.Outlined.LiveTv,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                modifier = Modifier.size(22.dp),
-            )
-        }
+    Box(modifier = modifier.clip(RoundedCornerShape(12.dp)).background(if (loaded) Color.White.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
+        if (!loaded) Icon(Icons.Outlined.LiveTv, null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f), modifier = Modifier.size(22.dp))
         if (!logoUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = logoUrl,
-                contentDescription = contentDescription,
-                contentScale = ContentScale.Fit,
-                onSuccess = { loaded = true },
-                onError = { loaded = false },
-                modifier = Modifier.fillMaxSize().padding(6.dp),
-            )
+            AsyncImage(model = logoUrl, contentDescription = contentDescription, contentScale = ContentScale.Fit, onSuccess = { loaded = true }, onError = { loaded = false }, modifier = Modifier.fillMaxSize().padding(6.dp))
         }
     }
 }
 
 @Composable
 private fun IptvRecommendedCard(indexed: IndexedChannel, showBadge: Boolean, onPlay: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = Modifier.width(120.dp).clip(RoundedCornerShape(16.dp)).clickable(onClick = onPlay),
-    ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+    val cs = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(16.dp), color = cs.surfaceContainerHigh, modifier = Modifier.width(120.dp).clip(RoundedCornerShape(16.dp)).clickable(onClick = onPlay)) {
+        Column(modifier = Modifier.padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 IptvChannelLogo(indexed.channel.logoUrl, indexed.displayName, Modifier.size(48.dp).align(Alignment.Center))
                 if (showBadge && indexed.qualityBadge != null) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.align(Alignment.TopEnd),
-                    ) {
-                        Text(
-                            text = indexed.qualityBadge,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                        )
+                    Surface(shape = RoundedCornerShape(6.dp), color = cs.primaryContainer, modifier = Modifier.align(Alignment.TopEnd)) {
+                        Text(indexed.qualityBadge, style = MaterialTheme.typography.labelSmall, color = cs.onPrimaryContainer, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
                     }
                 }
             }
-            Text(
-                text = indexed.displayName,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-            )
+            Text(indexed.displayName, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
             val meta = listOfNotNull(indexed.countryCode, indexed.langCodes.firstOrNull()?.uppercase(Locale.US)).joinToString(" · ")
-            if (meta.isNotEmpty()) {
-                Text(meta, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-            }
+            if (meta.isNotEmpty()) Text(meta, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1)
         }
     }
 }
 
 @Composable
-private fun IptvChannelGridCard(
-    indexed: IndexedChannel,
-    isFavorite: Boolean,
-    showBadge: Boolean,
-    onPlay: () -> Unit,
-    onToggleFavorite: () -> Unit,
-) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(onClick = onPlay),
-    ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+private fun IptvChannelGridCard(indexed: IndexedChannel, isFavorite: Boolean, showBadge: Boolean, onPlay: () -> Unit, onToggleFavorite: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(16.dp), color = cs.surfaceContainerLow, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(onClick = onPlay)) {
+        Column(modifier = Modifier.padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 IptvChannelLogo(indexed.channel.logoUrl, indexed.displayName, Modifier.size(56.dp).align(Alignment.Center))
-                Icon(
-                    imageVector = if (isFavorite) Icons.Outlined.Star else Icons.Outlined.StarOutline,
-                    contentDescription = if (isFavorite) "Remove favorite" else "Add favorite",
-                    tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
-                    modifier = Modifier.size(18.dp).align(Alignment.TopEnd).clip(CircleShape).clickable(onClick = onToggleFavorite),
-                )
-            }
-            Text(
-                text = indexed.displayName,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(if (indexed.channel.isVod) MaterialTheme.colorScheme.tertiary else Color(0xFFE53935)),
-                )
-                Text(
-                    text = if (indexed.channel.isVod) "VOD" else "LIVE",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (showBadge && indexed.qualityBadge != null) {
-                    Text(
-                        text = "· ${indexed.qualityBadge}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Medium,
-                    )
+                IconButton(onClick = onToggleFavorite, modifier = Modifier.align(Alignment.TopEnd).size(26.dp)) {
+                    Icon(if (isFavorite) Icons.Outlined.Star else Icons.Outlined.StarOutline, if (isFavorite) "Remove favorite" else "Add favorite", tint = if (isFavorite) cs.primary else cs.onSurfaceVariant.copy(alpha = 0.7f), modifier = Modifier.size(16.dp))
                 }
+            }
+            Text(indexed.displayName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                LiveStatusDot(indexed.channel.isVod)
+                Text(if (indexed.channel.isVod) "VOD" else "LIVE", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
+                if (showBadge && indexed.qualityBadge != null) Text("· ${indexed.qualityBadge}", style = MaterialTheme.typography.labelSmall, color = cs.primary, fontWeight = FontWeight.Medium)
             }
         }
     }
 }
 
 @Composable
-private fun IptvChannelRow(
-    indexed: IndexedChannel,
-    compact: Boolean,
-    showBadge: Boolean,
-    isFavorite: Boolean,
-    onPlay: () -> Unit,
-    onToggleFavorite: () -> Unit,
-    onPlayExternal: () -> Unit,
-    onCopyUrl: () -> Unit,
-) {
+private fun IptvChannelRow(indexed: IndexedChannel, compact: Boolean, showBadge: Boolean, isFavorite: Boolean, onPlay: () -> Unit, onToggleFavorite: () -> Unit, onPlayExternal: () -> Unit, onCopyUrl: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
     val channel = indexed.channel
     var menuExpanded by remember { mutableStateOf(false) }
     val subtitle = remember(indexed) {
@@ -938,84 +661,32 @@ private fun IptvChannelRow(
             if (indexed.langCodes.isNotEmpty()) add(indexed.langCodes.take(2).joinToString("/") { it.uppercase(Locale.US) })
         }.joinToString(" · ")
     }
-
-    Surface(
-        shape = RoundedCornerShape(if (compact) 12.dp else 16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(if (compact) 12.dp else 16.dp)).clickable(onClick = onPlay),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = if (compact) 8.dp else 12.dp, bottom = if (compact) 8.dp else 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    val shape = RoundedCornerShape(if (compact) 12.dp else 16.dp)
+    Surface(shape = shape, color = cs.surfaceContainerLow, modifier = Modifier.fillMaxWidth().clip(shape).clickable(onClick = onPlay)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = if (compact) 8.dp else 12.dp, bottom = if (compact) 8.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
             IptvChannelLogo(channel.logoUrl, indexed.displayName, Modifier.size(if (compact) 38.dp else 48.dp))
-            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    text = indexed.displayName,
-                    style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Text(indexed.displayName, style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (channel.isVod) MaterialTheme.colorScheme.tertiary else Color(0xFFE53935)),
-                    )
-                    Text(
-                        text = if (channel.isVod) "VOD" else "LIVE",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (channel.isVod) MaterialTheme.colorScheme.tertiary else Color(0xFFEF5350),
-                    )
+                    LiveStatusDot(channel.isVod)
+                    Text(if (channel.isVod) "VOD" else "LIVE", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = if (channel.isVod) cs.tertiary else Color(0xFFEF5350))
                     if (showBadge && indexed.qualityBadge != null) {
-                        Surface(shape = RoundedCornerShape(5.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                            Text(
-                                text = indexed.qualityBadge,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                            )
+                        Surface(shape = RoundedCornerShape(5.dp), color = cs.secondaryContainer) {
+                            Text(indexed.qualityBadge, style = MaterialTheme.typography.labelSmall, color = cs.onSecondaryContainer, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
                         }
                     }
-                    if (subtitle.isNotEmpty()) {
-                        Text(
-                            text = "· $subtitle",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    if (subtitle.isNotEmpty()) Text("· $subtitle", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             IconButton(onClick = onToggleFavorite) {
-                Icon(
-                    imageVector = if (isFavorite) Icons.Outlined.Star else Icons.Outlined.StarOutline,
-                    contentDescription = if (isFavorite) "Remove favorite" else "Add favorite",
-                    tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Icon(if (isFavorite) Icons.Outlined.Star else Icons.Outlined.StarOutline, if (isFavorite) "Remove favorite" else "Add favorite", tint = if (isFavorite) cs.primary else cs.onSurfaceVariant)
             }
             Box {
-                IconButton(onClick = { menuExpanded = true }) {
-                    Icon(Icons.Outlined.MoreVert, contentDescription = "Channel options")
-                }
+                IconButton(onClick = { menuExpanded = true }) { Icon(Icons.Outlined.MoreVert, "Channel options") }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                    DropdownMenuItem(
-                        text = { Text("Play in external player") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) },
-                        onClick = { menuExpanded = false; onPlayExternal() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Copy stream URL") },
-                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
-                        onClick = { menuExpanded = false; onCopyUrl() },
-                    )
+                    DropdownMenuItem(text = { Text("Play in external player") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.OpenInNew, null) }, onClick = { menuExpanded = false; onPlayExternal() })
+                    DropdownMenuItem(text = { Text("Copy stream URL") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menuExpanded = false; onCopyUrl() })
                 }
             }
         }
@@ -1023,33 +694,17 @@ private fun IptvChannelRow(
 }
 
 @Composable
-private fun IptvEmptyState(
-    title: String,
-    message: String,
-    actionLabel: String?,
-    onAction: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier.padding(horizontal = 32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier.size(64.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(Icons.Outlined.LiveTv, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(30.dp))
-            }
+private fun IptvEmptyState(title: String, message: String, actionLabel: String?, onAction: () -> Unit, modifier: Modifier = Modifier) {
+    Column(modifier = modifier.padding(horizontal = 32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.size(64.dp)) {
+            Box(contentAlignment = Alignment.Center) { Icon(Icons.Outlined.LiveTv, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(30.dp)) }
         }
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(Modifier.height(16.dp))
         Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(Modifier.height(6.dp))
         Text(message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         if (actionLabel != null) {
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(Modifier.height(20.dp))
             Button(onClick = onAction, shape = RoundedCornerShape(12.dp)) { Text(actionLabel) }
         }
     }
