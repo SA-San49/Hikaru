@@ -169,6 +169,11 @@ fun IptvBrowseContent(
         repository.ensureLoaded()
         if (repository.settings.value.ipRecommendationsEnabled) repository.refreshIpGeo()
     }
+
+    val visibleRepos = remember(repos) { repos.filter { it.isVisible } }
+    LaunchedEffect(visibleRepos, selectedRepoId) {
+        if (selectedRepoId != null && visibleRepos.none { it.id == selectedRepoId }) selectedRepoId = null
+    }
     LaunchedEffect(channels, visibleRepos.size) {
         if (channels.isNotEmpty() && visibleRepos.isNotEmpty()) {
             val favSet = favoriteIds
@@ -179,11 +184,6 @@ fun IptvBrowseContent(
             }
             repository.startHealthScan(prioritized, force = false)
         }
-    }
-
-    val visibleRepos = remember(repos) { repos.filter { it.isVisible } }
-    LaunchedEffect(visibleRepos, selectedRepoId) {
-        if (selectedRepoId != null && visibleRepos.none { it.id == selectedRepoId }) selectedRepoId = null
     }
 
     // Pre-index metadata once per playlist refresh so filtering 11,000+ channels stays instant.
