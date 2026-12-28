@@ -1740,7 +1740,7 @@ class PlayerActivity : BaseActivity() {
         val timeoutMs = (iptvLatencyProfile.timeoutSecs.coerceAtLeast(10) + 6) * 1_000L
         iptvWatchdogJob = lifecycleScope.launchIO {
             delay(timeoutMs)
-            if (player.isExiting || !viewModel.isLiveStreamMode()) return@launchIO
+            if (player.isExiting || !viewModel.isLiveStreamMode() || viewModel.currentVideo.value != video) return@launchIO
             val stillLoading = viewModel.isLoadingEpisode.value || viewModel.isLoading.value
             val hasVideo = (MPVLib.getPropertyInt("width") ?: 0) > 0
             val hasPos = (player.timePos ?: 0) > 0
@@ -1912,10 +1912,6 @@ class PlayerActivity : BaseActivity() {
             headers[existingUaKey]
         }
 
-        val httpHeaderString = headers.map {
-            it.key + ": " + it.value.replace(",", "\\,")
-        }.joinToString(",")
-
         if (viewModel.isIptvMode()) {
             val nonUaHeaderString = headers
                 .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
@@ -1926,6 +1922,9 @@ class PlayerActivity : BaseActivity() {
                 userAgent?.let { MPVLib.setPropertyString("user-agent", it) }
             }
         } else {
+            val httpHeaderString = headers.map {
+                it.key + ": " + it.value.replace(",", "\\,")
+            }.joinToString(",")
             MPVLib.setOptionString("http-header-fields", httpHeaderString)
             // Also set the global user-agent for this specific video request to be safe,
             // as some MPV versions prioritize it over the fields string.
