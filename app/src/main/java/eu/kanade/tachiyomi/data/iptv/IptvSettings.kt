@@ -67,7 +67,7 @@ data class IptvFilterSettings(
             ?: if (ipRecommendationsEnabled) geo?.countryCode?.uppercase(Locale.US)?.takeIf { it.length == 2 } else null
 
     fun hasActiveChanges(): Boolean =
-        activeFilterCount() > 0 || manualCountryCode != null || sortOrder != IptvSortOrder.SMART || preferredLanguages.isNotEmpty()
+        activeFilterCount() > 0 || manualCountryCode != null || sortOrder != IptvSortOrder.SMART || preferredLanguages.isNotEmpty() || strictLanguageFilter
 
     fun activeFilterCount(): Int {
         var count = 0

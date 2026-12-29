@@ -491,6 +491,7 @@ class PlayerViewModel @JvmOverloads constructor(
         _hosterExpandedList.update { listOf(true) }
         _selectedHosterVideoIndex.update { 0 to 0 }
         _isLoadingHosters.update { false }
+        setIsStopped(false)
         _pausedState.update { false }
         _isLoadingEpisode.update { true }
         isLoading.update { true }
@@ -793,7 +794,7 @@ class PlayerViewModel @JvmOverloads constructor(
                 runCatching { onFinishLoadingTracks() }.onFailure {
                     isLoadingTracks.update { _ -> true }
                     updateIsLoadingEpisode(false)
-                    if (directIptvMode) unpause()
+                    setPausedState()
                 }
             }
         }

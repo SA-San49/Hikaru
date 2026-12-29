@@ -1590,7 +1590,6 @@ class PlayerActivity : BaseActivity() {
         player.applySubtitlePreferences()
         MPVLib.setPropertyString("audio-display", "no")
         MPVLib.setPropertyString("vid", "auto")
-        setHttpOptions(video)
         if (viewModel.isLiveStreamMode()) {
             applyIptvLiveOptions(video)
         } else {
@@ -1598,6 +1597,8 @@ class PlayerActivity : BaseActivity() {
             restoreNonLiveMpvOptions()
             applyTelegramStreamingOptions(video)
         }
+        // Apply per-video headers after restoring non-live defaults so IPTV VOD referrer is preserved.
+        setHttpOptions(video)
 
         // Set mime-type for TV or if provided
         val mime = video.mimeType ?: if (isTv) "video/mp4" else null
@@ -1607,6 +1608,7 @@ class PlayerActivity : BaseActivity() {
 
         if (viewModel.isLiveStreamMode()) {
             runCatching { MPVLib.setPropertyString("start", "none") }
+            stopIptvWatchdog()
             startIptvWatchdog(video)
         } else {
             stopIptvWatchdog()
@@ -1766,7 +1768,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun startIptvWatchdog(video: Video) {
-        stopIptvWatchdog()
+        cancelIptvWatchdogTimer()
         val timeoutMs = (iptvLatencyProfile.timeoutSecs.coerceAtLeast(10) + 6) * 1_000L
         iptvWatchdogJob = lifecycleScope.launchIO {
             delay(timeoutMs)
@@ -1796,8 +1798,12 @@ class PlayerActivity : BaseActivity() {
         }
     }
 
-    private fun stopIptvWatchdog() {
+    private fun cancelIptvWatchdogTimer() {
         iptvWatchdogJob?.cancel(); iptvWatchdogJob = null
+    }
+
+    private fun stopIptvWatchdog() {
+        cancelIptvWatchdogTimer()
         iptvStableJob?.cancel(); iptvStableJob = null
         iptvMetricsJob?.cancel(); iptvMetricsJob = null
     }

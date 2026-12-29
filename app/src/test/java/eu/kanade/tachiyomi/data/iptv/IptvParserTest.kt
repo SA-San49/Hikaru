@@ -219,5 +219,8 @@ class IptvParserTest {
 
         val s = IptvFilterSettings(gridColumns = 4)
         assertEquals(4, s.resetFiltersOnly().gridColumns)
+        val strictOnly = IptvFilterSettings(strictLanguageFilter = true)
+        assertTrue(strictOnly.hasActiveChanges())
+        assertFalse(strictOnly.resetFiltersOnly().strictLanguageFilter)
     }
 }
