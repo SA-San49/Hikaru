@@ -8,7 +8,7 @@ object IptvM3uParser {
     const val DEFAULT_MAX_CHANNELS = 20_000
     private val ATTR_REGEX = Regex("([A-Za-z0-9_-]+)=\"([^\"]*)\"")
     private val VOD_GROUPS = listOf("movie", "movies", "vod", "series", "film", "films", "on demand", "catchup")
-    private val VOD_EXTS = listOf(".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".m4v", ".wmv", ".ogv", ".mpg", ".mpeg", ".m4s")
+    private val VOD_EXTS = listOf(".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".wmv", ".ogv", ".mpg", ".mpeg", ".m4s")
     private val VOD_PATHS = listOf("/movie/", "/movies/", "/series/", "/vod/", "/timeshift/")
     private val VOD_TYPES = setOf("vod", "movie", "movies", "series", "film", "films", "episode", "show")
 
@@ -19,15 +19,20 @@ object IptvM3uParser {
         defaultUserAgent: String? = null,
         startingChannelNumber: Int = 1,
         maxChannels: Int = DEFAULT_MAX_CHANNELS,
+        initialBatchSize: Int = 0,
+        onInitialBatch: ((List<IptvChannel>) -> Unit)? = null,
     ): List<IptvChannel> {
         val result = ArrayList<IptvChannel>()
         val seenUrls = HashSet<String>()
+        var emittedInitial = false
         var pendingName = ""
         var pendingGroup = "General"
         var pendingLogo: String? = null
         var pendingTvgId: String? = null
         var pendingCountry: String? = null
         var pendingLanguage: String? = null
+        var pendingResolution: String? = null
+        var pendingQualityLabel: String? = null
         var pendingChNo: Int? = null
         var pendingUserAgent: String? = null
         var pendingReferrer: String? = null
@@ -42,6 +47,8 @@ object IptvM3uParser {
             pendingTvgId = null
             pendingCountry = null
             pendingLanguage = null
+            pendingResolution = null
+            pendingQualityLabel = null
             pendingChNo = null
             pendingUserAgent = null
             pendingReferrer = null
@@ -76,6 +83,11 @@ object IptvM3uParser {
                             "tvg-name" -> tvgName = value
                             "tvg-country" -> pendingCountry = value
                             "tvg-language" -> pendingLanguage = value
+                            "tvg-resolution" -> pendingResolution = value
+                            "tvg-quality" -> pendingQualityLabel = value
+                            "http-user-agent" -> pendingUserAgent = IptvRepoUrlHelper.sanitizeHeaderValue(value)
+                            "http-referrer", "http-referer" -> pendingReferrer = IptvRepoUrlHelper.sanitizeHeaderValue(value)
+                            "http-origin" -> pendingOrigin = IptvRepoUrlHelper.sanitizeHeaderValue(value)
                             "tvg-chno" -> pendingChNo = value.toIntOrNull()?.takeIf { it > 0 }
                             "tvg-type", "type", "content-type" -> if (value.lowercase(Locale.US) in VOD_TYPES) pendingHasVodMeta = true
                         }
@@ -88,9 +100,15 @@ object IptvM3uParser {
                 line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
                     val opt = line.substring(11).trim()
                     when {
-                        opt.startsWith("http-user-agent=", ignoreCase = true) -> pendingUserAgent = IptvRepoUrlHelper.sanitizeHeaderValue(opt.substringAfter('='))
-                        opt.startsWith("http-referrer=", ignoreCase = true) -> pendingReferrer = IptvRepoUrlHelper.sanitizeHeaderValue(opt.substringAfter('='))
-                        opt.startsWith("http-origin=", ignoreCase = true) -> pendingOrigin = IptvRepoUrlHelper.sanitizeHeaderValue(opt.substringAfter('='))
+                        opt.startsWith("http-user-agent=", ignoreCase = true) -> {
+                            IptvRepoUrlHelper.sanitizeHeaderValue(opt.substringAfter('='))?.let { pendingUserAgent = it }
+                        }
+                        opt.startsWith("http-referrer=", ignoreCase = true) || opt.startsWith("http-referer=", ignoreCase = true) -> {
+                            IptvRepoUrlHelper.sanitizeHeaderValue(opt.substringAfter('='))?.let { pendingReferrer = it }
+                        }
+                        opt.startsWith("http-origin=", ignoreCase = true) -> {
+                            IptvRepoUrlHelper.sanitizeHeaderValue(opt.substringAfter('='))?.let { pendingOrigin = it }
+                        }
                     }
                 }
                 line.startsWith("#") -> continue
@@ -115,6 +133,8 @@ object IptvM3uParser {
                                 tvgId = pendingTvgId,
                                 country = pendingCountry,
                                 language = pendingLanguage,
+                                resolution = pendingResolution,
+                                qualityLabel = pendingQualityLabel,
                                 userAgent = ua,
                                 referrer = ref,
                                 origin = orig,
@@ -124,6 +144,10 @@ object IptvM3uParser {
                             ),
                         )
                         seqNumber++
+                        if (!emittedInitial && onInitialBatch != null && initialBatchSize > 0 && result.size == initialBatchSize) {
+                            emittedInitial = true
+                            onInitialBatch(ArrayList(result))
+                        }
                     }
                     resetPending()
                 }

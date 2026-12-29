@@ -740,8 +740,13 @@ class PlayerActivity : BaseActivity() {
 
     private fun copyAssets(configDir: String) {
         val assetManager = this.assets
+        val availableAssets = runCatching { assetManager.list("")?.toSet() }.getOrNull().orEmpty()
         val files = arrayOf("subfont.ttf")
         for (filename in files) {
+            if (filename !in availableAssets) {
+                logcat(LogPriority.DEBUG) { "Skipping optional missing asset file: $filename" }
+                continue
+            }
             var ins: InputStream? = null
             var out: OutputStream? = null
             try {
@@ -1695,25 +1700,35 @@ class PlayerActivity : BaseActivity() {
         return path.endsWith(".m3u8") || path.endsWith(".m3u") || path.contains(".smil/") || clean.contains("format=m3u8") || clean.contains("output=m3u8")
     }
 
+    private fun isDashStreamUrl(url: String): Boolean {
+        val clean = url.substringBefore('#').lowercase(java.util.Locale.US)
+        val path = clean.substringBefore('?')
+        return path.endsWith(".mpd") || clean.contains("format=mpd") || clean.contains("output=mpd")
+    }
+
     private fun applyIptvLiveOptions(video: Video) {
         val p = iptvLatencyProfile
         val isHttp = video.videoUrl.startsWith("http", ignoreCase = true)
         val isHls = isHlsStreamUrl(video.videoUrl)
+        val isDash = isDashStreamUrl(video.videoUrl)
+        val isAdaptive = isHls || isDash
         val rwMicros = p.timeoutSecs * 1_000_000L
         // Never set reconnect_at_eof=1 on HTTP/HLS streams: FFmpeg treats normal
         // playlist/segment EOF as a dropped socket and loops forever trying to reconnect.
         val demuxerFlags = when {
-            // Leave HLS fflags clean: +discardcorrupt drops H.264 packets and causes macroblocking.
-            isHls -> ""
+            // Keep HLS fflags clean (no +discardcorrupt) and enable keep-alive + parallel segment fetches
+            // so live channels start faster on high-latency links without altering buffer settings.
+            isHls -> "http_persistent=1,http_multiple=1"
+            isDash -> ""
             p == IptvLatencyProfile.ULTRA_FAST -> "fflags=+nobuffer+genpts"
             else -> "fflags=+genpts"
         }
         val streamLavfOpts = when {
             !isHttp -> ""
-            // HLS demuxer handles playlist reload and segment retries natively.
-            isHls -> "rw_timeout=$rwMicros"
-            iptvAutoReconnect -> "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=${p.reconnectDelayMax},rw_timeout=$rwMicros"
-            else -> "rw_timeout=$rwMicros"
+            // Adaptive demuxers (HLS/DASH) manage manifest reloads and segment retries natively.
+            isAdaptive -> "rw_timeout=$rwMicros,tcp_nodelay=1"
+            iptvAutoReconnect -> "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=${p.reconnectDelayMax},rw_timeout=$rwMicros,tcp_nodelay=1"
+            else -> "rw_timeout=$rwMicros,tcp_nodelay=1"
         }
         val props = buildList {
             add("cache" to "yes")
@@ -1726,7 +1741,10 @@ class PlayerActivity : BaseActivity() {
             add("demuxer-max-back-bytes" to "${p.backBytes}")
             add("demuxer-lavf-probesize" to "${p.probeSize}")
             add("demuxer-lavf-analyzeduration" to p.analyzeSecs)
-            add("hls-bitrate" to if (p == IptvLatencyProfile.ULTRA_FAST) "min" else "max")
+            // Always pick the highest-quality HLS variant so channels never appear artificially blocky.
+            add("hls-bitrate" to "max")
+            add("vd-lavc-skiploopfilter" to "default")
+            add("deinterlace" to "auto")
             add("framedrop" to "vo")
             add("cookies" to "no")
             add("keep-open" to "no")
@@ -1796,6 +1814,7 @@ class PlayerActivity : BaseActivity() {
             "keep-open" to "yes", "force-seekable" to "auto", "demuxer-lavf-probesize" to "0",
             "demuxer-lavf-analyzeduration" to "0", "demuxer-lavf-o" to "", "stream-lavf-o" to "",
             "network-timeout" to "60", "hls-bitrate" to "max", "hwdec" to hw,
+            "vd-lavc-skiploopfilter" to "default", "deinterlace" to "no", "referrer" to "", 
         )
         defaults.forEach { (k, fallback) ->
             val v = saved?.get(k)?.takeIf { it.isNotEmpty() } ?: fallback
@@ -1905,6 +1924,7 @@ class PlayerActivity : BaseActivity() {
             if (viewModel.isIptvMode()) {
                 runCatching {
                     MPVLib.setPropertyString("http-header-fields", "")
+                    MPVLib.setPropertyString("referrer", "")
                     MPVLib.setPropertyString("user-agent", networkHelper.defaultUserAgentProvider())
                 }
             }
@@ -1925,12 +1945,19 @@ class PlayerActivity : BaseActivity() {
         }
 
         if (viewModel.isIptvMode()) {
-            val nonUaHeaderString = headers
-                .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+            val refKey = headers.keys.firstOrNull { it.equals("Referer", ignoreCase = true) || it.equals("Referrer", ignoreCase = true) }
+            val referrerValue = refKey?.let { headers[it] }.orEmpty()
+            val extraHeaderString = headers
+                .filterKeys {
+                    !it.equals("User-Agent", ignoreCase = true) &&
+                        !it.equals("Referer", ignoreCase = true) &&
+                        !it.equals("Referrer", ignoreCase = true)
+                }
                 .map { it.key + ": " + it.value.replace(",", "\\,") }
                 .joinToString(",")
             runCatching {
-                MPVLib.setPropertyString("http-header-fields", nonUaHeaderString)
+                MPVLib.setPropertyString("http-header-fields", extraHeaderString)
+                MPVLib.setPropertyString("referrer", referrerValue)
                 userAgent?.let { MPVLib.setPropertyString("user-agent", it) }
             }
         } else {

@@ -9,7 +9,7 @@ import java.security.MessageDigest
 import java.util.Locale
 
 object IptvRepoUrlHelper {
-    private val ALLOWED_STREAM_SCHEMES = setOf("http", "https", "rtsp", "rtsps", "rtmp")
+    private val ALLOWED_STREAM_SCHEMES = setOf("http", "https", "rtsp", "rtsps", "rtmp", "srt")
     private val ALLOWED_REPO_SCHEMES = setOf("http", "https")
     private val SENSITIVE_EXACT_KEYS = setOf(
         "username", "user", "password", "pass", "pwd", "secret", "token",
@@ -18,7 +18,7 @@ object IptvRepoUrlHelper {
     private val SENSITIVE_SUFFIXES = listOf("_token", "_key", "_secret", "_pass", "_password", "_auth", "_sig", "_user")
     private val XTREAM_TYPED_PATH = Regex("""/(live|movie|series)/[^/]+/[^/]+/""", RegexOption.IGNORE_CASE)
     private val XTREAM_SHORT_PATH = Regex("""^/[^/]+/[^/]+/\d+(\.[A-Za-z0-9]+)?$""")
-    private val URL_IN_TEXT = Regex("""(?:https?|rtsps?|rtmp)://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+    private val URL_IN_TEXT = Regex("""(?:https?|rtsps?|rtmp|srt)://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
 
     fun normalizeHttpUrl(rawUrl: String): String? {
         val trimmed = rawUrl.trim()

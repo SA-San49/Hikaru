@@ -247,8 +247,6 @@ fun IptvFilterSheet(
                             CardDivider()
                             SheetSwitchItem("Only channels with logos", "Hide entries missing artwork", settings.hideWithoutLogos) { v -> onUpdate { it.copy(hideWithoutLogos = v) } }
                             CardDivider()
-                            SheetSwitchItem("Hide offline channels", "Hide channels that failed health scan", settings.hideOfflineChannels) { v -> onUpdate { it.copy(hideOfflineChannels = v) } }
-                            CardDivider()
                             SheetSwitchItem("Deduplicate mirrors", "Keep highest quality stream per name", settings.deduplicateByName) { v -> onUpdate { it.copy(deduplicateByName = v) } }
                             CardDivider()
                             SheetSwitchItem("Show quality badges", "Display 4K / 1080p / 720p tags", settings.showResolutionBadges) { v -> onUpdate { it.copy(showResolutionBadges = v) } }

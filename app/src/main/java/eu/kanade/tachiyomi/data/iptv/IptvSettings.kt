@@ -52,7 +52,6 @@ data class IptvFilterSettings(
     val minQuality: IptvQualityFilter = IptvQualityFilter.ALL,
     val hideUndefinedGroups: Boolean = false,
     val hideWithoutLogos: Boolean = false,
-    val hideOfflineChannels: Boolean = false,
     val deduplicateByName: Boolean = false,
     val showResolutionBadges: Boolean = true,
     val sortOrder: IptvSortOrder = IptvSortOrder.SMART,
@@ -78,7 +77,6 @@ data class IptvFilterSettings(
         if (minQuality != IptvQualityFilter.ALL) count++
         if (hideUndefinedGroups) count++
         if (hideWithoutLogos) count++
-        if (hideOfflineChannels) count++
         if (deduplicateByName) count++
         return count
     }
@@ -92,7 +90,6 @@ data class IptvFilterSettings(
         minQuality = IptvQualityFilter.ALL,
         hideUndefinedGroups = false,
         hideWithoutLogos = false,
-        hideOfflineChannels = false,
         deduplicateByName = false,
         sortOrder = IptvSortOrder.SMART,
     )
@@ -141,6 +138,24 @@ object IptvChannelMeta {
     private val Q_FHD = Regex("""\b(1080p|1080i|fhd)\b""")
     private val Q_HD = Regex("""\b(720p|hd)\b""")
     private val Q_SD = Regex("""\b(576p|480p|sd)\b""")
+    private val RES_DIM_REGEX = Regex("""(\d{3,4})\s*[xX×]\s*(\d{3,4})""")
+    private val Q_HEIGHT_NUM = Regex("""\b(\d{3,4})[pi]\b""")
+
+    fun parseResolutionHeight(resolution: String?, qualityLabel: String?): Int {
+        if (!resolution.isNullOrBlank()) {
+            RES_DIM_REGEX.find(resolution)?.groupValues?.getOrNull(2)?.toIntOrNull()?.takeIf { it in 120..4320 }?.let { return it }
+            Q_HEIGHT_NUM.find(resolution.lowercase(Locale.US))?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 120..4320 }?.let { return it }
+        }
+        if (!qualityLabel.isNullOrBlank()) {
+            val lower = qualityLabel.trim().lowercase(Locale.US)
+            Q_HEIGHT_NUM.find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 120..4320 }?.let { return it }
+            extractQualityHeight(lower).takeIf { it > 0 }?.let { return it }
+        }
+        return 0
+    }
+
+    fun resolveQualityHeight(name: String, resolution: String?, qualityLabel: String?): Int =
+        parseResolutionHeight(resolution, qualityLabel).takeIf { it > 0 } ?: extractQualityHeight(name)
 
     fun extractQualityHeight(name: String): Int {
         val lower = name.lowercase(Locale.US)
@@ -159,6 +174,7 @@ object IptvChannelMeta {
         height >= 1440 -> "2K"
         height >= 1080 -> "1080p"
         height >= 720 -> "720p"
+        height >= 576 -> "576p"
         height >= 480 -> "SD"
         height in 1..479 -> "${height}p"
         else -> null

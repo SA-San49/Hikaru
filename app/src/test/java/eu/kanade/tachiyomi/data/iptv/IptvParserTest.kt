@@ -173,19 +173,36 @@ class IptvParserTest {
     }
 
     @Test
-    fun healthManifestMetricsQualityBadgesAndGridColumnsWork() {
-        val master = """
+    fun parsesInlineHeadersResolutionQualityDefaultsAndSrt() {
+        val m3u = """
             #EXTM3U
-            #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480
-            low.m3u8
-            #EXT-X-STREAM-INF:BANDWIDTH=2998050,RESOLUTION=1920x1080
-            high.m3u8
+            #EXTINF:-1 tvg-id="1Plus1.ua@SD" tvg-resolution="1920x1080" tvg-quality="1080p" http-user-agent="InlineAgent/1.0" http-referrer="https://ref.example.com/" http-origin="https://ref.example.com" group-title="News",1+1 Marafon
+            https://stream.example.com/1plus1.m3u8
+            #EXTINF:-1 tvg-resolution="1024x576" tvg-quality="576p" http-user-agent="InlineAgent/1.0",Override Test
+            #EXTVLCOPT:http-user-agent=VlcAgent/2.0
+            srt://102.89.119.176:4001
         """.trimIndent()
-        val metrics = IptvHealthChecker.parseHlsManifestMetrics(master)
-        assertTrue(metrics.hasPlayableEntry)
-        assertEquals(1080, metrics.maxHeight)
-        assertEquals(2998, metrics.maxBitrateKbps)
-        assertFalse(IptvHealthChecker.parseHlsManifestMetrics("#EXTM3U\n#EXT-X-ERROR").hasPlayableEntry)
+        val initialBatches = mutableListOf<Int>()
+        val channels = IptvM3uParser.parse(
+            BufferedReader(StringReader(m3u)),
+            repoId = "r1",
+            repoName = "Hikaru IPTV",
+            initialBatchSize = 1,
+            onInitialBatch = { initialBatches.add(it.size) },
+        )
+        assertEquals(listOf(1), initialBatches)
+        assertEquals(2, channels.size)
+        val first = channels[0]
+        assertEquals("1920x1080", first.resolution)
+        assertEquals("1080p", first.qualityLabel)
+        assertEquals("InlineAgent/1.0", first.userAgent)
+        assertEquals("https://ref.example.com/", first.referrer)
+        assertEquals("https://ref.example.com", first.origin)
+        assertEquals(1080, IptvChannelMeta.resolveQualityHeight(first.name, first.resolution, first.qualityLabel))
+        assertEquals(576, IptvChannelMeta.parseResolutionHeight(channels[1].resolution, channels[1].qualityLabel))
+        assertEquals("576p", IptvChannelMeta.formatQualityBadge(576))
+        assertEquals("VlcAgent/2.0", channels[1].userAgent)
+        assertTrue(IptvRepoUrlHelper.isAllowedStreamUrl("srt://102.89.119.176:4001"))
 
         assertEquals("~1080p", IptvChannelMeta.formatAccurateQualityBadge(1080, isVerified = false))
         assertEquals("1080p · Low", IptvChannelMeta.formatAccurateQualityBadge(1080, isVerified = true, bitrateKbps = 2998))
@@ -193,10 +210,14 @@ class IptvParserTest {
         assertTrue(IptvChannelMeta.isLowBitrateForHeight(2160, 4500))
         assertFalse(IptvChannelMeta.isLowBitrateForHeight(720, 2200))
 
-        val s = IptvFilterSettings(hideOfflineChannels = true, gridColumns = 4)
-        assertEquals(1, s.activeFilterCount())
-        val reset = s.resetFiltersOnly()
-        assertFalse(reset.hideOfflineChannels)
-        assertEquals(4, reset.gridColumns)
+        assertTrue(IptvPresets.starterPresets.isEmpty())
+        val defaults = IptvDefaultRepos.createDefaults()
+        assertEquals(3, defaults.size)
+        assertEquals(1, defaults.count { it.isVisible })
+        assertTrue(defaults.first { it.isVisible }.url.contains("Hikaru-IPTV(Working).m3u"))
+        assertEquals(2, defaults.count { !it.isVisible })
+
+        val s = IptvFilterSettings(gridColumns = 4)
+        assertEquals(4, s.resetFiltersOnly().gridColumns)
     }
 }

@@ -444,7 +444,8 @@ class PlayerViewModel @JvmOverloads constructor(
     private fun isSupportedDirectUrl(url: String): Boolean =
         url.startsWith("http", ignoreCase = true) ||
             url.startsWith("rtsp", ignoreCase = true) ||
-            url.startsWith("rtmp", ignoreCase = true)
+            url.startsWith("rtmp", ignoreCase = true) ||
+            url.startsWith("srt", ignoreCase = true)
 
     fun initDirectVideo(
         title: String,
