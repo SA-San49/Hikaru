@@ -471,16 +471,28 @@ object IptvHttpProxy {
                 session.lastErrorDetail.set(null)
             }
 
+            val rangeFromZero = rangeHeader.isNullOrBlank() || rangeHeader.trim().equals("bytes=0-", ignoreCase = true)
             if (method == "HEAD") {
+                // Disguised segments may have prefix bytes stripped on GET, so avoid advertising pre-strip length/range metadata.
+                val mayStripPrefix = (rangeFromZero || code == 200) &&
+                    kind == Kind.SEGMENT &&
+                    (ctLower.startsWith("image/") || ctLower.startsWith("text/"))
                 val safeCt = if (ctLower.startsWith("image/") && kind == Kind.SEGMENT) "video/mp2t" else ctHeader
-                writeHeaders(output, code, msg, safeCt, contentLength, acceptRanges, contentRange)
+                writeHeaders(
+                    output = output,
+                    code = if (mayStripPrefix && code == 206) 200 else code,
+                    reason = if (mayStripPrefix && code == 206) "OK" else msg,
+                    contentType = safeCt,
+                    contentLength = if (mayStripPrefix) null else contentLength,
+                    acceptRanges = if (mayStripPrefix) null else acceptRanges,
+                    contentRange = if (mayStripPrefix) null else contentRange,
+                )
                 output.flush()
                 return
             }
 
             val bodyStream = r.body.byteStream()
             val finalUrl = r.request.url.toString()
-            val rangeFromZero = rangeHeader.isNullOrBlank() || rangeHeader.trim().equals("bytes=0-", ignoreCase = true)
 
             val definitelyDirectMedia = kind == Kind.ENTRY &&
                 !session.isHlsHint &&
@@ -529,7 +541,15 @@ object IptvHttpProxy {
             if (maybePlaylist) {
                 val headProbe = String(head, 0, minOf(head.size, HEAD_PEEK_BYTES), StandardCharsets.ISO_8859_1)
                 if (unwrapManifestText(headProbe) != null) {
-                    val rest = readAtMost(bodyStream, MAX_PLAYLIST_BYTES - head.size)
+                    val maxRest = MAX_PLAYLIST_BYTES - head.size
+                    val rest = readAtMost(bodyStream, maxRest + 1)
+                    if (rest.size > maxRest) {
+                        if (!session.closed.get() && (kind == Kind.ENTRY || kind == Kind.PLAYLIST)) {
+                            session.lastErrorDetail.set("Playlist too large to proxy")
+                        }
+                        sendSimple(output, 502, "Bad Gateway")
+                        return
+                    }
                     val full = ByteArray(head.size + rest.size)
                     System.arraycopy(head, 0, full, 0, head.size)
                     System.arraycopy(rest, 0, full, head.size, rest.size)
