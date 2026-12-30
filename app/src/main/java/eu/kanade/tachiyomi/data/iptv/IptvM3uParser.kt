@@ -81,13 +81,17 @@ object IptvM3uParser {
                         while (dStart < metaEnd && line[dStart].isWhitespace()) dStart++
                         var dEnd = dStart
                         while (dEnd < metaEnd && !line[dEnd].isWhitespace()) dEnd++
+                        var attrStart = dStart
                         if (dEnd > dStart) {
                             val dur = line.substring(dStart, dEnd).toDoubleOrNull()
-                            if (dur != null && dur > 0.0) pendingHasVodMeta = true
+                            if (dur != null) {
+                                if (dur > 0.0) pendingHasVodMeta = true
+                                attrStart = dEnd
+                            }
                         }
 
                         // Zero-regex attribute scan: 4-8x faster with minimal GC pressure on large playlists.
-                        scanAttributes(line, dEnd, metaEnd) { key, value ->
+                        scanAttributes(line, attrStart, metaEnd) { key, value ->
                             when (key) {
                                 "group-title" -> {
                                     val semi = value.indexOf(';')
@@ -234,8 +238,14 @@ object IptvM3uParser {
         while (start < len) {
             val amp = rawQuery.indexOf('&', start)
             val end = if (amp >= 0) amp else len
-            val eqIdx = rawQuery.indexOf('=', start)
-            if (eqIdx in (start + 1) until end) {
+            var eqIdx = -1
+            for (i in (start + 1) until end) {
+                if (rawQuery[i] == '=') {
+                    eqIdx = i
+                    break
+                }
+            }
+            if (eqIdx > start) {
                 val key = decodePart(rawQuery.substring(start, eqIdx)).lowercase(Locale.US)
                 val value = decodePart(rawQuery.substring(eqIdx + 1, end))
                 if (key.isNotBlank() && value.isNotBlank()) headers[key] = value

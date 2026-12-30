@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -122,7 +123,6 @@ private data class IndexedChannel(
     val channel: IptvChannel,
     val displayName: String,
     val displayNameLower: String,
-    val searchBlob: String,
     val subtitle: String,
     val recMeta: String,
     val qualityHeight: Int,
@@ -145,6 +145,7 @@ private data class IptvUiSnapshot(
     val groups: List<Pair<String, Int>> = listOf(GROUP_ALL_SENTINEL to 0),
     val recommended: List<IndexedChannel> = emptyList(),
     val isComputing: Boolean = false,
+    val hasReadySnapshot: Boolean = false,
 )
 
 private fun indexIptvChannel(ch: IptvChannel): IndexedChannel {
@@ -175,39 +176,10 @@ private fun indexIptvChannel(ch: IptvChannel): IndexedChannel {
         else -> ""
     }
 
-    val searchBlob = buildString(displayNameLower.length + ch.name.length + ch.groupTitle.length + 24) {
-        append(displayNameLower)
-        append('\n')
-        append(ch.name.lowercase(Locale.US))
-        if (ch.groupTitle.isNotEmpty()) {
-            append('\n')
-            append(ch.groupTitle.lowercase(Locale.US))
-        }
-        if (countryCodes.isNotEmpty()) {
-            countryCodes.forEach {
-                append('\n')
-                append(it.lowercase(Locale.US))
-            }
-        }
-        ch.country?.let {
-            append('\n')
-            append(it.lowercase(Locale.US))
-        }
-        ch.language?.let {
-            append('\n')
-            append(it.lowercase(Locale.US))
-        }
-        ch.tvgId?.let {
-            append('\n')
-            append(it.lowercase(Locale.US))
-        }
-    }
-
     return IndexedChannel(
         channel = ch,
         displayName = displayName,
         displayNameLower = displayNameLower,
-        searchBlob = searchBlob,
         subtitle = subtitle,
         recMeta = recMeta,
         qualityHeight = effQh,
@@ -314,7 +286,7 @@ fun IptvBrowseContent(
             debouncedQuery = ""
         } else {
             delay(SEARCH_DEBOUNCE_MS)
-            debouncedQuery = raw.lowercase(Locale.US)
+            debouncedQuery = raw
         }
     }
 
@@ -338,17 +310,22 @@ fun IptvBrowseContent(
 
     // Index raw channels once off the main thread; preserve previous list during recompute to avoid flashing empty.
     var baseIndexedAll by remember { mutableStateOf<List<IndexedChannel>>(emptyList()) }
+    var indexedChannelsRef by remember { mutableStateOf<List<eu.kanade.tachiyomi.data.iptv.IptvChannel>?>(null) }
     LaunchedEffect(channels) {
         val indexed = withContext(Dispatchers.Default) {
             channels.map(::indexIptvChannel)
         }
         baseIndexedAll = indexed
+        indexedChannelsRef = channels
     }
 
     // Keep previous UI snapshot while recomputing filters/facets/sorting off-thread (zero empty-state flash & smooth UI).
     var uiSnapshot by remember { mutableStateOf(IptvUiSnapshot()) }
     LaunchedEffect(
         baseIndexedAll,
+        indexedChannelsRef,
+        isLoadingCache,
+        isRefreshing,
         qualityMap,
         selectedRepoId,
         scopeFilter,
@@ -358,6 +335,7 @@ fun IptvBrowseContent(
         effectiveCountry,
         debouncedQuery,
     ) {
+        val isIndexedReady = baseIndexedAll.isNotEmpty() || (indexedChannelsRef != null && channels.isEmpty() && !isLoadingCache && !isRefreshing)
         val needsFavs = scopeFilter == IptvScopeFilter.FAVORITES
         val needsRecent = scopeFilter == IptvScopeFilter.RECENT
         uiSnapshot = uiSnapshot.copy(isComputing = baseIndexedAll.isNotEmpty())
@@ -419,7 +397,16 @@ fun IptvBrowseContent(
                 if (settings.hideWithoutLogos && ch.logoUrl.isNullOrBlank()) return@filter false
                 if (settings.selectedCountries.isNotEmpty() && ic.countryCodes.none { it in settings.selectedCountries }) return@filter false
                 if (settings.strictLanguageFilter && settings.preferredLanguages.isNotEmpty() && ic.langCodes.none { it in settings.preferredLanguages }) return@filter false
-                if (q.isNotEmpty() && !ic.searchBlob.contains(q)) return@filter false
+                if (q.isNotEmpty()) {
+                    val matches = ch.name.contains(q, ignoreCase = true) ||
+                        ic.displayName.contains(q, ignoreCase = true) ||
+                        ch.groupTitle.contains(q, ignoreCase = true) ||
+                        ic.countryCodes.any { it.contains(q, ignoreCase = true) } ||
+                        ch.country?.contains(q, ignoreCase = true) == true ||
+                        ch.language?.contains(q, ignoreCase = true) == true ||
+                        ch.tvgId?.contains(q, ignoreCase = true) == true
+                    if (!matches) return@filter false
+                }
                 true
             }
 
@@ -471,6 +458,7 @@ fun IptvBrowseContent(
                 groups = groups,
                 recommended = recommended,
                 isComputing = false,
+                hasReadySnapshot = isIndexedReady,
             )
         }
         uiSnapshot = next
@@ -483,8 +471,8 @@ fun IptvBrowseContent(
     val availableLanguages = uiSnapshot.availableLanguages
     val availableCountries = uiSnapshot.availableCountries
 
-    LaunchedEffect(groups, selectedGroup, searchQuery) {
-        if (searchQuery.isNullOrBlank() && selectedGroup != GROUP_ALL_SENTINEL && groups.none { it.first == selectedGroup }) {
+    LaunchedEffect(uiSnapshot.hasReadySnapshot, groups, selectedGroup, searchQuery) {
+        if (uiSnapshot.hasReadySnapshot && searchQuery.isNullOrBlank() && selectedGroup != GROUP_ALL_SENTINEL && groups.none { it.first == selectedGroup }) {
             selectedGroup = GROUP_ALL_SENTINEL
         }
     }
@@ -709,11 +697,11 @@ fun IptvBrowseContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    items(
+                    itemsIndexed(
                         items = groups,
-                        key = { it.first },
-                        contentType = { "iptv_group" },
-                    ) { (group, count) ->
+                        key = { index, item -> if (index == 0) GROUP_ALL_SENTINEL else "grp_${item.first}" },
+                        contentType = { _, _ -> "iptv_group" },
+                    ) { _, (group, count) ->
                         val selected = selectedGroup == group
                         val fg = if (selected) cs.onSecondaryContainer else cs.onSurfaceVariant
                         Surface(

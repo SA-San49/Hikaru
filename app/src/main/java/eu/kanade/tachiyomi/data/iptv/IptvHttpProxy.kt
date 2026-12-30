@@ -5,7 +5,9 @@ import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.CookieJar
+import okhttp3.Credentials
 import okhttp3.Dispatcher
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -55,6 +57,13 @@ object IptvHttpProxy {
         val storedAt: Long,
     )
 
+    private class OriginAuth(
+        val scheme: String,
+        val host: String,
+        val port: Int,
+        val headerValue: String,
+    )
+
     private class Session(
         val id: String,
         val baseUrl: String,
@@ -63,6 +72,7 @@ object IptvHttpProxy {
         val userAgent: String,
         val isHlsHint: Boolean,
         val isDashHint: Boolean,
+        val originAuth: OriginAuth?,
     ) {
         val closed = AtomicBoolean(false)
         val lastHttpError = AtomicInteger(0)
@@ -77,7 +87,6 @@ object IptvHttpProxy {
     private const val SOCKET_SO_TIMEOUT_MS = 15_000
     private const val HEAD_PEEK_BYTES = 4096
     private const val MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
-    private const val MAX_MPD_BYTES = 4 * 1024 * 1024
     private const val MAX_ERR_BODY_BYTES = 2048
     private const val MAX_HEADER_LINES = 64
     private const val MAX_LINE_BYTES = 8192
@@ -88,7 +97,6 @@ object IptvHttpProxy {
     private const val MAX_PREFIX_SCAN = 2048
 
     private val ATTR_URI_REGEX = Regex("URI=\"([^\"]+)\"")
-    private val MPD_BASE_URL_REGEX = Regex("<BaseURL>([^<]+)</BaseURL>", RegexOption.IGNORE_CASE)
     private val HTML_MARKERS = listOf("<!doctype html", "<html", "<head>", "<body", "<script")
 
     private val sessions = ConcurrentHashMap<String, Session>()
@@ -185,6 +193,18 @@ object IptvHttpProxy {
             }
             .build()
 
+        val parsedEntry = url.toHttpUrlOrNull()
+        val hasExplicitAuth = cleanHeaders.keys.any { it.equals("Authorization", ignoreCase = true) }
+        val originAuth = if (!hasExplicitAuth && parsedEntry != null && (parsedEntry.username.isNotEmpty() || parsedEntry.password.isNotEmpty())) {
+            OriginAuth(
+                scheme = parsedEntry.scheme,
+                host = parsedEntry.host,
+                port = parsedEntry.port,
+                headerValue = Credentials.basic(parsedEntry.username, parsedEntry.password, StandardCharsets.UTF_8),
+            )
+        } else {
+            null
+        }
         val session = Session(
             id = id,
             baseUrl = url,
@@ -193,6 +213,7 @@ object IptvHttpProxy {
             userAgent = cleanUa,
             isHlsHint = isHls,
             isDashHint = isDash,
+            originAuth = originAuth,
         )
         sessions[id] = session
         val extHint = when {
@@ -228,7 +249,17 @@ object IptvHttpProxy {
                         while (!ss.isClosed) {
                             val socket = runCatching { ss.accept() }.getOrNull() ?: break
                             runCatching {
-                                workers.execute { handleSocket(socket) }
+                                workers.execute {
+                                    try {
+                                        handleSocket(socket)
+                                    } catch (_: IOException) {
+                                        // Normal client disconnect / broken pipe during channel switch.
+                                    } catch (_: Throwable) {
+                                        // Never let proxy worker failures crash the app process.
+                                    } finally {
+                                        runCatching { socket.close() }
+                                    }
+                                }
                             }.onFailure {
                                 runCatching {
                                     socket.soTimeout = 2_000
@@ -351,7 +382,7 @@ object IptvHttpProxy {
                 it.equals("Referrer", ignoreCase = true) ||
                 it.equals("Origin", ignoreCase = true)
         }
-        val firstResp = try {
+        val firstPair = try {
             executeCall(
                 session = session,
                 url = upstreamUrl,
@@ -366,17 +397,20 @@ object IptvHttpProxy {
             runCatching { sendSimple(output, 502, "Bad Gateway") }
             return
         }
-        if (firstResp == null) {
+        if (firstPair == null) {
             runCatching { sendSimple(output, 502, "Bad Gateway") }
             return
         }
 
         // Auto-heal strict CDNs once: drop Referer/Origin on 401/403, or drop Range on 416.
-        val resp = if (!firstResp.isSuccessful && firstResp.code != 206) {
+        val firstCall = firstPair.first
+        val firstResp = firstPair.second
+        val activePair = if (!firstResp.isSuccessful && firstResp.code != 206) {
             val retryStripRef = hadRefOrOrigin && (firstResp.code == 401 || firstResp.code == 403)
             val retryNoRange = !rangeHeader.isNullOrBlank() && firstResp.code == 416
             if (retryStripRef || retryNoRange) {
-                firstResp.close()
+                runCatching { firstResp.close() }
+                session.inFlight.remove(firstCall)
                 try {
                     executeCall(
                         session = session,
@@ -396,13 +430,16 @@ object IptvHttpProxy {
                     return
                 }
             } else {
-                firstResp
+                firstPair
             }
         } else {
-            firstResp
+            firstPair
         }
 
-        resp.use { r ->
+        val activeCall = activePair.first
+        val resp = activePair.second
+        try {
+            val r = resp
             val code = r.code
             val msg = r.message.ifBlank { statusText(code) }
             val ctHeader = r.header("Content-Type")
@@ -518,15 +555,10 @@ object IptvHttpProxy {
             }
 
             if (maybeDash && looksLikeXml(head)) {
-                val rest = readAtMost(bodyStream, MAX_MPD_BYTES - head.size)
-                val full = ByteArray(head.size + rest.size)
-                System.arraycopy(head, 0, full, 0, head.size)
-                System.arraycopy(rest, 0, full, head.size, rest.size)
-                val rawText = String(full, StandardCharsets.UTF_8)
-                val rewritten = rewriteMpdBaseUrls(rawText, finalUrl, session.id)
-                val outBytes = rewritten.toByteArray(StandardCharsets.UTF_8)
-                writeHeaders(output, 200, "OK", "application/dash+xml", outBytes.size.toLong(), null, null)
-                output.write(outBytes)
+                writeHeaders(output, code, msg, "application/dash+xml", contentLength, acceptRanges, contentRange)
+                output.write(head)
+                output.flush()
+                copyStream(bodyStream, output)
                 output.flush()
                 return
             }
@@ -563,6 +595,9 @@ object IptvHttpProxy {
             output.flush()
             copyStream(bodyStream, output)
             output.flush()
+        } finally {
+            runCatching { resp.close() }
+            session.inFlight.remove(activeCall)
         }
     }
 
@@ -572,16 +607,32 @@ object IptvHttpProxy {
         rangeHeader: String?,
         ifRangeHeader: String?,
         stripRefOrigin: Boolean,
-    ): Response? {
+    ): Pair<Call, Response>? {
         if (session.closed.get()) return null
-        val reqBuilder = Request.Builder().url(url)
+        val parsed = url.toHttpUrlOrNull()
+        val reqUrl = if (parsed != null && (parsed.username.isNotEmpty() || parsed.password.isNotEmpty())) {
+            parsed.newBuilder().username("").password("").build().toString()
+        } else {
+            url
+        }
+        val reqBuilder = Request.Builder().url(reqUrl)
         var hasUa = false
+        var hasAuth = false
         session.headers.forEach { (k, v) ->
             if (stripRefOrigin && (k.equals("Referer", true) || k.equals("Referrer", true) || k.equals("Origin", true))) {
                 return@forEach
             }
             if (k.equals("User-Agent", true)) hasUa = true
+            if (k.equals("Authorization", true)) hasAuth = true
             runCatching { reqBuilder.header(k, v) }
+        }
+        val originAuth = session.originAuth
+        if (!hasAuth && originAuth != null && parsed != null &&
+            parsed.scheme == originAuth.scheme &&
+            parsed.host.equals(originAuth.host, ignoreCase = true) &&
+            parsed.port == originAuth.port
+        ) {
+            reqBuilder.header("Authorization", originAuth.headerValue)
         }
         if (!hasUa && session.userAgent.isNotBlank()) {
             runCatching { reqBuilder.header("User-Agent", session.userAgent) }
@@ -603,9 +654,10 @@ object IptvHttpProxy {
             return null
         }
         return try {
-            call.execute()
-        } finally {
+            call to call.execute()
+        } catch (t: Throwable) {
             session.inFlight.remove(call)
+            throw t
         }
     }
 
@@ -707,15 +759,6 @@ object IptvHttpProxy {
             if (i < lines.lastIndex) out.append('\n')
         }
         return out.toString()
-    }
-
-    private fun rewriteMpdBaseUrls(text: String, baseUrl: String, sessionId: String): String {
-        val baseUri = runCatching { URI(baseUrl) }.getOrNull()
-        return MPD_BASE_URL_REGEX.replace(text) { m ->
-            val abs = resolveAgainst(baseUri, m.groupValues[1].trim()) ?: return@replace m.value
-            val suffix = if (abs.endsWith("/")) "/" else ""
-            "<BaseURL>${encodeProxyUrl("k", sessionId, abs, suffix)}</BaseURL>"
-        }
     }
 
     private fun resolveAgainst(baseUri: URI?, raw: String): String? {

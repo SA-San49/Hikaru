@@ -297,7 +297,7 @@ class PlayerActivity : BaseActivity() {
     private val iptvCatchUpSeq = AtomicLong(0L)
     @Volatile private var iptvCatchingUp: Boolean = false
     @Volatile private var iptvBaseSpeed: Double = 1.0
-    private var iptvSavedMpvProps: Map<String, String>? = null
+    private var iptvSavedMpvProps: MutableMap<String, String>? = null
     private var iptvLivePropsApplied: Boolean = false
     private var iptvReconnectAttempts: Int = 0
     @Volatile private var iptvProxySessionId: String? = null
@@ -1635,6 +1635,7 @@ class PlayerActivity : BaseActivity() {
         val isHttpIptv = isIptv &&
             (video.videoUrl.startsWith("http://", ignoreCase = true) ||
                 video.videoUrl.startsWith("https://", ignoreCase = true)) &&
+            !isDashStreamUrl(video.videoUrl) &&
             !IptvHttpProxy.isOwnProxyUrl(video.videoUrl)
         val proxyReg = if (isHttpIptv && !iptvDirectFallbackUsed) {
             val headerMap = buildIptvHeaderMap(video)
@@ -1740,15 +1741,17 @@ class PlayerActivity : BaseActivity() {
             "demuxer-lavf-o" to "allowed_extensions=ALL,extension_picky=0",
             "demuxer-lavf-hacks" to "yes",
             "demuxer-lavf-propagate-opts" to "yes",
-            "tls-verify" to "no",
             "hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1",
             "vd-lavc-fast" to "yes",
             "vd-lavc-threads" to "0",
             "cookies" to "no",
             "stream-lavf-o" to if (viaProxy) "" else "rw_timeout=15000000,tcp_nodelay=1",
         )
-        if (iptvSavedMpvProps == null) {
-            iptvSavedMpvProps = props.associate { (k, _) -> k to runCatching { MPVLib.getPropertyString(k) }.getOrNull().orEmpty() }
+        val saved = iptvSavedMpvProps ?: LinkedHashMap<String, String>().also { iptvSavedMpvProps = it }
+        props.forEach { (k, _) ->
+            if (!saved.containsKey(k)) {
+                saved[k] = runCatching { MPVLib.getPropertyString(k) }.getOrNull().orEmpty()
+            }
         }
         props.forEach { (key, value) ->
             runCatching { MPVLib.setPropertyString(key, value) }
@@ -1855,7 +1858,6 @@ class PlayerActivity : BaseActivity() {
             // Compatibility & fast decoding defaults matching Hikari's MpvEngine.
             add("demuxer-lavf-hacks" to "yes")
             add("demuxer-lavf-propagate-opts" to "yes")
-            add("tls-verify" to "no")
             add("hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
             add("vd-lavc-fast" to "yes")
             add("vd-lavc-threads" to "0")
@@ -1872,8 +1874,11 @@ class PlayerActivity : BaseActivity() {
             add("demuxer-lavf-o" to demuxerFlags)
             add("stream-lavf-o" to streamLavfOpts)
         }
-        if (iptvSavedMpvProps == null) {
-            iptvSavedMpvProps = props.associate { (k, _) -> k to runCatching { MPVLib.getPropertyString(k) }.getOrNull().orEmpty() }
+        val saved = iptvSavedMpvProps ?: LinkedHashMap<String, String>().also { iptvSavedMpvProps = it }
+        props.forEach { (k, _) ->
+            if (!saved.containsKey(k)) {
+                saved[k] = runCatching { MPVLib.getPropertyString(k) }.getOrNull().orEmpty()
+            }
         }
         props.forEach { (key, value) ->
             runCatching { MPVLib.setPropertyString(key, value) }
@@ -1987,7 +1992,7 @@ class PlayerActivity : BaseActivity() {
             "keep-open" to "yes", "force-seekable" to "auto", "demuxer-lavf-probesize" to "0",
             "demuxer-lavf-analyzeduration" to "0", "demuxer-lavf-o" to "", "stream-lavf-o" to "",
             "network-timeout" to "60", "hls-bitrate" to "max", "hwdec" to hw,
-            "demuxer-lavf-hacks" to "yes", "demuxer-lavf-propagate-opts" to "no", "tls-verify" to "no",
+            "demuxer-lavf-hacks" to "yes", "demuxer-lavf-propagate-opts" to "no", "tls-verify" to "yes",
             "hwdec-codecs" to "h264,hevc,vp8,vp9,mpeg4,mpeg2video,av1",
             "vd-lavc-fast" to "no", "vd-lavc-threads" to "0",
             "vd-lavc-skiploopfilter" to "default", "deinterlace" to "no", "referrer" to "",
