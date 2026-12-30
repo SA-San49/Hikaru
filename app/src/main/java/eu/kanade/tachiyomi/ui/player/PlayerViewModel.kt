@@ -2344,6 +2344,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
         // Pause until everything has loaded
         updatePausedState()
+        activity.resetLivePauseTracking()
         pause(userInitiated = false)
         if (source !is ExternalCatalogueSource && !directVideoMode) {
             kotlinx.coroutines.delay(500)

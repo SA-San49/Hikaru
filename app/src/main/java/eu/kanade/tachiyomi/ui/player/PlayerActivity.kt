@@ -1603,8 +1603,7 @@ class PlayerActivity : BaseActivity() {
         }
 
         val loadId = playerLoadSeq.incrementAndGet()
-        hasUnpausedSinceLoad = false
-        lastMpvKeyEventMs = 0L
+        resetLivePauseTracking()
         // Re-apply saved subtitle properties before every file load. Some mpv
         // runtime defaults can overwrite options set during initialization.
         player.ensureSurfaceSynced()
@@ -1827,6 +1826,11 @@ class PlayerActivity : BaseActivity() {
                 }
             }
         }
+    }
+
+    internal fun resetLivePauseTracking() {
+        hasUnpausedSinceLoad = false
+        lastMpvKeyEventMs = 0L
     }
 
     private fun cancelIptvWatchdogTimer() {
