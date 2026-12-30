@@ -39,6 +39,7 @@ import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.Environment
 import android.os.PowerManager
 import android.util.Rational
@@ -299,6 +300,8 @@ class PlayerActivity : BaseActivity() {
     private var iptvLivePropsApplied: Boolean = false
     private var iptvReconnectAttempts: Int = 0
     private val playerLoadSeq = AtomicLong(0L)
+    @Volatile private var hasUnpausedSinceLoad: Boolean = false
+    @Volatile private var lastMpvKeyEventMs: Long = 0L
     private var iptvWatchdogJob: Job? = null
     private var iptvStableJob: Job? = null
     // <-- AM (CONNECTIONS)
@@ -1019,6 +1022,11 @@ class PlayerActivity : BaseActivity() {
             "interpolation" -> PlayerStats.isInterpolating.value = value
             "pause" -> {
                 if (value && player.paused == true) {
+                    val now = SystemClock.elapsedRealtime()
+                    val fromMpvKey = lastMpvKeyEventMs > 0L && (now - lastMpvKeyEventMs) < 1_000L
+                    if (hasUnpausedSinceLoad || fromMpvKey) {
+                        viewModel.markUserPaused()
+                    }
                     if (viewModel.isLiveStreamMode() && viewModel.isUserPaused()) cancelIptvWatchdogTimer()
                     viewModel.pause(userInitiated = false)
                     runOnUiThread {
@@ -1030,6 +1038,7 @@ class PlayerActivity : BaseActivity() {
                         }
                     }
                 } else if (!value && player.paused == false) {
+                    hasUnpausedSinceLoad = true
                     viewModel.unpause()
                     if (viewModel.isLiveStreamMode()) {
                         if (iptvLiveCatchUp && iptvCatchUpJob?.isActive != true) startIptvCatchUp()
@@ -1344,7 +1353,9 @@ class PlayerActivity : BaseActivity() {
             }
             // other keys should be bound by the user in input.conf ig
             else -> {
-                event?.let { player.onKey(it) }
+                event?.let {
+                    if (player.onKey(it)) lastMpvKeyEventMs = SystemClock.elapsedRealtime()
+                }
                 return super.onKeyDown(keyCode, event)
             }
         }
@@ -1592,6 +1603,8 @@ class PlayerActivity : BaseActivity() {
         }
 
         val loadId = playerLoadSeq.incrementAndGet()
+        hasUnpausedSinceLoad = false
+        lastMpvKeyEventMs = 0L
         // Re-apply saved subtitle properties before every file load. Some mpv
         // runtime defaults can overwrite options set during initialization.
         player.ensureSurfaceSynced()

@@ -315,6 +315,7 @@ class PlayerViewModel @JvmOverloads constructor(
     val pausedState = _pausedState.asStateFlow()
     @Volatile private var userPaused: Boolean = false
     fun isUserPaused(): Boolean = userPaused
+    fun markUserPaused() { userPaused = true }
 
     private val _controlsShown = MutableStateFlow(!playerPreferences.hideControls().get())
     val controlsShown = _controlsShown.asStateFlow()
