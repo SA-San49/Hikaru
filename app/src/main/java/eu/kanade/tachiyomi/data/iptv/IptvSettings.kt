@@ -232,10 +232,23 @@ object IptvChannelMeta {
 
     fun extractLanguageCodes(raw: String?): Set<String> {
         if (raw.isNullOrBlank()) return emptySet()
-        return raw.split(';', ',', '/', '|')
-            .map { normalizeLangCode(it) }
-            .filter { it.isNotEmpty() }
-            .toSet()
+        if (raw.indexOfAny(LANG_DELIMITERS) < 0) {
+            val single = normalizeLangCode(raw)
+            return if (single.isEmpty()) emptySet() else setOf(single)
+        }
+        val out = LinkedHashSet<String>(2)
+        var start = 0
+        val len = raw.length
+        for (i in 0..len) {
+            if (i == len || raw[i] in LANG_DELIMITERS) {
+                if (i > start) {
+                    val code = normalizeLangCode(raw.substring(start, i))
+                    if (code.isNotEmpty()) out.add(code)
+                }
+                start = i + 1
+            }
+        }
+        return if (out.isEmpty()) emptySet() else out
     }
 
     fun formatLanguageLabel(code: String): String {
@@ -245,6 +258,7 @@ object IptvChannelMeta {
         return if (!display.isNullOrBlank() && !display.equals(norm, true)) display else norm.uppercase(Locale.US)
     }
 
+    private val LANG_DELIMITERS = charArrayOf(';', ',', '/', '|')
     private val MULTI_CODE_SPLIT = Regex("[;,/|\\s]+")
 
     fun isValidRegionCode(raw: String?): Boolean {
@@ -254,7 +268,12 @@ object IptvChannelMeta {
 
     fun extractCountryCodes(raw: String?): Set<String> {
         if (raw.isNullOrBlank()) return emptySet()
-        return raw.split(MULTI_CODE_SPLIT)
+        val trimmed = raw.trim()
+        if (trimmed.length == 2 && trimmed[0].isLetter() && trimmed[1].isLetter()) {
+            val upper = trimmed.uppercase(Locale.US)
+            return if (isValidRegionCode(upper)) setOf(upper) else emptySet()
+        }
+        return trimmed.split(MULTI_CODE_SPLIT)
             .map { it.trim().uppercase(Locale.US) }
             .filter { isValidRegionCode(it) }
             .toSet()
@@ -276,14 +295,15 @@ object IptvChannelMeta {
         effectiveCountry: String?,
         qualityHeight: Int,
         langCodes: Set<String>,
+        countryCodes: Set<String> = extractCountryCodes(channel.country),
+        isUndefined: Boolean = isUndefinedGroup(channel.groupTitle),
     ): Int {
         var score = 0
-        val chCountries = extractCountryCodes(channel.country)
-        if (!effectiveCountry.isNullOrBlank() && effectiveCountry in chCountries) score += 120
+        if (!effectiveCountry.isNullOrBlank() && effectiveCountry in countryCodes) score += 120
         if (settings.preferredLanguages.isNotEmpty() && langCodes.any { it in settings.preferredLanguages }) score += 80
         if (!channel.isVod) score += 15
         if (!channel.logoUrl.isNullOrBlank()) score += 10
-        if (!isUndefinedGroup(channel.groupTitle)) score += 8
+        if (!isUndefined) score += 8
         score += when {
             qualityHeight >= 2160 -> 20
             qualityHeight >= 1080 -> 16

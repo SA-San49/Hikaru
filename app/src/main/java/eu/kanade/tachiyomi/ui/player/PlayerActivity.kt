@@ -73,6 +73,7 @@ import eu.kanade.tachiyomi.animesource.model.ChapterType
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SerializableHoster.Companion.serialize
 import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.data.iptv.IptvHttpProxy
 import eu.kanade.tachiyomi.data.iptv.IptvLatencyProfile
 import kotlinx.coroutines.Job
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
@@ -299,6 +300,9 @@ class PlayerActivity : BaseActivity() {
     private var iptvSavedMpvProps: Map<String, String>? = null
     private var iptvLivePropsApplied: Boolean = false
     private var iptvReconnectAttempts: Int = 0
+    @Volatile private var iptvProxySessionId: String? = null
+    private var iptvDirectFallbackUsed: Boolean = false
+    private var iptvLastVideoUrl: String? = null
     private val playerLoadSeq = AtomicLong(0L)
     @Volatile private var hasUnpausedSinceLoad: Boolean = false
     @Volatile private var lastMpvKeyEventMs: Long = 0L
@@ -358,6 +362,8 @@ class PlayerActivity : BaseActivity() {
             isLiveStream = isLiveStream,
         )
         iptvReconnectAttempts = 0
+        iptvDirectFallbackUsed = false
+        iptvLastVideoUrl = null
         setVideo(videos.firstOrNull { it.preferred } ?: videos.first(), 0L)
         setIntent(intent)
         return true
@@ -524,6 +530,7 @@ class PlayerActivity : BaseActivity() {
     override fun onDestroy() {
         stopIptvWatchdog()
         stopIptvCatchUp()
+        releaseIptvProxy()
         player.isExiting = true
         PlayerStats.reset()
 
@@ -1592,15 +1599,28 @@ class PlayerActivity : BaseActivity() {
     }
 
     fun setVideo(video: Video?, position: Long? = null) {
+        setVideoInternal(video, position, keepFallbackState = false)
+    }
+
+    private fun setVideoInternal(video: Video?, position: Long? = null, keepFallbackState: Boolean = false) {
         if (player.isExiting) return
         if (video == null) return
 
         if (!player.isReadyForPlayback) {
             player.queueOrPlayVideo(video, position) { v, pos ->
-                runOnUiThread { setVideo(v, pos) }
+                runOnUiThread { setVideoInternal(v, pos, keepFallbackState) }
             }
             return
         }
+
+        if (!keepFallbackState && iptvLastVideoUrl != video.videoUrl) {
+            iptvDirectFallbackUsed = false
+            iptvReconnectAttempts = 0
+        }
+        iptvLastVideoUrl = video.videoUrl
+
+        // Release any previous channel proxy session so stale segment requests stop immediately.
+        releaseIptvProxy()
 
         val loadId = playerLoadSeq.incrementAndGet()
         resetLivePauseTracking()
@@ -1610,15 +1630,50 @@ class PlayerActivity : BaseActivity() {
         player.applySubtitlePreferences()
         MPVLib.setPropertyString("audio-display", "no")
         MPVLib.setPropertyString("vid", "auto")
+
+        val isIptv = viewModel.isIptvMode()
+        val isHttpIptv = isIptv &&
+            (video.videoUrl.startsWith("http://", ignoreCase = true) ||
+                video.videoUrl.startsWith("https://", ignoreCase = true)) &&
+            !IptvHttpProxy.isOwnProxyUrl(video.videoUrl)
+        val proxyReg = if (isHttpIptv && !iptvDirectFallbackUsed) {
+            val headerMap = buildIptvHeaderMap(video)
+            val ua = headerMap.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                ?: networkHelper.defaultUserAgentProvider()
+            IptvHttpProxy.register(
+                url = video.videoUrl,
+                baseClient = networkHelper.client,
+                headers = headerMap,
+                userAgent = ua,
+                isHls = isHlsStreamUrl(video.videoUrl),
+                isDash = isDashStreamUrl(video.videoUrl),
+            )?.also { iptvProxySessionId = it.sessionId }
+        } else {
+            null
+        }
+        val viaProxy = proxyReg != null
+
         if (viewModel.isLiveStreamMode()) {
-            applyIptvLiveOptions(video)
+            applyIptvLiveOptions(video, viaProxy = viaProxy)
         } else {
             stopIptvCatchUp()
             restoreNonLiveMpvOptions()
-            applyTelegramStreamingOptions(video)
+            if (isIptv) {
+                applyIptvVodCompatOptions(viaProxy = viaProxy)
+            } else {
+                applyTelegramStreamingOptions(video)
+            }
         }
-        // Apply per-video headers after restoring non-live defaults so IPTV VOD referrer is preserved.
-        setHttpOptions(video)
+        if (viaProxy) {
+            // Proxy attaches User-Agent, Referer, and Origin upstream on every hop (manifests/keys/segments).
+            runCatching {
+                MPVLib.setPropertyString("http-header-fields", "")
+                MPVLib.setPropertyString("referrer", "")
+            }
+        } else {
+            // Apply per-video headers after restoring non-live defaults so IPTV VOD referrer is preserved.
+            setHttpOptions(video)
+        }
 
         // Set mime-type for TV or if provided
         val mime = video.mimeType ?: if (isTv) "video/mp4" else null
@@ -1659,9 +1714,46 @@ class PlayerActivity : BaseActivity() {
                 torrentLinkHandler(video.videoUrl, video.quality)
             }
         } else {
-            MPVLib.command(arrayOf("loadfile", parseVideoUrl(video.videoUrl)))
+            val targetUrl = proxyReg?.proxyUrl ?: parseVideoUrl(video.videoUrl)
+            MPVLib.command(arrayOf("loadfile", targetUrl))
         }
         updateDiscordRPC(exitingPlayer = false)
+    }
+
+    private fun buildIptvHeaderMap(video: Video): Map<String, String> {
+        val rawHeaders = video.headers ?: return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        rawHeaders.toMultimap().forEach { (k, values) ->
+            values.firstOrNull()?.takeIf { it.isNotBlank() }?.let { map[k] = it }
+        }
+        return map
+    }
+
+    private fun releaseIptvProxy() {
+        val sid = iptvProxySessionId
+        iptvProxySessionId = null
+        IptvHttpProxy.unregister(sid)
+    }
+
+    private fun applyIptvVodCompatOptions(viaProxy: Boolean) {
+        val props = listOf(
+            "demuxer-lavf-o" to "allowed_extensions=ALL,extension_picky=0",
+            "demuxer-lavf-hacks" to "yes",
+            "demuxer-lavf-propagate-opts" to "yes",
+            "tls-verify" to "no",
+            "hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1",
+            "vd-lavc-fast" to "yes",
+            "vd-lavc-threads" to "0",
+            "cookies" to "no",
+            "stream-lavf-o" to if (viaProxy) "" else "rw_timeout=15000000,tcp_nodelay=1",
+        )
+        if (iptvSavedMpvProps == null) {
+            iptvSavedMpvProps = props.associate { (k, _) -> k to runCatching { MPVLib.getPropertyString(k) }.getOrNull().orEmpty() }
+        }
+        props.forEach { (key, value) ->
+            runCatching { MPVLib.setPropertyString(key, value) }
+        }
+        iptvLivePropsApplied = true
     }
 
     private fun torrentLinkHandler(videoUrl: String, quality: String) {
@@ -1728,26 +1820,23 @@ class PlayerActivity : BaseActivity() {
         return path.endsWith(".mpd") || clean.contains("format=mpd") || clean.contains("output=mpd")
     }
 
-    private fun applyIptvLiveOptions(video: Video) {
+    private fun applyIptvLiveOptions(video: Video, viaProxy: Boolean = iptvProxySessionId != null) {
         val p = iptvLatencyProfile
         val isHttp = video.videoUrl.startsWith("http", ignoreCase = true)
         val isHls = isHlsStreamUrl(video.videoUrl)
         val isDash = isDashStreamUrl(video.videoUrl)
         val isAdaptive = isHls || isDash
         val rwMicros = p.timeoutSecs * 1_000_000L
-        // Never set reconnect_at_eof=1 on HTTP/HLS streams: FFmpeg treats normal
-        // playlist/segment EOF as a dropped socket and loops forever trying to reconnect.
+        // Allow disguised HLS manifests/segments (.jpg/.png/.txt/extensionless) and drop http_multiple=1
+        // which breaks single-connection IPTV servers with 403/503 or stalls.
         val demuxerFlags = when {
-            // Keep HLS fflags clean (no +discardcorrupt) and enable keep-alive + parallel segment fetches
-            // so live channels start faster on high-latency links without altering buffer settings.
-            isHls -> "http_persistent=1,http_multiple=1"
-            isDash -> ""
-            p == IptvLatencyProfile.ULTRA_FAST -> "fflags=+nobuffer+genpts"
-            else -> "fflags=+genpts"
+            viaProxy || isAdaptive -> "allowed_extensions=ALL,extension_picky=0"
+            p == IptvLatencyProfile.ULTRA_FAST -> "allowed_extensions=ALL,extension_picky=0,fflags=+nobuffer+genpts"
+            else -> "allowed_extensions=ALL,extension_picky=0,fflags=+genpts"
         }
+        // NEVER run FFmpeg reconnect loop in front of local IptvHttpProxy (Connection: close).
         val streamLavfOpts = when {
-            !isHttp -> ""
-            // Adaptive demuxers (HLS/DASH) manage manifest reloads and segment retries natively.
+            !isHttp || viaProxy -> ""
             isAdaptive -> "rw_timeout=$rwMicros,tcp_nodelay=1"
             iptvAutoReconnect -> "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=${p.reconnectDelayMax},rw_timeout=$rwMicros,tcp_nodelay=1"
             else -> "rw_timeout=$rwMicros,tcp_nodelay=1"
@@ -1763,6 +1852,13 @@ class PlayerActivity : BaseActivity() {
             add("demuxer-max-back-bytes" to "${p.backBytes}")
             add("demuxer-lavf-probesize" to "${p.probeSize}")
             add("demuxer-lavf-analyzeduration" to p.analyzeSecs)
+            // Compatibility & fast decoding defaults matching Hikari's MpvEngine.
+            add("demuxer-lavf-hacks" to "yes")
+            add("demuxer-lavf-propagate-opts" to "yes")
+            add("tls-verify" to "no")
+            add("hwdec-codecs" to "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
+            add("vd-lavc-fast" to "yes")
+            add("vd-lavc-threads" to "0")
             // Always pick the highest-quality HLS variant so channels never appear artificially blocky.
             add("hls-bitrate" to "max")
             add("vd-lavc-skiploopfilter" to "default")
@@ -1789,9 +1885,34 @@ class PlayerActivity : BaseActivity() {
 
     private fun startIptvWatchdog(video: Video, expectedLoadId: Long = playerLoadSeq.get()) {
         cancelIptvWatchdogTimer()
-        val timeoutMs = (iptvLatencyProfile.timeoutSecs.coerceAtLeast(10) + 6) * 1_000L
+        val timeoutMs = (iptvLatencyProfile.timeoutSecs.coerceAtLeast(8) + 4) * 1_000L
+        val pollMs = 1_000L
+        val maxTicks = ((timeoutMs + pollMs - 1) / pollMs).toInt()
         iptvWatchdogJob = lifecycleScope.launchIO {
-            delay(timeoutMs)
+            var deadProxyError: IptvHttpProxy.ProxyError? = null
+            for (tick in 1..maxTicks) {
+                delay(pollMs)
+                if (
+                    player.isExiting ||
+                    viewModel.isUserPaused() ||
+                    !viewModel.isLiveStreamMode() ||
+                    playerLoadSeq.get() != expectedLoadId ||
+                    viewModel.currentVideo.value != video
+                ) {
+                    return@launchIO
+                }
+                val hasVideo = (MPVLib.getPropertyInt("width") ?: 0) > 0
+                val hasPos = (player.timePos ?: 0) > 0
+                if (hasVideo || hasPos) return@launchIO
+                val proxyErr = IptvHttpProxy.lastError(iptvProxySessionId)
+                if (proxyErr != null && proxyErr.isPermanentHttp) {
+                    deadProxyError = proxyErr
+                    break
+                }
+                if (tick == maxTicks && proxyErr != null) {
+                    deadProxyError = proxyErr
+                }
+            }
             if (
                 player.isExiting ||
                 viewModel.isUserPaused() ||
@@ -1814,14 +1935,25 @@ class PlayerActivity : BaseActivity() {
                     ) {
                         return@withUIContext
                     }
-                    if (iptvAutoReconnect && iptvReconnectAttempts < 1) {
+                    if (deadProxyError != null && deadProxyError.isPermanentHttp) {
+                        releaseIptvProxy()
+                        viewModel.updateIsLoadingEpisode(false)
+                        viewModel.isLoading.update { false }
+                        showToast(deadProxyError.userMessage())
+                        return@withUIContext
+                    }
+                    if (iptvProxySessionId != null && !iptvDirectFallbackUsed) {
+                        iptvDirectFallbackUsed = true
+                        setVideoInternal(video, 0L, keepFallbackState = true)
+                    } else if (iptvAutoReconnect && iptvReconnectAttempts < 1) {
                         iptvReconnectAttempts++
+                        iptvDirectFallbackUsed = false
                         showToast("Stream slow to respond, retrying...")
-                        setVideo(video, 0L)
+                        setVideoInternal(video, 0L, keepFallbackState = true)
                     } else {
                         viewModel.updateIsLoadingEpisode(false)
                         viewModel.isLoading.update { false }
-                        showToast("Channel timed out or may be offline / geo-blocked")
+                        showToast(deadProxyError?.userMessage() ?: "Channel timed out or may be offline / geo-blocked")
                     }
                 }
             }
@@ -1855,7 +1987,10 @@ class PlayerActivity : BaseActivity() {
             "keep-open" to "yes", "force-seekable" to "auto", "demuxer-lavf-probesize" to "0",
             "demuxer-lavf-analyzeduration" to "0", "demuxer-lavf-o" to "", "stream-lavf-o" to "",
             "network-timeout" to "60", "hls-bitrate" to "max", "hwdec" to hw,
-            "vd-lavc-skiploopfilter" to "default", "deinterlace" to "no", "referrer" to "", 
+            "demuxer-lavf-hacks" to "yes", "demuxer-lavf-propagate-opts" to "no", "tls-verify" to "no",
+            "hwdec-codecs" to "h264,hevc,vp8,vp9,mpeg4,mpeg2video,av1",
+            "vd-lavc-fast" to "no", "vd-lavc-threads" to "0",
+            "vd-lavc-skiploopfilter" to "default", "deinterlace" to "no", "referrer" to "",
         )
         defaults.forEach { (k, fallback) ->
             val v = saved?.get(k)?.takeIf { it.isNotEmpty() } ?: fallback
@@ -2264,6 +2399,13 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun endFile(eofReached: Boolean) {
+        if (eofReached && viewModel.isIptvMode()) {
+            val proxyErr = IptvHttpProxy.lastError(iptvProxySessionId)
+            if (proxyErr != null) {
+                onVideoError(proxyErr.userMessage())
+                return
+            }
+        }
         if (eofReached && playerPreferences.autoplayEnabled().get()) {
             viewModel.changeEpisode(previous = false, autoPlay = true)
         }
@@ -2271,26 +2413,47 @@ class PlayerActivity : BaseActivity() {
     fun onVideoError(errorMessage: String) {
         if (player.isExiting) return
         stopIptvWatchdog()
-        if (viewModel.isLiveStreamMode() && iptvAutoReconnect && iptvReconnectAttempts < 1) {
+        if (viewModel.isIptvMode()) {
+            val proxyErr = IptvHttpProxy.lastError(iptvProxySessionId)
             val active = viewModel.currentVideo.value
-            if (active != null) {
-                iptvReconnectAttempts++
-                logcat(LogPriority.WARN) { "IPTV live error, retrying once: $errorMessage" }
-                setVideo(active, 0L)
+            if (proxyErr != null && proxyErr.isPermanentHttp) {
+                releaseIptvProxy()
+                val msg = proxyErr.userMessage()
+                logcat(LogPriority.ERROR) { "IPTV permanent error: $msg ($errorMessage)" }
+                showToast(msg)
+                viewModel.setCurrentVideoError()
+                viewModel.updateIsLoadingEpisode(false)
+                viewModel.isLoading.value = false
+                viewModel.setIsStopped(true)
                 return
             }
-        }
-        logcat(LogPriority.ERROR) { errorMessage }
-        showToast(errorMessage)
-
-        viewModel.setCurrentVideoError()
-
-        if (viewModel.isIptvMode()) {
+            if (iptvProxySessionId != null && !iptvDirectFallbackUsed && active != null) {
+                iptvDirectFallbackUsed = true
+                logcat(LogPriority.WARN) { "IPTV proxy failed (${proxyErr?.userMessage() ?: errorMessage}), trying direct stream" }
+                setVideoInternal(active, 0L, keepFallbackState = true)
+                return
+            }
+            if (viewModel.isLiveStreamMode() && iptvAutoReconnect && iptvReconnectAttempts < 1 && active != null) {
+                iptvReconnectAttempts++
+                iptvDirectFallbackUsed = false
+                logcat(LogPriority.WARN) { "IPTV live error, retrying once: ${proxyErr?.userMessage() ?: errorMessage}" }
+                setVideoInternal(active, 0L, keepFallbackState = true)
+                return
+            }
+            releaseIptvProxy()
+            val finalMsg = proxyErr?.userMessage() ?: errorMessage
+            logcat(LogPriority.ERROR) { "IPTV error: $finalMsg" }
+            showToast(finalMsg)
+            viewModel.setCurrentVideoError()
             viewModel.updateIsLoadingEpisode(false)
             viewModel.isLoading.value = false
             viewModel.setIsStopped(true)
             return
         }
+        logcat(LogPriority.ERROR) { errorMessage }
+        showToast(errorMessage)
+
+        viewModel.setCurrentVideoError()
 
         if (playerPreferences.switchOnFailure().get()) {
             if (!viewModel.loadBestVideo()) {
