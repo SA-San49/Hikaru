@@ -429,6 +429,10 @@ object IptvHttpProxy {
                 output.flush()
                 return
             }
+            if (!session.closed.get() && (kind == Kind.ENTRY || kind == Kind.PLAYLIST)) {
+                session.lastHttpError.set(0)
+                session.lastErrorDetail.set(null)
+            }
 
             if (method == "HEAD") {
                 val safeCt = if (ctLower.startsWith("image/") && kind == Kind.SEGMENT) "video/mp2t" else ctHeader
@@ -536,14 +540,23 @@ object IptvHttpProxy {
                 return
             }
 
-            val (skipOffset, normalizedMime) = unwrapDisguisedMedia(head, ctLower)
+            val (skipOffset, normalizedMime) = if (rangeFromZero) {
+                unwrapDisguisedMedia(head, ctLower)
+            } else {
+                0 to null
+            }
             val safeCt = normalizedMime ?: if (ctLower.startsWith("image/") && kind == Kind.SEGMENT) "video/mp2t" else ctHeader
             val adjustedLen = when {
                 skipOffset > 0 && contentLength != null && contentLength >= skipOffset -> contentLength - skipOffset
                 skipOffset > 0 -> null
                 else -> contentLength
             }
-            writeHeaders(output, code, msg, safeCt, adjustedLen, acceptRanges, contentRange)
+            // Stripping prefix bytes shifts byte offsets, so downgrade 206 and omit range headers.
+            val outCode = if (skipOffset > 0 && code == 206) 200 else code
+            val outMsg = if (skipOffset > 0 && code == 206) "OK" else msg
+            val outAcceptRanges = if (skipOffset > 0) null else acceptRanges
+            val outContentRange = if (skipOffset > 0) null else contentRange
+            writeHeaders(output, outCode, outMsg, safeCt, adjustedLen, outAcceptRanges, outContentRange)
             if (skipOffset < head.size) {
                 output.write(head, skipOffset, head.size - skipOffset)
             }
