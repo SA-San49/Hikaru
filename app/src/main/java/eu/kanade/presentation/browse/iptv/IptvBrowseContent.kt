@@ -286,6 +286,7 @@ fun IptvBrowseContent(
                     ic.displayName.contains(query, true) ||
                     ch.groupTitle.contains(query, true) ||
                     ic.countryCode?.contains(query, true) == true ||
+                    ch.country?.contains(query, true) == true ||
                     ch.language?.contains(query, true) == true ||
                     ch.tvgId?.contains(query, true) == true
                 if (!matches) return@filter false
@@ -321,8 +322,10 @@ fun IptvBrowseContent(
         filteredWithoutGroup.forEach { ic -> counts[ic.channel.groupTitle] = (counts[ic.channel.groupTitle] ?: 0) + 1 }
         listOf(GROUP_ALL_SENTINEL to filteredWithoutGroup.size) + counts.entries.sortedByDescending { it.value }.map { it.key to it.value }
     }
-    LaunchedEffect(groups, selectedGroup) {
-        if (selectedGroup != GROUP_ALL_SENTINEL && groups.none { it.first == selectedGroup }) selectedGroup = GROUP_ALL_SENTINEL
+    LaunchedEffect(groups, selectedGroup, searchQuery) {
+        if (searchQuery.isNullOrBlank() && selectedGroup != GROUP_ALL_SENTINEL && groups.none { it.first == selectedGroup }) {
+            selectedGroup = GROUP_ALL_SENTINEL
+        }
     }
 
     val filteredChannels = remember(filteredWithoutGroup, selectedGroup) {

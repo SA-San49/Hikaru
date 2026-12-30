@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,6 +45,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class IptvRepository(
@@ -223,7 +225,7 @@ class IptvRepository(
             if (channelListVersion.get() != expectedVersion) return
             // Generate preview cache once for pre-upgrade caches so future opens are instant.
             val previewFile = previewCacheFileFor(repo.id)
-            if (!previewFile.exists() && decoded.isNotEmpty()) {
+            if (!previewFile.exists() && decoded.isNotEmpty() && channelListVersion.get() == expectedVersion) {
                 runCatching { writeAtomic(previewFile, json.encodeToString(decoded.take(INITIAL_CHANNEL_SLICE))) }
             }
             merged.addAll(decoded)
@@ -356,20 +358,22 @@ class IptvRepository(
             val nextRecents = _recentIds.value.filterNot { it in removedIds }
             // Persist state BEFORE deleting cache so a failed save never leaves an empty restored repo.
             persistStateSnapshot(nextRepos, nextFavorites, nextRecents)
-            val (nextVersion, shouldRestartCacheLoad) = synchronized(channelPublishLock) {
-                val wasLoadingCache = cacheLoadJob?.isActive == true
+            val (nextVersion, prevCacheJob) = synchronized(channelPublishLock) {
+                val activeJob = cacheLoadJob?.takeIf { it.isActive }
                 val ver = channelListVersion.incrementAndGet()
                 _repos.value = nextRepos
                 _favoriteIds.value = nextFavorites
                 _recentIds.value = nextRecents
                 _channels.value = _channels.value.filterNot { it.repoId == repoId }
                 repoGenerations.remove(repoId)
-                ver to wasLoadingCache
+                ver to activeJob
             }
-            withContext(Dispatchers.IO) {
+            // Wait for any in-flight preview writer to stop before deleting cache/preview files.
+            withContext(NonCancellable + Dispatchers.IO) {
+                prevCacheJob?.cancelAndJoin()
                 cacheFileFor(repoId).delete()
                 previewCacheFileFor(repoId).delete()
-                if (shouldRestartCacheLoad) {
+                if (prevCacheJob != null) {
                     startFullCacheLoadLocked(nextRepos.filter { it.isVisible }, nextVersion)
                 }
             }
@@ -570,6 +574,7 @@ class IptvRepository(
     }
 
     private suspend fun refreshRepoInternal(repo: IptvRepo, generation: Long) {
+        val emittedInitialBatch = AtomicBoolean(false)
         try {
             val emitProgressive = repo.isVisible && !cacheFileFor(repo.id).exists() && _channels.value.none { it.repoId == repo.id }
             val fetchResult = withContext(Dispatchers.IO) {
@@ -587,8 +592,10 @@ class IptvRepository(
                                     synchronized(channelPublishLock) {
                                         val isStillVisible = _repos.value.firstOrNull { it.id == repo.id }?.isVisible == true
                                         if (isStillVisible && (repoGenerations[repo.id] ?: 0L) == generation) {
-                                            _channels.update { current ->
-                                                if (current.none { it.repoId == repo.id }) current + batch else current
+                                            val current = _channels.value
+                                            if (current.none { it.repoId == repo.id }) {
+                                                _channels.value = current + batch
+                                                emittedInitialBatch.set(true)
                                             }
                                         }
                                     }
@@ -633,6 +640,9 @@ class IptvRepository(
                 }
             }
         } catch (e: CancellationException) {
+            if (emittedInitialBatch.get()) {
+                removeProvisionalBatch(repo.id, generation)
+            }
             throw e
         } catch (e: Exception) {
             val safeMessage = IptvRepoUrlHelper.redactTextCredentials(
@@ -642,10 +652,30 @@ class IptvRepository(
             )
             logcat(LogPriority.ERROR) { "IPTV refresh failed for ${repo.name} (${e::class.simpleName}): $safeMessage" }
             stateMutex.withLock {
+                val hasCache = withContext(Dispatchers.IO) { cacheFileFor(repo.id).exists() }
+                synchronized(channelPublishLock) {
+                    if (emittedInitialBatch.get() && !hasCache && (repoGenerations[repo.id] ?: 0L) == generation) {
+                        _channels.value = _channels.value.filterNot { it.repoId == repo.id }
+                    }
+                }
                 if (_repos.value.none { it.id == repo.id } || (repoGenerations[repo.id] ?: 0L) != generation) return
                 val nextRepos = _repos.value.map { if (it.id == repo.id) it.copy(lastError = safeMessage) else it }
                 runCatching { persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value) }
                 _repos.value = nextRepos
+            }
+        }
+    }
+
+    private suspend fun removeProvisionalBatch(repoId: String, generation: Long) {
+        withContext(NonCancellable) {
+            stateMutex.withLock {
+                val hasCache = withContext(Dispatchers.IO) { cacheFileFor(repoId).exists() }
+                if (hasCache) return@withLock
+                synchronized(channelPublishLock) {
+                    if ((repoGenerations[repoId] ?: 0L) == generation) {
+                        _channels.value = _channels.value.filterNot { it.repoId == repoId }
+                    }
+                }
             }
         }
     }

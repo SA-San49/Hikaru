@@ -62,8 +62,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -178,8 +180,15 @@ private fun IptvRepoListItem(
         repo.lastUpdatedMs > 0L -> Color(0xFF4CAF50)
         else -> MaterialTheme.colorScheme.primary
     }
-    val updatedLabel = remember(repo.lastUpdatedMs) {
-        if (repo.lastUpdatedMs > 0L) formatRelativeTime(repo.lastUpdatedMs) else "Not synced"
+    val nowMs by produceState(initialValue = System.currentTimeMillis(), repo.lastUpdatedMs) {
+        if (repo.lastUpdatedMs <= 0L) return@produceState
+        while (true) {
+            delay(60_000L)
+            value = System.currentTimeMillis()
+        }
+    }
+    val updatedLabel = remember(repo.lastUpdatedMs, nowMs) {
+        if (repo.lastUpdatedMs > 0L) formatRelativeTime(repo.lastUpdatedMs, nowMs) else "Not synced"
     }
 
     ElevatedCard(
@@ -317,8 +326,8 @@ private fun IptvMetaPill(text: String, bg: Color, fg: Color) {
 
 private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
-private fun formatRelativeTime(timestampMs: Long): String {
-    val diff = (System.currentTimeMillis() - timestampMs).coerceAtLeast(0L)
+private fun formatRelativeTime(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    val diff = (nowMs - timestampMs).coerceAtLeast(0L)
     val mins = diff / 60_000L
     return when {
         mins < 1L -> "Just now"
