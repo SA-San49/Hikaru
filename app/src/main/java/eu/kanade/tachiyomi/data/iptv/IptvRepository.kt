@@ -64,6 +64,8 @@ class IptvRepository(
     @Volatile private var lastGeoFailureMs: Long = 0L
     private val stateMutex = Mutex()
     private val refreshMutex = Mutex()
+    // Lock order invariant: stateMutex (outer) -> fileWriteMutex (inner). Never acquire stateMutex inside fileWriteMutex.
+    private val fileWriteMutex = Mutex()
     // Lock order invariant: whenever both locks are acquired, always acquire stateMutex outer
     // and channelPublishLock inner to serialize freshness/visibility checks with _channels writes.
     private val channelPublishLock = Any()
@@ -224,9 +226,14 @@ class IptvRepository(
             }.getOrNull() ?: continue
             if (channelListVersion.get() != expectedVersion) return
             // Generate preview cache once for pre-upgrade caches so future opens are instant.
-            val previewFile = previewCacheFileFor(repo.id)
-            if (!previewFile.exists() && decoded.isNotEmpty() && channelListVersion.get() == expectedVersion) {
-                runCatching { writeAtomic(previewFile, json.encodeToString(decoded.take(INITIAL_CHANNEL_SLICE))) }
+            // Serialize with refresh commits and deletion so writers never share temp files or overwrite newer previews.
+            if (decoded.isNotEmpty()) {
+                fileWriteMutex.withLock {
+                    val previewFile = previewCacheFileFor(repo.id)
+                    if (!previewFile.exists() && channelListVersion.get() == expectedVersion) {
+                        runCatching { writeAtomic(previewFile, json.encodeToString(decoded.take(INITIAL_CHANNEL_SLICE))) }
+                    }
+                }
             }
             merged.addAll(decoded)
             loadedRepoIds.add(repo.id)
@@ -371,8 +378,10 @@ class IptvRepository(
             // Wait for any in-flight preview writer to stop before deleting cache/preview files.
             withContext(NonCancellable + Dispatchers.IO) {
                 prevCacheJob?.cancelAndJoin()
-                cacheFileFor(repoId).delete()
-                previewCacheFileFor(repoId).delete()
+                fileWriteMutex.withLock {
+                    cacheFileFor(repoId).delete()
+                    previewCacheFileFor(repoId).delete()
+                }
                 if (prevCacheJob != null) {
                     startFullCacheLoadLocked(nextRepos.filter { it.isVisible }, nextVersion)
                 }
@@ -628,8 +637,12 @@ class IptvRepository(
                     }
                 }
                 withContext(Dispatchers.IO) {
-                    writeAtomic(cacheFileFor(repo.id), json.encodeToString(fetchResult.channels))
-                    writeAtomic(previewCacheFileFor(repo.id), json.encodeToString(fetchResult.channels.take(INITIAL_CHANNEL_SLICE)))
+                    val fullPayload = json.encodeToString(fetchResult.channels)
+                    val previewPayload = json.encodeToString(fetchResult.channels.take(INITIAL_CHANNEL_SLICE))
+                    fileWriteMutex.withLock {
+                        writeAtomic(cacheFileFor(repo.id), fullPayload)
+                        writeAtomic(previewCacheFileFor(repo.id), previewPayload)
+                    }
                 }
                 persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
                 val cachedChannels = withContext(Dispatchers.IO) { loadCachedChannelsLocked(nextRepos) }
@@ -856,7 +869,7 @@ class IptvRepository(
 
     private fun writeAtomic(target: File, content: String) {
         storageDir.mkdirs()
-        val tmp = File(target.parentFile, "${target.name}.tmp")
+        val tmp = File.createTempFile("${target.name}.", ".tmp", target.parentFile)
         try {
             FileOutputStream(tmp).use { fos ->
                 fos.write(content.toByteArray(Charsets.UTF_8))

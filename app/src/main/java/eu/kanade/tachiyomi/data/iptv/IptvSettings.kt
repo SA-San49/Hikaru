@@ -245,9 +245,19 @@ object IptvChannelMeta {
         return if (!display.isNullOrBlank() && !display.equals(norm, true)) display else norm.uppercase(Locale.US)
     }
 
+    private val MULTI_CODE_SPLIT = Regex("[;,/|\\s]+")
+
     fun isValidRegionCode(raw: String?): Boolean {
         val clean = raw?.trim()?.uppercase(Locale.US) ?: return false
         return clean.length == 2 && clean.all { it in 'A'..'Z' }
+    }
+
+    fun extractCountryCodes(raw: String?): Set<String> {
+        if (raw.isNullOrBlank()) return emptySet()
+        return raw.split(MULTI_CODE_SPLIT)
+            .map { it.trim().uppercase(Locale.US) }
+            .filter { isValidRegionCode(it) }
+            .toSet()
     }
 
     fun formatCountryLabel(code: String): String {
@@ -268,8 +278,8 @@ object IptvChannelMeta {
         langCodes: Set<String>,
     ): Int {
         var score = 0
-        val chCountry = channel.country?.trim()?.uppercase(Locale.US)
-        if (!effectiveCountry.isNullOrBlank() && chCountry == effectiveCountry) score += 120
+        val chCountries = extractCountryCodes(channel.country)
+        if (!effectiveCountry.isNullOrBlank() && effectiveCountry in chCountries) score += 120
         if (settings.preferredLanguages.isNotEmpty() && langCodes.any { it in settings.preferredLanguages }) score += 80
         if (!channel.isVod) score += 15
         if (!channel.logoUrl.isNullOrBlank()) score += 10

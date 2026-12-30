@@ -222,5 +222,8 @@ class IptvParserTest {
         val strictOnly = IptvFilterSettings(strictLanguageFilter = true)
         assertTrue(strictOnly.hasActiveChanges())
         assertFalse(strictOnly.resetFiltersOnly().strictLanguageFilter)
+        assertEquals(setOf("US", "CA", "GB"), IptvChannelMeta.extractCountryCodes("US;ca, GB"))
+        val multiCountryCh = base.copy(country = "US;IN")
+        assertTrue(IptvChannelMeta.recommendationScore(multiCountryCh, prefsScore, "IN", 1080, setOf("cat")) > IptvChannelMeta.recommendationScore(base, prefsScore, "IN", 1080, setOf("cat")))
     }
 }

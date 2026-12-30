@@ -117,9 +117,27 @@ private data class IndexedChannel(
     val isQualityVerified: Boolean,
     val isLowBitrate: Boolean,
     val langCodes: Set<String>,
-    val countryCode: String?,
+    val countryCodes: Set<String>,
+    val countryCode: String? = countryCodes.firstOrNull(),
     val isUndefinedGroup: Boolean,
 )
+
+private fun indexIptvChannel(ch: IptvChannel): IndexedChannel {
+    val metaQh = IptvChannelMeta.parseResolutionHeight(ch.resolution, ch.qualityLabel)
+    val effQh = if (metaQh > 0) metaQh else IptvChannelMeta.extractQualityHeight(ch.name)
+    val hasMeta = metaQh > 0
+    return IndexedChannel(
+        channel = ch,
+        displayName = IptvChannelMeta.cleanDisplayName(ch.name),
+        qualityHeight = effQh,
+        qualityBadge = IptvChannelMeta.formatAccurateQualityBadge(effQh, isVerified = hasMeta),
+        isQualityVerified = hasMeta,
+        isLowBitrate = false,
+        langCodes = IptvChannelMeta.extractLanguageCodes(ch.language),
+        countryCodes = IptvChannelMeta.extractCountryCodes(ch.country),
+        isUndefinedGroup = IptvChannelMeta.isUndefinedGroup(ch.groupTitle),
+    )
+}
 
 private fun formatCompactCount(count: Int): String = when {
     count >= 10_000 -> "${count / 1000}k"
@@ -177,46 +195,12 @@ fun IptvBrowseContent(
     // Pre-index metadata off the main thread so instant preview & large playlists never drop frames.
     val baseIndexedAll by produceState(
         initialValue = remember(channels) {
-            if (channels.size <= 200) {
-                channels.map { ch ->
-                    val metaQh = IptvChannelMeta.parseResolutionHeight(ch.resolution, ch.qualityLabel)
-                    val effQh = if (metaQh > 0) metaQh else IptvChannelMeta.extractQualityHeight(ch.name)
-                    val hasMeta = metaQh > 0
-                    IndexedChannel(
-                        channel = ch,
-                        displayName = IptvChannelMeta.cleanDisplayName(ch.name),
-                        qualityHeight = effQh,
-                        qualityBadge = IptvChannelMeta.formatAccurateQualityBadge(effQh, isVerified = hasMeta),
-                        isQualityVerified = hasMeta,
-                        isLowBitrate = false,
-                        langCodes = IptvChannelMeta.extractLanguageCodes(ch.language),
-                        countryCode = ch.country?.trim()?.uppercase(Locale.US)?.takeIf { IptvChannelMeta.isValidRegionCode(it) },
-                        isUndefinedGroup = IptvChannelMeta.isUndefinedGroup(ch.groupTitle),
-                    )
-                }
-            } else {
-                emptyList()
-            }
+            if (channels.size <= 200) channels.map(::indexIptvChannel) else emptyList()
         },
         channels,
     ) {
         value = withContext(Dispatchers.Default) {
-            channels.map { ch ->
-                val metaQh = IptvChannelMeta.parseResolutionHeight(ch.resolution, ch.qualityLabel)
-                val effQh = if (metaQh > 0) metaQh else IptvChannelMeta.extractQualityHeight(ch.name)
-                val hasMeta = metaQh > 0
-                IndexedChannel(
-                    channel = ch,
-                    displayName = IptvChannelMeta.cleanDisplayName(ch.name),
-                    qualityHeight = effQh,
-                    qualityBadge = IptvChannelMeta.formatAccurateQualityBadge(effQh, isVerified = hasMeta),
-                    isQualityVerified = hasMeta,
-                    isLowBitrate = false,
-                    langCodes = IptvChannelMeta.extractLanguageCodes(ch.language),
-                    countryCode = ch.country?.trim()?.uppercase(Locale.US)?.takeIf { IptvChannelMeta.isValidRegionCode(it) },
-                    isUndefinedGroup = IptvChannelMeta.isUndefinedGroup(ch.groupTitle),
-                )
-            }
+            channels.map(::indexIptvChannel)
         }
     }
     val indexedAll = remember(baseIndexedAll, qualityMap) {
@@ -246,7 +230,7 @@ fun IptvBrowseContent(
     }
     val availableCountries = remember(byRepo) {
         val counts = HashMap<String, Int>()
-        byRepo.forEach { ic -> ic.countryCode?.let { counts[it] = (counts[it] ?: 0) + 1 } }
+        byRepo.forEach { ic -> ic.countryCodes.forEach { counts[it] = (counts[it] ?: 0) + 1 } }
         counts.entries.sortedByDescending { it.value }.map { it.key to it.value }
     }
     val repoCounts = remember(indexedAll) {
@@ -279,13 +263,13 @@ fun IptvBrowseContent(
             if (settings.minQuality.minHeight > 0 && ic.qualityHeight < settings.minQuality.minHeight) return@filter false
             if (settings.hideUndefinedGroups && ic.isUndefinedGroup) return@filter false
             if (settings.hideWithoutLogos && ch.logoUrl.isNullOrBlank()) return@filter false
-            if (settings.selectedCountries.isNotEmpty() && ic.countryCode !in settings.selectedCountries) return@filter false
+            if (settings.selectedCountries.isNotEmpty() && ic.countryCodes.none { it in settings.selectedCountries }) return@filter false
             if (settings.strictLanguageFilter && settings.preferredLanguages.isNotEmpty() && ic.langCodes.none { it in settings.preferredLanguages }) return@filter false
             if (query.isNotEmpty()) {
                 val matches = ch.name.contains(query, true) ||
                     ic.displayName.contains(query, true) ||
                     ch.groupTitle.contains(query, true) ||
-                    ic.countryCode?.contains(query, true) == true ||
+                    ic.countryCodes.any { it.contains(query, true) } ||
                     ch.country?.contains(query, true) == true ||
                     ch.language?.contains(query, true) == true ||
                     ch.tvgId?.contains(query, true) == true
@@ -338,7 +322,7 @@ fun IptvBrowseContent(
         } else {
             filteredWithoutGroup
                 .filter { ic ->
-                    (!effectiveCountry.isNullOrBlank() && ic.countryCode == effectiveCountry) ||
+                    (!effectiveCountry.isNullOrBlank() && effectiveCountry in ic.countryCodes) ||
                         (settings.preferredLanguages.isNotEmpty() && ic.langCodes.any { it in settings.preferredLanguages })
                 }
                 .sortedByDescending { IptvChannelMeta.recommendationScore(it.channel, settings, effectiveCountry, it.qualityHeight, it.langCodes) }

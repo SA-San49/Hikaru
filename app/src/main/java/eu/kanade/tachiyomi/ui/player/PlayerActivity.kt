@@ -1793,21 +1793,23 @@ class PlayerActivity : BaseActivity() {
             val hasVideo = (MPVLib.getPropertyInt("width") ?: 0) > 0
             val hasPos = (player.timePos ?: 0) > 0
             if (stillLoading && !hasVideo && !hasPos) {
-                if (iptvAutoReconnect && iptvReconnectAttempts < 1) {
-                    iptvReconnectAttempts++
-                    withUIContext {
-                        if (!player.isExiting && player.paused != true && playerLoadSeq.get() == expectedLoadId && viewModel.currentVideo.value == video) {
-                            showToast("Stream slow to respond, retrying...")
-                            setVideo(video, 0L)
-                        }
+                withUIContext {
+                    if (
+                        player.isExiting ||
+                        player.paused == true ||
+                        playerLoadSeq.get() != expectedLoadId ||
+                        viewModel.currentVideo.value != video
+                    ) {
+                        return@withUIContext
                     }
-                } else {
-                    withUIContext {
-                        if (!player.isExiting && player.paused != true && playerLoadSeq.get() == expectedLoadId && viewModel.currentVideo.value == video) {
-                            viewModel.updateIsLoadingEpisode(false)
-                            viewModel.isLoading.update { false }
-                            showToast("Channel timed out or may be offline / geo-blocked")
-                        }
+                    if (iptvAutoReconnect && iptvReconnectAttempts < 1) {
+                        iptvReconnectAttempts++
+                        showToast("Stream slow to respond, retrying...")
+                        setVideo(video, 0L)
+                    } else {
+                        viewModel.updateIsLoadingEpisode(false)
+                        viewModel.isLoading.update { false }
+                        showToast("Channel timed out or may be offline / geo-blocked")
                     }
                 }
             }
