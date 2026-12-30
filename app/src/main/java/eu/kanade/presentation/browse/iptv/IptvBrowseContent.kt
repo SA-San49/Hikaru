@@ -799,7 +799,7 @@ fun IptvBrowseContent(
                 val hasSearch = !searchQuery.isNullOrBlank()
                 val emptyMsg = when {
                     busy -> "Syncing channels from your IPTV sources..."
-                    hasSearch -> "No channels match "$searchQuery"."
+                    hasSearch -> "No channels match \"$searchQuery\"."
                     scopeFilter == IptvScopeFilter.FAVORITES -> "Tap the star on any channel to keep it here."
                     scopeFilter == IptvScopeFilter.RECENT -> "Channels you open will show up here for quick access."
                     activeFilterCount > 0 -> "No channels match your active filters."
