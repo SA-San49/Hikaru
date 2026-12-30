@@ -481,7 +481,7 @@ object IptvHttpProxy {
                 writeHeaders(
                     output = output,
                     code = if (mayStripPrefix && code == 206) 200 else code,
-                    reason = if (mayStripPrefix && code == 206) "OK" else msg,
+                    msg = if (mayStripPrefix && code == 206) "OK" else msg,
                     contentType = safeCt,
                     contentLength = if (mayStripPrefix) null else contentLength,
                     acceptRanges = if (mayStripPrefix) null else acceptRanges,
