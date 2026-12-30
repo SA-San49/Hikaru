@@ -572,7 +572,7 @@ object IptvHttpProxy {
                 return
             }
 
-            val (skipOffset, normalizedMime) = if (rangeFromZero) {
+            val (skipOffset, normalizedMime) = if (rangeFromZero || code == 200) {
                 unwrapDisguisedMedia(head, ctLower)
             } else {
                 0 to null

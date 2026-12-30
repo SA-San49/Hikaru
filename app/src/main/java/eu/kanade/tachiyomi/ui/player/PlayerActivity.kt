@@ -1998,10 +1998,14 @@ class PlayerActivity : BaseActivity() {
             "vd-lavc-skiploopfilter" to "default", "deinterlace" to "no", "referrer" to "",
         )
         defaults.forEach { (k, fallback) ->
-            val v = saved?.get(k)?.takeIf { it.isNotEmpty() } ?: fallback
-            runCatching { MPVLib.setPropertyString(k, v) }
+            if (k == "referrer" || k == "tls-verify" || saved?.containsKey(k) == true) {
+                val v = saved?.get(k)?.takeIf { it.isNotEmpty() } ?: fallback
+                runCatching { MPVLib.setPropertyString(k, v) }
+            }
         }
-        player.restoreCache()
+        if (saved?.containsKey("demuxer-max-bytes") == true || saved?.containsKey("demuxer-max-back-bytes") == true) {
+            player.restoreCache()
+        }
     }
 
     private fun startIptvCatchUp() {
