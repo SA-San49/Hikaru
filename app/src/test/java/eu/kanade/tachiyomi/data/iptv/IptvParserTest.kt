@@ -141,6 +141,9 @@ class IptvParserTest {
         val localScore = IptvChannelMeta.recommendationScore(localCh, prefs, "IN", 1080, setOf("hin", "eng"))
         val otherScore = IptvChannelMeta.recommendationScore(otherCh, prefs, "IN", 0, setOf("cat"))
         assertTrue(localScore > otherScore)
+        assertEquals(setOf("US", "CA", "GB"), IptvChannelMeta.extractCountryCodes("US;ca, GB"))
+        val multiCountryCh = base.copy(country = "US;IN")
+        assertTrue(IptvChannelMeta.recommendationScore(multiCountryCh, prefsScore, "IN", 1080, setOf("cat")) > IptvChannelMeta.recommendationScore(base, prefsScore, "IN", 1080, setOf("cat")))
     }
 
     @Test
@@ -222,8 +225,5 @@ class IptvParserTest {
         val strictOnly = IptvFilterSettings(strictLanguageFilter = true)
         assertTrue(strictOnly.hasActiveChanges())
         assertFalse(strictOnly.resetFiltersOnly().strictLanguageFilter)
-        assertEquals(setOf("US", "CA", "GB"), IptvChannelMeta.extractCountryCodes("US;ca, GB"))
-        val multiCountryCh = base.copy(country = "US;IN")
-        assertTrue(IptvChannelMeta.recommendationScore(multiCountryCh, prefsScore, "IN", 1080, setOf("cat")) > IptvChannelMeta.recommendationScore(base, prefsScore, "IN", 1080, setOf("cat")))
     }
 }

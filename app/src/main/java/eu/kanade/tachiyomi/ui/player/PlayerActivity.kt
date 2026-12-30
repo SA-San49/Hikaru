@@ -568,7 +568,7 @@ class PlayerActivity : BaseActivity() {
         if (isFinishing) {
             MPVLib.command(arrayOf("stop"))
         } else {
-            viewModel.pause()
+            viewModel.pause(userInitiated = false)
         }
 
         super.onPause()
@@ -1019,8 +1019,8 @@ class PlayerActivity : BaseActivity() {
             "interpolation" -> PlayerStats.isInterpolating.value = value
             "pause" -> {
                 if (value && player.paused == true) {
-                    if (viewModel.isLiveStreamMode()) cancelIptvWatchdogTimer()
-                    viewModel.pause()
+                    if (viewModel.isLiveStreamMode() && viewModel.isUserPaused()) cancelIptvWatchdogTimer()
+                    viewModel.pause(userInitiated = false)
                     runOnUiThread {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         if (isPipSupportedAndEnabled) {
@@ -1782,7 +1782,7 @@ class PlayerActivity : BaseActivity() {
             delay(timeoutMs)
             if (
                 player.isExiting ||
-                player.paused == true ||
+                viewModel.isUserPaused() ||
                 !viewModel.isLiveStreamMode() ||
                 playerLoadSeq.get() != expectedLoadId ||
                 viewModel.currentVideo.value != video
@@ -1796,7 +1796,7 @@ class PlayerActivity : BaseActivity() {
                 withUIContext {
                     if (
                         player.isExiting ||
-                        player.paused == true ||
+                        viewModel.isUserPaused() ||
                         playerLoadSeq.get() != expectedLoadId ||
                         viewModel.currentVideo.value != video
                     ) {

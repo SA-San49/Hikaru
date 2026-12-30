@@ -313,6 +313,8 @@ class PlayerViewModel @JvmOverloads constructor(
     // False because the video shouldn't start paused
     private val _pausedState = MutableStateFlow<Boolean?>(false)
     val pausedState = _pausedState.asStateFlow()
+    @Volatile private var userPaused: Boolean = false
+    fun isUserPaused(): Boolean = userPaused
 
     private val _controlsShown = MutableStateFlow(!playerPreferences.hideControls().get())
     val controlsShown = _controlsShown.asStateFlow()
@@ -492,6 +494,7 @@ class PlayerViewModel @JvmOverloads constructor(
         _selectedHosterVideoIndex.update { 0 to 0 }
         _isLoadingHosters.update { false }
         setIsStopped(false)
+        userPaused = false
         _pausedState.update { false }
         _isLoadingEpisode.update { true }
         isLoading.update { true }
@@ -1227,7 +1230,8 @@ class PlayerViewModel @JvmOverloads constructor(
         }
     }
 
-    fun pause() {
+    fun pause(userInitiated: Boolean = true) {
+        if (userInitiated) userPaused = true
         activity.player.paused = true
         _paused.update { true }
         runCatching {
@@ -1236,6 +1240,7 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     fun unpause() {
+        userPaused = false
         activity.player.paused = false
         _paused.update { false }
     }
@@ -2338,7 +2343,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
         // Pause until everything has loaded
         updatePausedState()
-        pause()
+        pause(userInitiated = false)
         if (source !is ExternalCatalogueSource && !directVideoMode) {
             kotlinx.coroutines.delay(500)
         }
