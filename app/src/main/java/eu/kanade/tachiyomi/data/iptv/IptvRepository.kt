@@ -88,6 +88,7 @@ class IptvRepository(
     @Volatile private var cacheLoadJob: Job? = null
     @Volatile private var defaultsSeeded = false
     @Volatile private var stateReadFailed = false
+    @Volatile private var prefsReadFailed = false
 
     // Isolated client: no WebView cookies/Cloudflare challenge, no shared cache, no debug logging.
     private val iptvClient: OkHttpClient = networkHelper.client.newBuilder()
@@ -175,7 +176,8 @@ class IptvRepository(
                     }.onFailure { e -> logcat(LogPriority.WARN, e) { "Could not persist default IPTV playlists" } }
                 }
                 defaultsSeeded = if (readFailed) false else userState.defaultsSeeded
-                val prefs = readPrefsLocked()
+                val (prefs, prefsFailed) = readPrefsLocked()
+                prefsReadFailed = prefsFailed
                 val quality = readQualityLocked()
                 val visible = userState.repos.filter { it.isVisible }
                 val previewByRepo = loadPreviewChannelsByRepoLocked(visible)
@@ -289,7 +291,9 @@ class IptvRepository(
                 return AddResult.AlreadyExists
             }
             val nextRepos = _repos.value + repo
-            persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
+            if (!persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)) {
+                return AddResult.StorageError
+            }
             synchronized(channelPublishLock) {
                 _repos.value = nextRepos
                 bumpGenerationLocked(repo.id)
@@ -355,7 +359,9 @@ class IptvRepository(
             } else {
                 _repos.value + saved
             }
-            persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
+            if (!persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)) {
+                return AddResult.StorageError
+            }
             synchronized(channelPublishLock) {
                 _repos.value = nextRepos
                 bumpGenerationLocked(saved.id)
@@ -366,9 +372,9 @@ class IptvRepository(
         return if (target.second) AddResult.Updated(target.first) else AddResult.Success(target.first)
     }
 
-    suspend fun deleteRepo(repoId: String) {
+    suspend fun deleteRepo(repoId: String): Boolean {
         ensureLoaded()
-        stateMutex.withLock {
+        return stateMutex.withLock {
             val memoryIds = synchronized(channelPublishLock) {
                 if (repoId in loadedFullRepoIds) channelsByRepo[repoId]?.mapTo(HashSet()) { it.id } else null
             }
@@ -385,7 +391,9 @@ class IptvRepository(
             val nextFavorites = _favoriteIds.value - removedIds
             val nextRecents = _recentIds.value.filterNot { it in removedIds }
             // Persist state BEFORE deleting cache so a failed save never leaves an empty restored repo.
-            persistStateSnapshot(nextRepos, nextFavorites, nextRecents)
+            if (!persistStateSnapshot(nextRepos, nextFavorites, nextRecents)) {
+                return@withLock false
+            }
             val (nextVersion, prevCacheJob) = synchronized(channelPublishLock) {
                 val activeJob = cacheLoadJob?.takeIf { it.isActive }
                 val ver = channelListVersion.incrementAndGet()
@@ -425,14 +433,17 @@ class IptvRepository(
                     }
                 }
             }
+            true
         }
     }
 
-    suspend fun toggleRepoVisibility(repoId: String, isVisible: Boolean) {
+    suspend fun toggleRepoVisibility(repoId: String, isVisible: Boolean): Boolean {
         ensureLoaded()
         val shouldRefresh = stateMutex.withLock {
             val nextRepos = _repos.value.map { if (it.id == repoId) it.copy(isVisible = isVisible) else it }
-            persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
+            if (!persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)) {
+                return@withLock null
+            }
             val needDiskLoad = isVisible && synchronized(channelPublishLock) { repoId !in loadedFullRepoIds }
             val singleDecoded = if (needDiskLoad) {
                 withContext(Dispatchers.IO) {
@@ -467,24 +478,39 @@ class IptvRepository(
                 isVisible && !cacheFileFor(repoId).exists()
             }
         }
+        if (shouldRefresh == null) return false
         if (shouldRefresh) {
             bgScope.launch { refreshRepo(repoId) }
         }
+        return true
     }
 
-    suspend fun toggleFavorite(channelId: String) {
+    suspend fun toggleFavorite(channelId: String): Boolean {
         ensureLoaded()
-        stateMutex.withLock {
+        return stateMutex.withLock {
             val current = _favoriteIds.value
             val next = if (channelId in current) current - channelId else current + channelId
-            persistStateSnapshot(_repos.value, next, _recentIds.value)
+            if (!persistStateSnapshot(_repos.value, next, _recentIds.value)) {
+                return@withLock false
+            }
             _favoriteIds.value = next
+            true
         }
     }
 
     suspend fun updateSettings(transform: (IptvFilterSettings) -> IptvFilterSettings): Boolean {
         ensureLoaded()
         return stateMutex.withLock {
+            if (prefsReadFailed) {
+                val (recovered, stillFailed) = withContext(Dispatchers.IO) { readPrefsLocked() }
+                if (stillFailed) {
+                    logcat(LogPriority.WARN) { "Skipping IPTV settings save to preserve unreadable preferences file" }
+                    return@withLock false
+                }
+                prefsReadFailed = false
+                _settings.value = recovered.settings
+                _geoInfo.value = recovered.geoCache
+            }
             val next = transform(_settings.value)
             try {
                 // Keep disk write + in-memory publish atomic against caller cancellation.
@@ -559,6 +585,10 @@ class IptvRepository(
             }
             lastGeoFailureMs = 0L
             stateMutex.withLock {
+                if (prefsReadFailed) {
+                    logcat(LogPriority.WARN) { "Skipping IPTV region save to preserve unreadable preferences file" }
+                    return@withLock
+                }
                 withContext(NonCancellable + Dispatchers.IO) {
                     val payload = json.encodeToString(IptvPreferencesState(_settings.value, detected))
                     writeAtomic(prefsFile, payload)
@@ -597,12 +627,15 @@ class IptvRepository(
         return null
     }
 
-    suspend fun recordRecent(channelId: String) {
+    suspend fun recordRecent(channelId: String): Boolean {
         ensureLoaded()
-        stateMutex.withLock {
+        return stateMutex.withLock {
             val next = (listOf(channelId) + _recentIds.value.filterNot { it == channelId }).take(MAX_RECENTS)
-            persistStateSnapshot(_repos.value, _favoriteIds.value, next)
+            if (!persistStateSnapshot(_repos.value, _favoriteIds.value, next)) {
+                return@withLock false
+            }
             _recentIds.value = next
+            true
         }
     }
 
@@ -709,13 +742,15 @@ class IptvRepository(
                         it
                     }
                 }
+                if (!persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)) {
+                    return@withLock
+                }
                 withContext(Dispatchers.IO) {
                     fileWriteMutex.withLock {
                         tmpFull?.let { moveFileAtomic(it, fullTarget); tmpFull = null }
                         tmpPreview?.let { moveFileAtomic(it, previewTarget); tmpPreview = null }
                     }
                 }
-                persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
                 synchronized(channelPublishLock) {
                     _repos.value = nextRepos
                     if (currentRepo.isVisible) {
@@ -766,8 +801,11 @@ class IptvRepository(
             }
             if (_repos.value.none { it.id == repo.id } || (repoGenerations[repo.id] ?: 0L) != generation) return
             val nextRepos = _repos.value.map { if (it.id == repo.id) it.copy(lastError = safeMessage) else it }
-            runCatching { persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value) }
-            _repos.value = nextRepos
+            val persisted = runCatching { persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value) }
+                .getOrDefault(false)
+            if (persisted) {
+                _repos.value = nextRepos
+            }
         }
     }
 
@@ -904,11 +942,14 @@ class IptvRepository(
         repoGenerations[repoId] = (repoGenerations[repoId] ?: 0L) + 1L
     }
 
-    private fun readPrefsLocked(): IptvPreferencesState {
-        if (!prefsFile.exists()) return IptvPreferencesState()
-        return runCatching {
-            json.decodeFromString<IptvPreferencesState>(prefsFile.readText(Charsets.UTF_8))
-        }.getOrElse { IptvPreferencesState() }
+    private fun readPrefsLocked(): Pair<IptvPreferencesState, Boolean> {
+        if (!prefsFile.exists()) return IptvPreferencesState() to false
+        return try {
+            json.decodeFromString<IptvPreferencesState>(prefsFile.readText(Charsets.UTF_8)) to false
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "Could not read IPTV preferences; preserving existing file" }
+            IptvPreferencesState() to true
+        }
     }
 
     private fun readStateLocked(): Pair<IptvUserState, Boolean> {
@@ -925,13 +966,14 @@ class IptvRepository(
         repos: List<IptvRepo>,
         favorites: Set<String>,
         recents: List<String>,
-    ) {
+    ): Boolean {
         if (stateReadFailed) {
             logcat(LogPriority.WARN) { "Skipping IPTV state save to preserve unreadable state file" }
-            return
+            return false
         }
         val payload = json.encodeToString(IptvUserState(repos, favorites, recents, defaultsSeeded = defaultsSeeded))
         withContext(Dispatchers.IO) { writeAtomic(stateFile, payload) }
+        return true
     }
 
     private fun flattenVisibleChannelsLocked(repos: List<IptvRepo>): List<IptvChannel> {
@@ -1044,6 +1086,7 @@ class IptvRepository(
         data class Updated(val repo: IptvRepo) : AddResult()
         data object InvalidUrl : AddResult()
         data object AlreadyExists : AddResult()
+        data object StorageError : AddResult()
     }
 
     companion object {

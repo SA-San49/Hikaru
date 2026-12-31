@@ -57,6 +57,15 @@ object IptvHttpProxy {
         val storedAt: Long,
     )
 
+    private class OriginAuth(
+        val scheme: String,
+        val host: String,
+        val port: Int,
+        val username: String,
+        val password: String,
+        val headerValue: String,
+    )
+
     private class Session(
         val id: String,
         val baseUrl: String,
@@ -65,7 +74,8 @@ object IptvHttpProxy {
         val userAgent: String,
         val isHlsHint: Boolean,
         val isDashHint: Boolean,
-        val originAuths: ConcurrentHashMap<String, String>,
+        val hasExplicitAuth: Boolean,
+        val entryAuth: OriginAuth?,
     ) {
         val closed = AtomicBoolean(false)
         val lastHttpError = AtomicInteger(0)
@@ -85,7 +95,6 @@ object IptvHttpProxy {
     private const val MAX_LINE_BYTES = 8192
     private const val MANIFEST_CACHE_TTL_MS = 4_000L
     private const val MANIFEST_CACHE_MAX = 32
-    private const val MAX_ORIGIN_AUTH_ENTRIES = 32
     private const val TS_PACKET_SIZE = 188
     private const val TS_SYNC_BYTE: Byte = 0x47
     private const val MAX_PREFIX_SCAN = 2048
@@ -189,9 +198,17 @@ object IptvHttpProxy {
 
         val parsedEntry = url.toHttpUrlOrNull()
         val hasExplicitAuth = cleanHeaders.keys.any { it.equals("Authorization", ignoreCase = true) }
-        val originAuths = ConcurrentHashMap<String, String>()
-        if (!hasExplicitAuth && parsedEntry != null && (parsedEntry.username.isNotEmpty() || parsedEntry.password.isNotEmpty())) {
-            originAuths[originKey(parsedEntry)] = Credentials.basic(parsedEntry.username, parsedEntry.password, StandardCharsets.UTF_8)
+        val entryAuth = if (!hasExplicitAuth && parsedEntry != null && (parsedEntry.username.isNotEmpty() || parsedEntry.password.isNotEmpty())) {
+            OriginAuth(
+                scheme = parsedEntry.scheme,
+                host = parsedEntry.host,
+                port = parsedEntry.port,
+                username = parsedEntry.username,
+                password = parsedEntry.password,
+                headerValue = Credentials.basic(parsedEntry.username, parsedEntry.password, StandardCharsets.UTF_8),
+            )
+        } else {
+            null
         }
         val session = Session(
             id = id,
@@ -201,7 +218,8 @@ object IptvHttpProxy {
             userAgent = cleanUa,
             isHlsHint = isHls,
             isDashHint = isDash,
-            originAuths = originAuths,
+            hasExplicitAuth = hasExplicitAuth,
+            entryAuth = entryAuth,
         )
         sessions[id] = session
         val extHint = when {
@@ -543,7 +561,9 @@ object IptvHttpProxy {
                     System.arraycopy(rest, 0, full, head.size, rest.size)
                     val rawText = String(full, StandardCharsets.UTF_8)
                     val unwrapped = unwrapManifestText(rawText) ?: rawText
-                    val rewritten = rewriteM3u8(unwrapped, finalUrl, session.id)
+                    val parsedFinal = finalUrl.toHttpUrlOrNull()
+                    val inheritedAuth = resolveInheritedAuth(upstreamUrl, parsedFinal, session.hasExplicitAuth, session.entryAuth)
+                    val rewritten = rewriteM3u8(unwrapped, finalUrl, session.id, inheritedAuth, parsedFinal)
                     val outBytes = rewritten.toByteArray(StandardCharsets.UTF_8)
                     if (isStaticVodM3u8(unwrapped, finalUrl)) {
                         if (session.manifestCache.size >= MANIFEST_CACHE_MAX) {
@@ -635,15 +655,10 @@ object IptvHttpProxy {
             runCatching { reqBuilder.header(k, v) }
         }
         if (!hasAuth && parsed != null) {
-            val key = originKey(parsed)
             val basicAuth = if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
-                val derived = Credentials.basic(parsed.username, parsed.password, StandardCharsets.UTF_8)
-                if (session.originAuths.size < MAX_ORIGIN_AUTH_ENTRIES || session.originAuths.containsKey(key)) {
-                    session.originAuths[key] = derived
-                }
-                derived
+                Credentials.basic(parsed.username, parsed.password, StandardCharsets.UTF_8)
             } else {
-                session.originAuths[key]
+                session.entryAuth?.takeIf { sameOrigin(parsed, it) }?.headerValue
             }
             if (basicAuth != null) {
                 reqBuilder.header("Authorization", basicAuth)
@@ -684,8 +699,52 @@ object IptvHttpProxy {
         else -> "Stream connection failed"
     }
 
-    private fun originKey(url: okhttp3.HttpUrl): String =
-        "${url.scheme.lowercase(Locale.ROOT)}://${url.host.lowercase(Locale.ROOT)}:${url.port}"
+    private fun sameOrigin(a: okhttp3.HttpUrl, b: okhttp3.HttpUrl): Boolean =
+        a.scheme.equals(b.scheme, ignoreCase = true) &&
+            a.host.equals(b.host, ignoreCase = true) &&
+            a.port == b.port
+
+    private fun sameOrigin(a: okhttp3.HttpUrl, b: OriginAuth): Boolean =
+        a.scheme.equals(b.scheme, ignoreCase = true) &&
+            a.host.equals(b.host, ignoreCase = true) &&
+            a.port == b.port
+
+    private fun resolveInheritedAuth(
+        upstreamUrl: String,
+        parsedFinal: okhttp3.HttpUrl?,
+        hasExplicitAuth: Boolean,
+        entryAuth: OriginAuth?,
+    ): Pair<String, String>? {
+        if (hasExplicitAuth || parsedFinal == null) return null
+        val parsedUpstream = upstreamUrl.toHttpUrlOrNull()
+        if (
+            parsedUpstream != null &&
+            (parsedUpstream.username.isNotEmpty() || parsedUpstream.password.isNotEmpty()) &&
+            sameOrigin(parsedUpstream, parsedFinal)
+        ) {
+            return parsedUpstream.username to parsedUpstream.password
+        }
+        if (entryAuth != null && sameOrigin(parsedFinal, entryAuth)) {
+            return entryAuth.username to entryAuth.password
+        }
+        return null
+    }
+
+    private fun attachSameOriginAuth(
+        absUrl: String,
+        inheritedAuth: Pair<String, String>?,
+        inheritedOrigin: okhttp3.HttpUrl?,
+    ): String {
+        if (inheritedAuth == null || inheritedOrigin == null) return absUrl
+        val parsed = absUrl.toHttpUrlOrNull() ?: return absUrl
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return absUrl
+        if (!sameOrigin(parsed, inheritedOrigin)) return absUrl
+        return parsed.newBuilder()
+            .username(inheritedAuth.first)
+            .password(inheritedAuth.second)
+            .build()
+            .toString()
+    }
 
     private fun isHttpUrl(url: String): Boolean {
         val trimmed = url.trim()
@@ -723,7 +782,13 @@ object IptvHttpProxy {
         }.getOrNull()
     }
 
-    private fun rewriteM3u8(text: String, baseUrl: String, sessionId: String): String {
+    private fun rewriteM3u8(
+        text: String,
+        baseUrl: String,
+        sessionId: String,
+        inheritedAuth: Pair<String, String>? = null,
+        inheritedOrigin: okhttp3.HttpUrl? = null,
+    ): String {
         val baseUri = runCatching { URI(baseUrl) }.getOrNull()
         val lines = text.lines()
         val out = StringBuilder(text.length + 1024)
@@ -746,7 +811,9 @@ object IptvHttpProxy {
                     raw.startsWith("#EXT-X-MAP", ignoreCase = true)
                 val rewrittenLine = if (raw.contains("URI=\"")) {
                     ATTR_URI_REGEX.replace(raw) { m ->
-                        val abs = resolveAgainst(baseUri, m.groupValues[1])
+                        val abs = resolveAgainst(baseUri, m.groupValues[1])?.let {
+                            attachSameOriginAuth(it, inheritedAuth, inheritedOrigin)
+                        }
                         if (abs == null) {
                             m.value
                         } else if (isPlaylistAttrTag) {
@@ -762,7 +829,9 @@ object IptvHttpProxy {
                 }
                 out.append(rewrittenLine)
             } else {
-                val abs = resolveAgainst(baseUri, raw.trim())
+                val abs = resolveAgainst(baseUri, raw.trim())?.let {
+                    attachSameOriginAuth(it, inheritedAuth, inheritedOrigin)
+                }
                 if (abs != null) {
                     if (nextIsVariantPlaylist) {
                         out.append(encodeProxyUrl("p", sessionId, abs, ".m3u8"))
