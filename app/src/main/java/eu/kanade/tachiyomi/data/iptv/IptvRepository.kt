@@ -22,7 +22,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
@@ -234,6 +236,8 @@ class IptvRepository(
             visibleRepos.map { repo ->
                 async(Dispatchers.IO) {
                     if (channelListVersion.get() != expectedVersion) return@async
+                    val alreadyLoaded = synchronized(channelPublishLock) { repo.id in loadedFullRepoIds }
+                    if (alreadyLoaded) return@async
                     val file = cacheFileFor(repo.id)
                     if (!file.exists()) return@async
                     val decoded = runCatching { readChannelsStream(file) }
@@ -246,13 +250,13 @@ class IptvRepository(
                     if (decoded.isNotEmpty()) {
                         fileWriteMutex.withLock {
                             val previewFile = previewCacheFileFor(repo.id)
-                            if (!previewFile.exists() && channelListVersion.get() == expectedVersion) {
+                            if (!previewFile.exists() && channelListVersion.get() == expectedVersion && synchronized(channelPublishLock) { repo.id !in loadedFullRepoIds }) {
                                 runCatching { writeChannelsAtomic(previewFile, decoded.take(INITIAL_CHANNEL_SLICE), syncDisk = false) }
                             }
                         }
                     }
                     synchronized(channelPublishLock) {
-                        if (channelListVersion.get() == expectedVersion && _repos.value.any { it.id == repo.id && it.isVisible }) {
+                        if (channelListVersion.get() == expectedVersion && repo.id !in loadedFullRepoIds && _repos.value.any { it.id == repo.id && it.isVisible }) {
                             channelsByRepo[repo.id] = decoded
                             loadedFullRepoIds.add(repo.id)
                             _channels.value = flattenVisibleChannelsLocked(_repos.value)
@@ -438,7 +442,7 @@ class IptvRepository(
             } else {
                 null
             }
-            val (ver, missing) = synchronized(channelPublishLock) {
+            val (ver, unloadedVisible) = synchronized(channelPublishLock) {
                 val nextVer = channelListVersion.incrementAndGet()
                 _repos.value = nextRepos
                 if (!isVisible) {
@@ -449,11 +453,14 @@ class IptvRepository(
                     loadedFullRepoIds.add(repoId)
                 }
                 _channels.value = flattenVisibleChannelsLocked(nextRepos)
-                val stillMissing = nextRepos.filter { it.isVisible && it.id !in loadedFullRepoIds && cacheFileFor(it.id).exists() }
-                nextVer to stillMissing
+                val unloaded = nextRepos.filter { it.isVisible && it.id !in loadedFullRepoIds }
+                nextVer to unloaded
+            }
+            val missing = if (unloadedVisible.isEmpty()) emptyList() else {
+                withContext(Dispatchers.IO) { unloadedVisible.filter { cacheFileFor(it.id).exists() } }
             }
             if (missing.isNotEmpty()) startFullCacheLoadLocked(missing, ver)
-            isVisible && !cacheFileFor(repoId).exists()
+            isVisible && withContext(Dispatchers.IO) { !cacheFileFor(repoId).exists() }
         }
         if (shouldRefresh) {
             bgScope.launch { refreshRepo(repoId) }
@@ -602,9 +609,14 @@ class IptvRepository(
             val snapshot = stateMutex.withLock {
                 _repos.value.filter { it.isVisible }.map { it to (repoGenerations[it.id] ?: 0L) }
             }
+            val concurrencyLimit = Semaphore(MAX_CONCURRENT_REFRESHES)
             supervisorScope {
                 snapshot.map { (repo, gen) ->
-                    async(Dispatchers.IO) { refreshRepoInternal(repo, gen) }
+                    async(Dispatchers.IO) {
+                        concurrencyLimit.withPermit {
+                            refreshRepoInternal(repo, gen)
+                        }
+                    }
                 }.awaitAll()
             }
         } finally {
@@ -630,8 +642,12 @@ class IptvRepository(
 
     private suspend fun refreshRepoInternal(repo: IptvRepo, generation: Long) {
         val emittedInitialBatch = AtomicBoolean(false)
+        var tmpFull: File? = null
+        var tmpPreview: File? = null
         try {
-            val emitProgressive = repo.isVisible && !cacheFileFor(repo.id).exists() && _channels.value.none { it.repoId == repo.id }
+            val hasCache = withContext(Dispatchers.IO) { cacheFileFor(repo.id).exists() }
+            val hasInMemory = synchronized(channelPublishLock) { repo.id in channelsByRepo }
+            val emitProgressive = repo.isVisible && !hasCache && !hasInMemory
             val fetchResult = withContext(Dispatchers.IO) {
                 when (repo.type) {
                     IptvRepoType.JSON_REPO -> fetchJsonRepo(repo)
@@ -661,6 +677,14 @@ class IptvRepository(
                     }
                 }
             }
+            // Serialize large JSON caches to temp files OUTSIDE stateMutex so UI actions stay instant.
+            val fullTarget = cacheFileFor(repo.id)
+            val previewTarget = previewCacheFileFor(repo.id)
+            withContext(Dispatchers.IO) {
+                val previewSlice = fetchResult.channels.take(INITIAL_CHANNEL_SLICE)
+                tmpFull = writeChannelsToTempFile(fullTarget, fetchResult.channels)
+                tmpPreview = writeChannelsToTempFile(previewTarget, previewSlice)
+            }
             stateMutex.withLock {
                 // Discard stale fetch results if repo was deleted or reconfigured mid-request.
                 val currentRepo = _repos.value.firstOrNull { it.id == repo.id } ?: return
@@ -681,15 +705,13 @@ class IptvRepository(
                     }
                 }
                 withContext(Dispatchers.IO) {
-                    val previewSlice = fetchResult.channels.take(INITIAL_CHANNEL_SLICE)
                     fileWriteMutex.withLock {
-                        writeChannelsAtomic(cacheFileFor(repo.id), fetchResult.channels, syncDisk = false)
-                        writeChannelsAtomic(previewCacheFileFor(repo.id), previewSlice, syncDisk = false)
+                        tmpFull?.let { moveFileAtomic(it, fullTarget); tmpFull = null }
+                        tmpPreview?.let { moveFileAtomic(it, previewTarget); tmpPreview = null }
                     }
                 }
                 persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)
-                val (ver, missing) = synchronized(channelPublishLock) {
-                    val nextVer = channelListVersion.incrementAndGet()
+                synchronized(channelPublishLock) {
                     _repos.value = nextRepos
                     if (currentRepo.isVisible) {
                         channelsByRepo[repo.id] = fetchResult.channels
@@ -699,36 +721,48 @@ class IptvRepository(
                         loadedFullRepoIds.remove(repo.id)
                     }
                     _channels.value = flattenVisibleChannelsLocked(nextRepos)
-                    val stillMissing = nextRepos.filter { it.isVisible && it.id !in loadedFullRepoIds && cacheFileFor(it.id).exists() }
-                    nextVer to stillMissing
                 }
-                if (missing.isNotEmpty()) startFullCacheLoadLocked(missing, ver)
             }
         } catch (e: CancellationException) {
             if (emittedInitialBatch.get()) {
                 removeProvisionalBatch(repo.id, generation)
             }
             throw e
+        } catch (e: OutOfMemoryError) {
+            recordRefreshFailure(repo, generation, emittedInitialBatch.get(), "Playlist too large for available memory", e)
         } catch (e: Exception) {
             val safeMessage = IptvRepoUrlHelper.redactTextCredentials(
                 e.message ?: "Failed to refresh playlist",
                 password = repo.password,
                 username = repo.username,
             )
-            logcat(LogPriority.ERROR) { "IPTV refresh failed for ${repo.name} (${e::class.simpleName}): $safeMessage" }
-            stateMutex.withLock {
-                val hasCache = withContext(Dispatchers.IO) { cacheFileFor(repo.id).exists() }
-                synchronized(channelPublishLock) {
-                    if (emittedInitialBatch.get() && !hasCache && (repoGenerations[repo.id] ?: 0L) == generation && repo.id !in loadedFullRepoIds) {
-                        channelsByRepo.remove(repo.id)
-                        _channels.value = flattenVisibleChannelsLocked(_repos.value)
-                    }
+            recordRefreshFailure(repo, generation, emittedInitialBatch.get(), safeMessage, e)
+        } finally {
+            tmpFull?.let { runCatching { it.delete() } }
+            tmpPreview?.let { runCatching { it.delete() } }
+        }
+    }
+
+    private suspend fun recordRefreshFailure(
+        repo: IptvRepo,
+        generation: Long,
+        hadProvisionalBatch: Boolean,
+        safeMessage: String,
+        error: Throwable,
+    ) {
+        logcat(LogPriority.ERROR) { "IPTV refresh failed for ${repo.name} (${error::class.simpleName}): $safeMessage" }
+        stateMutex.withLock {
+            val hasCache = withContext(Dispatchers.IO) { cacheFileFor(repo.id).exists() }
+            synchronized(channelPublishLock) {
+                if (hadProvisionalBatch && !hasCache && (repoGenerations[repo.id] ?: 0L) == generation && repo.id !in loadedFullRepoIds) {
+                    channelsByRepo.remove(repo.id)
+                    _channels.value = flattenVisibleChannelsLocked(_repos.value)
                 }
-                if (_repos.value.none { it.id == repo.id } || (repoGenerations[repo.id] ?: 0L) != generation) return
-                val nextRepos = _repos.value.map { if (it.id == repo.id) it.copy(lastError = safeMessage) else it }
-                runCatching { persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value) }
-                _repos.value = nextRepos
             }
+            if (_repos.value.none { it.id == repo.id } || (repoGenerations[repo.id] ?: 0L) != generation) return
+            val nextRepos = _repos.value.map { if (it.id == repo.id) it.copy(lastError = safeMessage) else it }
+            runCatching { persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value) }
+            _repos.value = nextRepos
         }
     }
 
@@ -799,7 +833,7 @@ class IptvRepository(
         return client.newCall(request).await().use { res ->
             if (!res.isSuccessful) throw IOException("HTTP ${res.code} while loading IPTV playlist")
             val limited = LimitedInputStream(res.body.byteStream(), MAX_PLAYLIST_BYTES)
-            BufferedReader(InputStreamReader(limited, Charsets.UTF_8)).use { reader ->
+            BufferedReader(InputStreamReader(limited, Charsets.UTF_8), 64 * 1024).use { reader ->
                 IptvM3uParser.parse(
                     reader = reader,
                     repoId = repoId,
@@ -928,7 +962,7 @@ class IptvRepository(
         }
 
     @OptIn(ExperimentalSerializationApi::class)
-    private fun writeChannelsAtomic(target: File, channels: List<IptvChannel>, syncDisk: Boolean) {
+    private fun writeChannelsToTempFile(target: File, channels: List<IptvChannel>, syncDisk: Boolean = false): File {
         storageDir.mkdirs()
         val tmp = File.createTempFile("${target.name}.", ".tmp", target.parentFile)
         try {
@@ -939,11 +973,25 @@ class IptvRepository(
                 }
                 if (syncDisk) fos.fd.sync()
             }
-            try {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (_: Exception) {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
+            return tmp
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
+        }
+    }
+
+    private fun moveFileAtomic(tmp: File, target: File) {
+        try {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: Exception) {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    private fun writeChannelsAtomic(target: File, channels: List<IptvChannel>, syncDisk: Boolean) {
+        val tmp = writeChannelsToTempFile(target, channels, syncDisk)
+        try {
+            moveFileAtomic(tmp, target)
         } catch (e: Exception) {
             tmp.delete()
             throw e
@@ -993,6 +1041,7 @@ class IptvRepository(
         private const val MAX_PLAYLIST_BYTES = 25 * 1024 * 1024
         private const val MAX_JSON_BYTES = 2 * 1024 * 1024
         private const val MAX_CATALOG_PLAYLISTS = 20
+        private const val MAX_CONCURRENT_REFRESHES = 2
         private const val MAX_RECENTS = 50
         private const val INITIAL_CHANNEL_SLICE = 120
         private const val MAX_GEO_BYTES = 64 * 1024

@@ -23,6 +23,18 @@ object IptvM3uParser {
     ): List<IptvChannel> {
         val result = ArrayList<IptvChannel>(minOf(maxChannels, 2048).coerceAtLeast(16))
         val seenUrls = HashSet<String>(minOf(maxChannels, 4096).coerceAtLeast(32))
+        // Deduplicate repeated metadata strings so 20k-channel playlists use much less heap.
+        val internPool = HashMap<String, String>(256)
+        var lastLogoRaw: String? = null
+        var lastLogoNormalized: String? = null
+        fun internSmall(value: String?): String? {
+            if (value == null) return null
+            if (value.isEmpty()) return value
+            val existing = internPool[value]
+            if (existing != null) return existing
+            if (internPool.size < 4096) internPool[value] = value
+            return value
+        }
         var emittedInitial = false
         var isFirstLine = true
         var pendingName = ""
@@ -96,15 +108,22 @@ object IptvM3uParser {
                                 "group-title" -> {
                                     val semi = value.indexOf(';')
                                     val firstGroup = (if (semi >= 0) value.substring(0, semi) else value).trim()
-                                    if (firstGroup.isNotEmpty()) pendingGroup = firstGroup
+                                    if (firstGroup.isNotEmpty()) pendingGroup = internSmall(firstGroup) ?: firstGroup
                                 }
-                                "tvg-logo" -> pendingLogo = IptvRepoUrlHelper.normalizeHttpUrl(value)
+                                "tvg-logo" -> {
+                                    pendingLogo = if (value == lastLogoRaw) {
+                                        lastLogoNormalized
+                                    } else {
+                                        lastLogoRaw = value
+                                        IptvRepoUrlHelper.normalizeHttpUrl(value).also { lastLogoNormalized = it }
+                                    }
+                                }
                                 "tvg-id" -> pendingTvgId = value
                                 "tvg-name" -> tvgName = value
-                                "tvg-country" -> pendingCountry = value
-                                "tvg-language" -> pendingLanguage = value
-                                "tvg-resolution" -> pendingResolution = value
-                                "tvg-quality" -> pendingQualityLabel = value
+                                "tvg-country" -> pendingCountry = internSmall(value)
+                                "tvg-language" -> pendingLanguage = internSmall(value)
+                                "tvg-resolution" -> pendingResolution = internSmall(value)
+                                "tvg-quality" -> pendingQualityLabel = internSmall(value)
                                 "http-user-agent" -> pendingUserAgent = IptvRepoUrlHelper.sanitizeHeaderValue(value)
                                 "http-referrer", "http-referer" -> pendingReferrer = IptvRepoUrlHelper.sanitizeHeaderValue(value)
                                 "http-origin" -> pendingOrigin = IptvRepoUrlHelper.sanitizeHeaderValue(value)
@@ -116,7 +135,7 @@ object IptvM3uParser {
                     }
                     line.startsWith("#EXTGRP:", ignoreCase = true) -> {
                         val grp = line.substring(8).trim().substringBefore(';').trim()
-                        if (grp.isNotEmpty()) pendingGroup = grp
+                        if (grp.isNotEmpty()) pendingGroup = internSmall(grp) ?: grp
                     }
                     line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
                         val opt = line.substring(11).trim()
@@ -144,9 +163,9 @@ object IptvM3uParser {
                         emptyMap()
                     }
                     val channelNumber = pendingChNo ?: seqNumber
-                    val ua = IptvRepoUrlHelper.sanitizeHeaderValue(pipeHeaders["user-agent"] ?: pendingUserAgent ?: fallbackUa)
-                    val ref = IptvRepoUrlHelper.sanitizeHeaderValue(pipeHeaders["referer"] ?: pipeHeaders["referrer"] ?: pendingReferrer)
-                    val orig = IptvRepoUrlHelper.sanitizeHeaderValue(pipeHeaders["origin"] ?: pendingOrigin)
+                    val ua = internSmall(IptvRepoUrlHelper.sanitizeHeaderValue(pipeHeaders["user-agent"] ?: pendingUserAgent ?: fallbackUa))
+                    val ref = internSmall(IptvRepoUrlHelper.sanitizeHeaderValue(pipeHeaders["referer"] ?: pipeHeaders["referrer"] ?: pendingReferrer))
+                    val orig = internSmall(IptvRepoUrlHelper.sanitizeHeaderValue(pipeHeaders["origin"] ?: pendingOrigin))
                     result.add(
                         IptvChannel(
                             id = IptvRepoUrlHelper.stableId("ch", "$repoId|$cleanUrl"),

@@ -948,11 +948,13 @@ object IptvHttpProxy {
     }
 
     private fun copyStream(input: InputStream, output: OutputStream) {
-        val buf = ByteArray(32 * 1024)
+        val buf = ByteArray(64 * 1024)
         while (true) {
             val n = input.read(buf)
             if (n <= 0) break
             output.write(buf, 0, n)
+            // Flush immediately so live keyframes are never held in the loopback socket buffer.
+            output.flush()
         }
     }
 

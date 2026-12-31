@@ -299,7 +299,6 @@ fun IptvBrowseContent(
 
     LaunchedEffect(repository) {
         repository.ensureLoaded()
-        launch { repository.refreshAll() }
         if (repository.settings.value.ipRecommendationsEnabled) launch { repository.refreshIpGeo() }
     }
 
@@ -312,8 +311,31 @@ fun IptvBrowseContent(
     var baseIndexedAll by remember { mutableStateOf<List<IndexedChannel>>(emptyList()) }
     var indexedChannelsRef by remember { mutableStateOf<List<eu.kanade.tachiyomi.data.iptv.IptvChannel>?>(null) }
     LaunchedEffect(channels) {
+        val prev = baseIndexedAll
         val indexed = withContext(Dispatchers.Default) {
-            channels.map(::indexIptvChannel)
+            if (prev.isEmpty()) {
+                channels.map(::indexIptvChannel)
+            } else {
+                val reuseById = HashMap<String, IndexedChannel>(prev.size)
+                for (ic in prev) reuseById[ic.channel.id] = ic
+                val out = ArrayList<IndexedChannel>(channels.size)
+                for (ch in channels) {
+                    val existing = reuseById[ch.id]
+                    if (existing != null &&
+                        existing.channel.name == ch.name &&
+                        existing.channel.groupTitle == ch.groupTitle &&
+                        existing.channel.country == ch.country &&
+                        existing.channel.language == ch.language &&
+                        existing.channel.resolution == ch.resolution &&
+                        existing.channel.qualityLabel == ch.qualityLabel
+                    ) {
+                        out.add(if (existing.channel == ch) existing else existing.copy(channel = ch))
+                    } else {
+                        out.add(indexIptvChannel(ch))
+                    }
+                }
+                out
+            }
         }
         baseIndexedAll = indexed
         indexedChannelsRef = channels
