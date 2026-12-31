@@ -446,7 +446,7 @@ class IptvRepository(
             }
             val needDiskLoad = isVisible && synchronized(channelPublishLock) { repoId !in loadedFullRepoIds }
             val singleDecoded = if (needDiskLoad) {
-                withContext(Dispatchers.IO) {
+                withContext(NonCancellable + Dispatchers.IO) {
                     val file = cacheFileFor(repoId)
                     if (!file.exists()) null
                     else runCatching { readChannelsStream(file) }

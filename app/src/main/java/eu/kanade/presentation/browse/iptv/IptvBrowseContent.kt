@@ -146,6 +146,8 @@ private data class IptvUiSnapshot(
     val recommended: List<IndexedChannel> = emptyList(),
     val isComputing: Boolean = false,
     val hasReadySnapshot: Boolean = false,
+    val appliedQuery: String = "",
+    val isSourceComplete: Boolean = false,
 )
 
 private fun indexIptvChannel(ch: IptvChannel): IndexedChannel {
@@ -358,6 +360,7 @@ fun IptvBrowseContent(
         debouncedQuery,
     ) {
         val isIndexedReady = baseIndexedAll.isNotEmpty() || (indexedChannelsRef != null && channels.isEmpty() && !isLoadingCache && !isRefreshing)
+        val isSourceComplete = indexedChannelsRef === channels && !isLoadingCache && !isRefreshing && baseIndexedAll.isNotEmpty()
         val needsFavs = scopeFilter == IptvScopeFilter.FAVORITES
         val needsRecent = scopeFilter == IptvScopeFilter.RECENT
         uiSnapshot = uiSnapshot.copy(isComputing = baseIndexedAll.isNotEmpty())
@@ -481,6 +484,8 @@ fun IptvBrowseContent(
                 recommended = recommended,
                 isComputing = false,
                 hasReadySnapshot = isIndexedReady,
+                appliedQuery = debouncedQuery,
+                isSourceComplete = isSourceComplete,
             )
         }
         uiSnapshot = next
@@ -493,8 +498,22 @@ fun IptvBrowseContent(
     val availableLanguages = uiSnapshot.availableLanguages
     val availableCountries = uiSnapshot.availableCountries
 
-    LaunchedEffect(uiSnapshot.hasReadySnapshot, groups, selectedGroup, searchQuery) {
-        if (uiSnapshot.hasReadySnapshot && searchQuery.isNullOrBlank() && selectedGroup != GROUP_ALL_SENTINEL && groups.none { it.first == selectedGroup }) {
+    LaunchedEffect(
+        uiSnapshot.isSourceComplete,
+        uiSnapshot.isComputing,
+        uiSnapshot.appliedQuery,
+        groups,
+        selectedGroup,
+        searchQuery,
+    ) {
+        if (
+            uiSnapshot.isSourceComplete &&
+            !uiSnapshot.isComputing &&
+            searchQuery.isNullOrBlank() &&
+            uiSnapshot.appliedQuery.isEmpty() &&
+            selectedGroup != GROUP_ALL_SENTINEL &&
+            groups.none { it.first == selectedGroup }
+        ) {
             selectedGroup = GROUP_ALL_SENTINEL
         }
     }
