@@ -362,9 +362,13 @@ class IptvRepository(
             if (!persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)) {
                 return AddResult.StorageError
             }
+            val hasCache = existing != null && withContext(NonCancellable + Dispatchers.IO) { cacheFileFor(saved.id).exists() }
             synchronized(channelPublishLock) {
                 _repos.value = nextRepos
                 bumpGenerationLocked(saved.id)
+                if (existing != null && !hasCache && saved.id !in loadedFullRepoIds && channelsByRepo.remove(saved.id) != null) {
+                    _channels.value = flattenVisibleChannelsLocked(nextRepos)
+                }
             }
             saved to (existing != null)
         }
