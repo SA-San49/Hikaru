@@ -742,25 +742,27 @@ class IptvRepository(
                         it
                     }
                 }
-                if (!persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)) {
-                    return@withLock
-                }
-                withContext(Dispatchers.IO) {
-                    fileWriteMutex.withLock {
-                        tmpFull?.let { moveFileAtomic(it, fullTarget); tmpFull = null }
-                        tmpPreview?.let { moveFileAtomic(it, previewTarget); tmpPreview = null }
+                withContext(NonCancellable) {
+                    if (!persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)) {
+                        throw IOException("Could not save IPTV state")
                     }
-                }
-                synchronized(channelPublishLock) {
-                    _repos.value = nextRepos
-                    if (currentRepo.isVisible) {
-                        channelsByRepo[repo.id] = fetchResult.channels
-                        loadedFullRepoIds.add(repo.id)
-                    } else {
-                        channelsByRepo.remove(repo.id)
-                        loadedFullRepoIds.remove(repo.id)
+                    withContext(Dispatchers.IO) {
+                        fileWriteMutex.withLock {
+                            tmpFull?.let { moveFileAtomic(it, fullTarget); tmpFull = null }
+                            tmpPreview?.let { moveFileAtomic(it, previewTarget); tmpPreview = null }
+                        }
                     }
-                    _channels.value = flattenVisibleChannelsLocked(nextRepos)
+                    synchronized(channelPublishLock) {
+                        _repos.value = nextRepos
+                        if (currentRepo.isVisible) {
+                            channelsByRepo[repo.id] = fetchResult.channels
+                            loadedFullRepoIds.add(repo.id)
+                        } else {
+                            channelsByRepo.remove(repo.id)
+                            loadedFullRepoIds.remove(repo.id)
+                        }
+                        _channels.value = flattenVisibleChannelsLocked(nextRepos)
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -803,9 +805,10 @@ class IptvRepository(
             val nextRepos = _repos.value.map { if (it.id == repo.id) it.copy(lastError = safeMessage) else it }
             val persisted = runCatching { persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value) }
                 .getOrDefault(false)
-            if (persisted) {
-                _repos.value = nextRepos
+            if (!persisted) {
+                logcat(LogPriority.WARN) { "Could not persist IPTV refresh error for ${repo.name}; surfacing error in memory" }
             }
+            _repos.value = nextRepos
         }
     }
 
@@ -971,9 +974,16 @@ class IptvRepository(
             logcat(LogPriority.WARN) { "Skipping IPTV state save to preserve unreadable state file" }
             return false
         }
-        val payload = json.encodeToString(IptvUserState(repos, favorites, recents, defaultsSeeded = defaultsSeeded))
-        withContext(Dispatchers.IO) { writeAtomic(stateFile, payload) }
-        return true
+        return try {
+            val payload = json.encodeToString(IptvUserState(repos, favorites, recents, defaultsSeeded = defaultsSeeded))
+            withContext(Dispatchers.IO) { writeAtomic(stateFile, payload) }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Could not save IPTV state" }
+            false
+        }
     }
 
     private fun flattenVisibleChannelsLocked(repos: List<IptvRepo>): List<IptvChannel> {

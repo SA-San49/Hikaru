@@ -4,9 +4,11 @@ import android.util.Base64
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Credentials
 import okhttp3.Dispatcher
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,14 +25,13 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.net.URI
 import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -66,6 +67,43 @@ object IptvHttpProxy {
         val headerValue: String,
     )
 
+    private class SessionCookieJar : CookieJar {
+        private val store = ConcurrentHashMap<String, Cookie>()
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            if (cookies.isEmpty()) return
+            val now = System.currentTimeMillis()
+            for (cookie in cookies) {
+                val key = "${cookie.name}|${cookie.domain}|${cookie.path}"
+                if (cookie.expiresAt <= now) {
+                    store.remove(key)
+                } else if (store.size < MAX_COOKIES_PER_SESSION || store.containsKey(key)) {
+                    store[key] = cookie
+                }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            if (store.isEmpty()) return emptyList()
+            val now = System.currentTimeMillis()
+            val out = ArrayList<Cookie>()
+            val it = store.entries.iterator()
+            while (it.hasNext()) {
+                val cookie = it.next().value
+                if (cookie.expiresAt <= now) {
+                    it.remove()
+                } else if (cookie.matches(url)) {
+                    out.add(cookie)
+                }
+            }
+            return out
+        }
+
+        fun clear() {
+            store.clear()
+        }
+    }
+
     private class Session(
         val id: String,
         val baseUrl: String,
@@ -76,6 +114,10 @@ object IptvHttpProxy {
         val isDashHint: Boolean,
         val hasExplicitAuth: Boolean,
         val entryAuth: OriginAuth?,
+        val cookieJar: SessionCookieJar,
+        val hasExplicitCookie: Boolean,
+        val explicitCookies: Map<String, String>,
+        val explicitCookieRaw: String?,
     ) {
         val closed = AtomicBoolean(false)
         val lastHttpError = AtomicInteger(0)
@@ -95,6 +137,7 @@ object IptvHttpProxy {
     private const val MAX_LINE_BYTES = 8192
     private const val MANIFEST_CACHE_TTL_MS = 4_000L
     private const val MANIFEST_CACHE_MAX = 32
+    private const val MAX_COOKIES_PER_SESSION = 256
     private const val TS_PACKET_SIZE = 188
     private const val TS_SYNC_BYTE: Byte = 0x47
     private const val MAX_PREFIX_SCAN = 2048
@@ -113,7 +156,7 @@ object IptvHttpProxy {
         64,
         30L,
         TimeUnit.SECONDS,
-        LinkedBlockingQueue(128),
+        SynchronousQueue(),
     ) { r ->
         Thread(r, "hikaru-iptv-proxy").apply { isDaemon = true }
     }
@@ -170,10 +213,26 @@ object IptvHttpProxy {
             }
         }
         val cleanUa = IptvRepoUrlHelper.sanitizeHeaderValue(userAgent).orEmpty()
-        // Dedicated isolated OkHttp client: no WebView cookies, no Cloudflare challenge,
-        // no disk cache, no verbose header logging, fast connect/read timeouts, shared pool.
+        val explicitCookieRaw = cleanHeaders.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+        val hasExplicitCookie = !explicitCookieRaw.isNullOrBlank()
+        val explicitCookies = if (!explicitCookieRaw.isNullOrBlank()) parseCookieHeader(explicitCookieRaw) else emptyMap()
+        val cookieJar = SessionCookieJar()
+        val clientCookieJar = if (hasExplicitCookie) {
+            object : CookieJar {
+                override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                    cookieJar.saveFromResponse(url, cookies)
+                }
+
+                // Returning empty keeps BridgeInterceptor from overwriting our merged explicit+jar Cookie header.
+                override fun loadForRequest(url: HttpUrl): List<Cookie> = emptyList()
+            }
+        } else {
+            cookieJar
+        }
+        // Dedicated isolated OkHttp client: per-session in-memory cookies (no WebView cookies),
+        // no Cloudflare challenge, no disk cache, no verbose header logging, shared pool.
         val sessionClient = baseClient.newBuilder()
-            .cookieJar(CookieJar.NO_COOKIES)
+            .cookieJar(clientCookieJar)
             .cache(null)
             .connectionPool(sharedPool)
             .fastFallback(true)
@@ -220,6 +279,10 @@ object IptvHttpProxy {
             isDashHint = isDash,
             hasExplicitAuth = hasExplicitAuth,
             entryAuth = entryAuth,
+            cookieJar = cookieJar,
+            hasExplicitCookie = hasExplicitCookie,
+            explicitCookies = explicitCookies,
+            explicitCookieRaw = explicitCookieRaw,
         )
         sessions[id] = session
         val extHint = when {
@@ -237,6 +300,7 @@ object IptvHttpProxy {
         val snapshot = session.inFlight.toList()
         session.inFlight.clear()
         session.manifestCache.clear()
+        session.cookieJar.clear()
         snapshot.forEach { call -> runCatching { call.cancel() } }
     }
 
@@ -650,9 +714,31 @@ object IptvHttpProxy {
             if (stripRefOrigin && (k.equals("Referer", true) || k.equals("Referrer", true) || k.equals("Origin", true))) {
                 return@forEach
             }
+            if (k.equals("Cookie", true) && session.hasExplicitCookie) {
+                return@forEach
+            }
             if (k.equals("User-Agent", true)) hasUa = true
             if (k.equals("Authorization", true)) hasAuth = true
             runCatching { reqBuilder.header(k, v) }
+        }
+        if (session.hasExplicitCookie) {
+            if (parsed != null) {
+                val merged = LinkedHashMap<String, String>()
+                session.cookieJar.loadForRequest(parsed).forEach { merged[it.name] = it.value }
+                session.explicitCookies.forEach { (name, value) -> merged[name] = value }
+                val headerVal = if (merged.isNotEmpty()) {
+                    merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                } else {
+                    session.explicitCookieRaw
+                }
+                if (!headerVal.isNullOrBlank()) {
+                    runCatching { reqBuilder.header("Cookie", headerVal) }
+                }
+            } else {
+                session.explicitCookieRaw?.takeIf { it.isNotBlank() }?.let { raw ->
+                    runCatching { reqBuilder.header("Cookie", raw) }
+                }
+            }
         }
         if (!hasAuth && parsed != null) {
             val basicAuth = if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
@@ -699,19 +785,33 @@ object IptvHttpProxy {
         else -> "Stream connection failed"
     }
 
-    private fun sameOrigin(a: okhttp3.HttpUrl, b: okhttp3.HttpUrl): Boolean =
+    private fun parseCookieHeader(header: String): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        header.split(';').forEach { part ->
+            val idx = part.indexOf('=')
+            if (idx <= 0) return@forEach
+            val name = part.substring(0, idx).trim()
+            val value = part.substring(idx + 1).trim()
+            if (name.isNotEmpty()) {
+                out[name] = value
+            }
+        }
+        return out
+    }
+
+    private fun sameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
         a.scheme.equals(b.scheme, ignoreCase = true) &&
             a.host.equals(b.host, ignoreCase = true) &&
             a.port == b.port
 
-    private fun sameOrigin(a: okhttp3.HttpUrl, b: OriginAuth): Boolean =
+    private fun sameOrigin(a: HttpUrl, b: OriginAuth): Boolean =
         a.scheme.equals(b.scheme, ignoreCase = true) &&
             a.host.equals(b.host, ignoreCase = true) &&
             a.port == b.port
 
     private fun resolveInheritedAuth(
         upstreamUrl: String,
-        parsedFinal: okhttp3.HttpUrl?,
+        parsedFinal: HttpUrl?,
         hasExplicitAuth: Boolean,
         entryAuth: OriginAuth?,
     ): Pair<String, String>? {
@@ -733,7 +833,7 @@ object IptvHttpProxy {
     private fun attachSameOriginAuth(
         absUrl: String,
         inheritedAuth: Pair<String, String>?,
-        inheritedOrigin: okhttp3.HttpUrl?,
+        inheritedOrigin: HttpUrl?,
     ): String {
         if (inheritedAuth == null || inheritedOrigin == null) return absUrl
         val parsed = absUrl.toHttpUrlOrNull() ?: return absUrl
@@ -787,9 +887,9 @@ object IptvHttpProxy {
         baseUrl: String,
         sessionId: String,
         inheritedAuth: Pair<String, String>? = null,
-        inheritedOrigin: okhttp3.HttpUrl? = null,
+        inheritedOrigin: HttpUrl? = null,
     ): String {
-        val baseUri = runCatching { URI(baseUrl) }.getOrNull()
+        val baseUri = inheritedOrigin ?: baseUrl.toHttpUrlOrNull()
         val lines = text.lines()
         val out = StringBuilder(text.length + 1024)
         var nextIsVariantPlaylist = false
@@ -848,12 +948,11 @@ object IptvHttpProxy {
         return out.toString()
     }
 
-    private fun resolveAgainst(baseUri: URI?, raw: String): String? {
+    private fun resolveAgainst(baseUri: HttpUrl?, raw: String): String? {
         if (raw.isBlank()) return null
         if (raw.startsWith("data:", true) || raw.startsWith("skd:", true)) return null
         if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) return raw
-        return runCatching { baseUri?.resolve(raw)?.toString() }.getOrNull()
-            ?.takeIf { isHttpUrl(it) }
+        return baseUri?.resolve(raw)?.toString()?.takeIf { isHttpUrl(it) }
     }
 
     private fun segmentExt(url: String): String {
