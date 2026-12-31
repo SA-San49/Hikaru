@@ -72,7 +72,7 @@ object IptvRepoUrlHelper {
             val c = url[i]
             if (c == '@') {
                 hostStart = i + 1
-            } else if (c.isWhitespace() || c == '[' || c == ']' || c == '\' || c == '%' || c.code > 0x7F) {
+            } else if (c.isWhitespace() || c == '[' || c == ']' || c == '\\' || c == '%' || c.code > 0x7F) {
                 return false
             }
         }
