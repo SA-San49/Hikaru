@@ -87,6 +87,7 @@ class IptvRepository(
     private val activeCacheLoadId = AtomicLong(0L)
     @Volatile private var cacheLoadJob: Job? = null
     @Volatile private var defaultsSeeded = false
+    @Volatile private var stateReadFailed = false
 
     // Isolated client: no WebView cookies/Cloudflare challenge, no shared cache, no debug logging.
     private val iptvClient: OkHttpClient = networkHelper.client.newBuilder()
@@ -155,8 +156,10 @@ class IptvRepository(
             withContext(Dispatchers.IO) {
                 storageDir.mkdirs()
                 if (legacyHealthFile.exists()) runCatching { legacyHealthFile.delete() }
-                var userState = readStateLocked()
-                if (!userState.defaultsSeeded) {
+                val (loadedState, readFailed) = readStateLocked()
+                var userState = loadedState
+                stateReadFailed = readFailed
+                if (!readFailed && !userState.defaultsSeeded) {
                     val existingUrls = userState.repos.map { it.url.lowercase(Locale.US) }.toSet()
                     val existingIds = userState.repos.map { it.id }.toSet()
                     val additions = IptvDefaultRepos.createDefaults().filter {
@@ -171,7 +174,7 @@ class IptvRepository(
                         writeAtomic(stateFile, payload)
                     }.onFailure { e -> logcat(LogPriority.WARN, e) { "Could not persist default IPTV playlists" } }
                 }
-                defaultsSeeded = userState.defaultsSeeded
+                defaultsSeeded = if (readFailed) false else userState.defaultsSeeded
                 val prefs = readPrefsLocked()
                 val quality = readQualityLocked()
                 val visible = userState.repos.filter { it.isVisible }
@@ -456,11 +459,13 @@ class IptvRepository(
                 val unloaded = nextRepos.filter { it.isVisible && it.id !in loadedFullRepoIds }
                 nextVer to unloaded
             }
-            val missing = if (unloadedVisible.isEmpty()) emptyList() else {
-                withContext(Dispatchers.IO) { unloadedVisible.filter { cacheFileFor(it.id).exists() } }
+            withContext(NonCancellable + Dispatchers.IO) {
+                val missing = if (unloadedVisible.isEmpty()) emptyList() else {
+                    unloadedVisible.filter { cacheFileFor(it.id).exists() }
+                }
+                if (missing.isNotEmpty()) startFullCacheLoadLocked(missing, ver)
+                isVisible && !cacheFileFor(repoId).exists()
             }
-            if (missing.isNotEmpty()) startFullCacheLoadLocked(missing, ver)
-            isVisible && withContext(Dispatchers.IO) { !cacheFileFor(repoId).exists() }
         }
         if (shouldRefresh) {
             bgScope.launch { refreshRepo(repoId) }
@@ -906,13 +911,13 @@ class IptvRepository(
         }.getOrElse { IptvPreferencesState() }
     }
 
-    private fun readStateLocked(): IptvUserState {
-        if (!stateFile.exists()) return IptvUserState()
+    private fun readStateLocked(): Pair<IptvUserState, Boolean> {
+        if (!stateFile.exists()) return IptvUserState() to false
         return try {
-            json.decodeFromString<IptvUserState>(stateFile.readText(Charsets.UTF_8))
+            json.decodeFromString<IptvUserState>(stateFile.readText(Charsets.UTF_8)) to false
         } catch (e: Exception) {
-            logcat(LogPriority.WARN, e) { "Could not read IPTV state; starting fresh" }
-            IptvUserState()
+            logcat(LogPriority.WARN, e) { "Could not read IPTV state; preserving existing file" }
+            IptvUserState() to true
         }
     }
 
@@ -921,6 +926,10 @@ class IptvRepository(
         favorites: Set<String>,
         recents: List<String>,
     ) {
+        if (stateReadFailed) {
+            logcat(LogPriority.WARN) { "Skipping IPTV state save to preserve unreadable state file" }
+            return
+        }
         val payload = json.encodeToString(IptvUserState(repos, favorites, recents, defaultsSeeded = defaultsSeeded))
         withContext(Dispatchers.IO) { writeAtomic(stateFile, payload) }
     }

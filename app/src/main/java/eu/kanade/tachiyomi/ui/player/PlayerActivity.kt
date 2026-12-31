@@ -210,6 +210,7 @@ class PlayerActivity : BaseActivity() {
         private const val EXTRA_DIRECT_IPTV = "directIptv"
         private const val EXTRA_DIRECT_LIVE = "directLive"
         private const val EXTRA_DIRECT_LATENCY = "directIptvLatency"
+        private const val MAX_LIVE_RECONNECT_ATTEMPTS = 2
         private const val EXTRA_DIRECT_AUTO_RECONNECT = "directIptvReconnect"
         private const val EXTRA_DIRECT_LIVE_CATCHUP = "directIptvCatchUp"
         private const val EXTRA_DIRECT_HWDEC = "directIptvHwDec"
@@ -299,7 +300,7 @@ class PlayerActivity : BaseActivity() {
     @Volatile private var iptvBaseSpeed: Double = 1.0
     private var iptvSavedMpvProps: MutableMap<String, String>? = null
     private var iptvLivePropsApplied: Boolean = false
-    private var iptvReconnectAttempts: Int = 0
+    @Volatile private var iptvReconnectAttempts: Int = 0
     @Volatile private var iptvProxySessionId: String? = null
     private var iptvDirectFallbackUsed: Boolean = false
     private var iptvLastVideoUrl: String? = null
@@ -2412,6 +2413,35 @@ class PlayerActivity : BaseActivity() {
             val proxyErr = IptvHttpProxy.lastError(iptvProxySessionId)
             if (proxyErr != null) {
                 onVideoError(proxyErr.userMessage())
+                return
+            }
+            val expectedVideo = viewModel.currentVideo.value
+            val expectedLoadId = playerLoadSeq.get()
+            if (
+                viewModel.isLiveStreamMode() &&
+                iptvAutoReconnect &&
+                !player.isExiting &&
+                !viewModel.isUserPaused() &&
+                expectedVideo != null &&
+                iptvReconnectAttempts < MAX_LIVE_RECONNECT_ATTEMPTS
+            ) {
+                runOnUiThread {
+                    if (
+                        player.isExiting ||
+                        viewModel.isUserPaused() ||
+                        !viewModel.isLiveStreamMode() ||
+                        !iptvAutoReconnect ||
+                        playerLoadSeq.get() != expectedLoadId ||
+                        viewModel.currentVideo.value != expectedVideo ||
+                        iptvReconnectAttempts >= MAX_LIVE_RECONNECT_ATTEMPTS
+                    ) {
+                        return@runOnUiThread
+                    }
+                    iptvReconnectAttempts++
+                    iptvDirectFallbackUsed = false
+                    logcat(LogPriority.WARN) { "IPTV live stream ended unexpectedly, reconnecting ($iptvReconnectAttempts/$MAX_LIVE_RECONNECT_ATTEMPTS)" }
+                    setVideoInternal(expectedVideo, 0L, keepFallbackState = true)
+                }
                 return
             }
         }

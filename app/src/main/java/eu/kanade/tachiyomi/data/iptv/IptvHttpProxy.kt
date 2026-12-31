@@ -57,13 +57,6 @@ object IptvHttpProxy {
         val storedAt: Long,
     )
 
-    private class OriginAuth(
-        val scheme: String,
-        val host: String,
-        val port: Int,
-        val headerValue: String,
-    )
-
     private class Session(
         val id: String,
         val baseUrl: String,
@@ -72,7 +65,7 @@ object IptvHttpProxy {
         val userAgent: String,
         val isHlsHint: Boolean,
         val isDashHint: Boolean,
-        val originAuth: OriginAuth?,
+        val originAuths: ConcurrentHashMap<String, String>,
     ) {
         val closed = AtomicBoolean(false)
         val lastHttpError = AtomicInteger(0)
@@ -92,6 +85,7 @@ object IptvHttpProxy {
     private const val MAX_LINE_BYTES = 8192
     private const val MANIFEST_CACHE_TTL_MS = 4_000L
     private const val MANIFEST_CACHE_MAX = 32
+    private const val MAX_ORIGIN_AUTH_ENTRIES = 32
     private const val TS_PACKET_SIZE = 188
     private const val TS_SYNC_BYTE: Byte = 0x47
     private const val MAX_PREFIX_SCAN = 2048
@@ -195,15 +189,9 @@ object IptvHttpProxy {
 
         val parsedEntry = url.toHttpUrlOrNull()
         val hasExplicitAuth = cleanHeaders.keys.any { it.equals("Authorization", ignoreCase = true) }
-        val originAuth = if (!hasExplicitAuth && parsedEntry != null && (parsedEntry.username.isNotEmpty() || parsedEntry.password.isNotEmpty())) {
-            OriginAuth(
-                scheme = parsedEntry.scheme,
-                host = parsedEntry.host,
-                port = parsedEntry.port,
-                headerValue = Credentials.basic(parsedEntry.username, parsedEntry.password, StandardCharsets.UTF_8),
-            )
-        } else {
-            null
+        val originAuths = ConcurrentHashMap<String, String>()
+        if (!hasExplicitAuth && parsedEntry != null && (parsedEntry.username.isNotEmpty() || parsedEntry.password.isNotEmpty())) {
+            originAuths[originKey(parsedEntry)] = Credentials.basic(parsedEntry.username, parsedEntry.password, StandardCharsets.UTF_8)
         }
         val session = Session(
             id = id,
@@ -213,7 +201,7 @@ object IptvHttpProxy {
             userAgent = cleanUa,
             isHlsHint = isHls,
             isDashHint = isDash,
-            originAuth = originAuth,
+            originAuths = originAuths,
         )
         sessions[id] = session
         val extHint = when {
@@ -646,13 +634,20 @@ object IptvHttpProxy {
             if (k.equals("Authorization", true)) hasAuth = true
             runCatching { reqBuilder.header(k, v) }
         }
-        val originAuth = session.originAuth
-        if (!hasAuth && originAuth != null && parsed != null &&
-            parsed.scheme == originAuth.scheme &&
-            parsed.host.equals(originAuth.host, ignoreCase = true) &&
-            parsed.port == originAuth.port
-        ) {
-            reqBuilder.header("Authorization", originAuth.headerValue)
+        if (!hasAuth && parsed != null) {
+            val key = originKey(parsed)
+            val basicAuth = if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+                val derived = Credentials.basic(parsed.username, parsed.password, StandardCharsets.UTF_8)
+                if (session.originAuths.size < MAX_ORIGIN_AUTH_ENTRIES || session.originAuths.containsKey(key)) {
+                    session.originAuths[key] = derived
+                }
+                derived
+            } else {
+                session.originAuths[key]
+            }
+            if (basicAuth != null) {
+                reqBuilder.header("Authorization", basicAuth)
+            }
         }
         if (!hasUa && session.userAgent.isNotBlank()) {
             runCatching { reqBuilder.header("User-Agent", session.userAgent) }
@@ -688,6 +683,9 @@ object IptvHttpProxy {
         is SSLException -> "TLS/SSL error connecting to stream"
         else -> "Stream connection failed"
     }
+
+    private fun originKey(url: okhttp3.HttpUrl): String =
+        "${url.scheme.lowercase(Locale.ROOT)}://${url.host.lowercase(Locale.ROOT)}:${url.port}"
 
     private fun isHttpUrl(url: String): Boolean {
         val trimmed = url.trim()
