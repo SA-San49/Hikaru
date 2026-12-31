@@ -548,8 +548,9 @@ class IptvRepository(
             )
             if (current[channelId] == updated) return
             val next = HashMap(current).apply { put(channelId, updated) }
-            _qualityMap.value = next
-            persistQualitySnapshot(next)
+            if (persistQualitySnapshot(next)) {
+                _qualityMap.value = next
+            }
         }
     }
 
@@ -560,11 +561,17 @@ class IptvRepository(
         }.getOrElse { emptyMap() }
     }
 
-    private suspend fun persistQualitySnapshot(snapshot: Map<String, IptvMeasuredQuality>) {
-        runCatching {
+    private suspend fun persistQualitySnapshot(snapshot: Map<String, IptvMeasuredQuality>): Boolean {
+        return try {
             val payload = json.encodeToString(snapshot)
             withContext(NonCancellable + Dispatchers.IO) { writeAtomic(qualityFile, payload) }
-        }.onFailure { e -> logcat(LogPriority.WARN, e) { "Could not save IPTV quality cache" } }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "Could not save IPTV quality cache" }
+            false
+        }
     }
 
     /**
@@ -645,25 +652,25 @@ class IptvRepository(
 
     suspend fun refreshAll() {
         ensureLoaded()
-        if (!refreshMutex.tryLock()) return
-        _isRefreshing.value = true
-        try {
-            val snapshot = stateMutex.withLock {
-                _repos.value.filter { it.isVisible }.map { it to (repoGenerations[it.id] ?: 0L) }
-            }
-            val concurrencyLimit = Semaphore(MAX_CONCURRENT_REFRESHES)
-            supervisorScope {
-                snapshot.map { (repo, gen) ->
-                    async(Dispatchers.IO) {
-                        concurrencyLimit.withPermit {
-                            refreshRepoInternal(repo, gen)
+        refreshMutex.withLock {
+            _isRefreshing.value = true
+            try {
+                val snapshot = stateMutex.withLock {
+                    _repos.value.filter { it.isVisible }.map { it to (repoGenerations[it.id] ?: 0L) }
+                }
+                val concurrencyLimit = Semaphore(MAX_CONCURRENT_REFRESHES)
+                supervisorScope {
+                    snapshot.map { (repo, gen) ->
+                        async(Dispatchers.IO) {
+                            concurrencyLimit.withPermit {
+                                refreshRepoInternal(repo, gen)
+                            }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
+            } finally {
+                _isRefreshing.value = false
             }
-        } finally {
-            _isRefreshing.value = false
-            refreshMutex.unlock()
         }
     }
 
@@ -731,7 +738,8 @@ class IptvRepository(
                 // Discard stale fetch results if repo was deleted or reconfigured mid-request.
                 val currentRepo = _repos.value.firstOrNull { it.id == repo.id } ?: return
                 if ((repoGenerations[repo.id] ?: 0L) != generation) return
-                val nextRepos = _repos.value.map {
+                val prevRepos = _repos.value
+                val nextRepos = prevRepos.map {
                     if (it.id == currentRepo.id) {
                         val resolved = if (it.hasCustomName) it.name else fetchResult.resolvedName?.takeIf { n -> n.isNotBlank() } ?: it.name
                         it.copy(
@@ -750,11 +758,23 @@ class IptvRepository(
                     if (!persistStateSnapshot(nextRepos, _favoriteIds.value, _recentIds.value)) {
                         throw IOException("Could not save IPTV state")
                     }
-                    withContext(Dispatchers.IO) {
-                        fileWriteMutex.withLock {
-                            tmpFull?.let { moveFileAtomic(it, fullTarget); tmpFull = null }
-                            tmpPreview?.let { moveFileAtomic(it, previewTarget); tmpPreview = null }
+                    try {
+                        withContext(Dispatchers.IO) {
+                            fileWriteMutex.withLock {
+                                tmpFull?.let { moveFileAtomic(it, fullTarget); tmpFull = null }
+                                tmpPreview?.let { previewTmp ->
+                                    runCatching { moveFileAtomic(previewTmp, previewTarget) }
+                                        .onSuccess { tmpPreview = null }
+                                        .onFailure { e ->
+                                            logcat(LogPriority.WARN, e) { "Could not update IPTV preview cache for ${repo.name}" }
+                                            runCatching { previewTarget.delete() }
+                                        }
+                                }
+                            }
                         }
+                    } catch (e: Exception) {
+                        persistStateSnapshot(prevRepos, _favoriteIds.value, _recentIds.value)
+                        throw e
                     }
                     synchronized(channelPublishLock) {
                         _repos.value = nextRepos
