@@ -840,12 +840,21 @@ class AnimeScreenModel(
         val state = successState ?: return
         try {
             withIOContext {
-                val networkAnime = state.source.getAnimeEpisodeUpdate(
-                    anime = state.anime.toSAnime(),
-                    episodes = emptyList(),
-                    fetchDetails = true,
-                    fetchEpisodes = false,
-                ).anime
+                val networkAnime = if (state.anime.fetchType == FetchType.Seasons) {
+                    state.source.getAnimeSeasonUpdate(
+                        anime = state.anime.toSAnime(),
+                        seasons = emptyList(),
+                        fetchDetails = true,
+                        fetchSeasons = false,
+                    ).anime
+                } else {
+                    state.source.getAnimeEpisodeUpdate(
+                        anime = state.anime.toSAnime(),
+                        episodes = emptyList(),
+                        fetchDetails = true,
+                        fetchEpisodes = false,
+                    ).anime
+                }
                 updateAnime.awaitUpdateFromSource(state.anime, networkAnime, manualFetch)
             }
         } catch (e: Throwable) {
@@ -1036,7 +1045,9 @@ class AnimeScreenModel(
                         launch {
                             val keywords = eu.kanade.tachiyomi.util.lang.StringSimilarity.getSearchKeywords(anime.title)
                             try {
-                                val searchResult = source.getSearchAnime(1, keywords, AnimeFilterList())
+                                val rawFilters = source.getFilterList()
+                                val safeFilters = if (rawFilters.isPlaceholderOrEmpty()) AnimeFilterList() else rawFilters
+                                val searchResult = source.getSearchAnime(1, keywords, safeFilters)
                                 val domainAnimes = searchResult.animes
                                     .take(12)
                                     .map { async { networkToLocalAnime.await(it.toDomainAnime(anime.source)) } }

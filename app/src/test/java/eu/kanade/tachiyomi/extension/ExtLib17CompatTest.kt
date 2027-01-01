@@ -89,6 +89,14 @@ class ExtLib17CompatTest {
     }
 
     @Test
+    fun bencodeParserRejectsExcessiveElementCount() {
+        val payload = ("l" + "i0e".repeat(100_005) + "e").toByteArray(Charsets.US_ASCII)
+        assertThrows(IllegalArgumentException::class.java) {
+            BencodeParser.parse(ByteArrayInputStream(payload))
+        }
+    }
+
+    @Test
     fun lib17ModelsConstructCleanly() {
         val anime = SAnime.create().apply { title = "Hikaru" }
         val relation = AnimeRelation("Sequel", listOf(anime))

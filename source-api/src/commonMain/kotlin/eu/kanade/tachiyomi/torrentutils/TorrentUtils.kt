@@ -9,9 +9,12 @@ import eu.kanade.tachiyomi.torrentServer.model.Torrent
 import eu.kanade.tachiyomi.torrentutils.model.DeadTorrentException
 import eu.kanade.tachiyomi.torrentutils.model.TorrentFile
 import eu.kanade.tachiyomi.torrentutils.model.TorrentInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import uy.kohesive.injekt.injectLazy
+import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 object TorrentUtils {
     private val network: NetworkHelper by injectLazy()
@@ -20,14 +23,20 @@ object TorrentUtils {
         url: String,
         title: String,
     ): TorrentInfo {
-        val torrent: Torrent = if (url.startsWith("magnet")) {
+        val torrent: Torrent = if (url.startsWith("magnet:", ignoreCase = true)) {
             // Magnet links require TorrServer to resolve file metadata.
             try {
                 TorrentServerApi.addTorrent(url, title, "", "", false)
-            } catch (_: SocketTimeoutException) {
-                throw DeadTorrentException()
-            } catch (_: Exception) {
-                throw DisabledTorrServerException()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                when {
+                    e.hasCauseOfType<SocketTimeoutException>() -> throw DeadTorrentException()
+                    e.hasCauseOfType<ConnectException>() || e.hasCauseOfType<UnknownHostException>() -> {
+                        throw DisabledTorrServerException()
+                    }
+                    else -> throw e
+                }
             }
         } else {
             // Parse .torrent files directly without starting TorrServer.
@@ -35,8 +44,13 @@ object TorrentUtils {
                 network.client.get(url).use { response ->
                     TorrentHelpers.parseTorrentDetailsFromTorrentFileContent(response.body.byteStream())
                 }
-            } catch (_: SocketTimeoutException) {
-                throw DeadTorrentException()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e.hasCauseOfType<SocketTimeoutException>()) {
+                    throw DeadTorrentException()
+                }
+                throw e
             }
         }
         return torrentToTorrentInfo(torrent, title)
@@ -56,6 +70,17 @@ object TorrentUtils {
         return runBlocking {
             getTorrentInfo(url, title)
         }
+    }
+
+    private inline fun <reified T : Throwable> Throwable.hasCauseOfType(): Boolean {
+        var current: Throwable? = this
+        var steps = 0
+        while (current != null && steps < 16) {
+            if (current is T) return true
+            current = current.cause
+            steps++
+        }
+        return false
     }
 
     private fun torrentToTorrentInfo(torrent: Torrent, overrideTitle: String?): TorrentInfo {

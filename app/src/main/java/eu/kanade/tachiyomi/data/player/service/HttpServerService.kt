@@ -40,11 +40,14 @@ class HttpServerService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val instanceServers = java.util.concurrent.ConcurrentHashMap<Long, ServerEntry>()
     private var isInForeground = false
+    @Volatile
+    private var lastStartId: Int = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     @Suppress("ReturnCount")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_USER_STOP -> {
                 stopAllServers()
@@ -172,7 +175,6 @@ class HttpServerService : Service() {
         val toComplete: List<PendingStart>
         val activeLeases = HashSet<Long>()
         var stopNewServer = false
-        var shouldStopService = false
         synchronized(lock) {
             toComplete = startingSources.remove(sourceId).orEmpty()
             toComplete.forEach { pending ->
@@ -188,7 +190,6 @@ class HttpServerService : Service() {
             } else if (server != null) {
                 stopNewServer = true
             }
-            shouldStopService = servers.isEmpty() && pendingStarts.isEmpty()
         }
 
         if (stopNewServer && server != null) {
@@ -205,9 +206,16 @@ class HttpServerService : Service() {
         }
 
         updatePublishedState()
-        if (shouldStopService) {
-            stopForegroundIfNeeded()
-            stopSelf()
+        synchronized(lock) {
+            if (servers.isEmpty() && pendingStarts.isEmpty()) {
+                stopForegroundIfNeeded()
+                val stopId = lastStartId
+                if (stopId > 0) {
+                    stopSelf(stopId)
+                } else {
+                    stopSelf()
+                }
+            }
         }
     }
 

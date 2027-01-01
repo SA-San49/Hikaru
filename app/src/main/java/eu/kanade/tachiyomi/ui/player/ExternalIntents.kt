@@ -74,7 +74,7 @@ class ExternalIntents {
 
     var animeId: Long? = null
     private val leaseMutex = Mutex()
-    @Volatile
+    private val leaseLock = Any()
     private var activeHttpServerLease: HttpServerService.Lease? = null
     var episodeId: Long? = null
 
@@ -99,6 +99,7 @@ class ExternalIntents {
             ?: throw Exception("Video list is empty")
 
         var activeVideo = video
+        var requestLease: HttpServerService.Lease? = null
         leaseMutex.withLock {
             releaseHttpServer(context)
             if (video.usesHttpServer()) {
@@ -106,14 +107,17 @@ class ExternalIntents {
                     makeErrorToast(context, Exception("Failed to start extension HTTP server."))
                     return null
                 }
-                activeHttpServerLease = lease
+                requestLease = lease
+                synchronized(leaseLock) {
+                    activeHttpServerLease = lease
+                }
                 activeVideo = video.copyHttpServer(lease.port)
             }
         }
 
         return try {
             val videoUrl = getVideoUrl(source, context, activeVideo) ?: run {
-                releaseHttpServer(context)
+                releaseHttpServer(context, requestLease)
                 return null
             }
 
@@ -147,15 +151,20 @@ class ExternalIntents {
                 getIntentForPackage(pkgName, context, videoUrl, activeVideo)
             }
         } catch (e: Exception) {
-            releaseHttpServer(context)
+            releaseHttpServer(context, requestLease)
             throw e
         }
     }
 
-    fun releaseHttpServer(context: Context) {
-        val lease = activeHttpServerLease ?: return
-        activeHttpServerLease = null
-        HttpServerService.release(context, lease)
+    fun releaseHttpServer(context: Context, specificLease: HttpServerService.Lease? = null) {
+        val targetLease = synchronized(leaseLock) {
+            val candidate = specificLease ?: activeHttpServerLease ?: return
+            if (activeHttpServerLease === candidate) {
+                activeHttpServerLease = null
+            }
+            candidate
+        }
+        HttpServerService.release(context, targetLease)
     }
 
     suspend fun initAnime(animeId: Long, episodeId: Long): Boolean {

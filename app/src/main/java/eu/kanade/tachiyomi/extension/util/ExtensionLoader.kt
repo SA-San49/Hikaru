@@ -29,6 +29,7 @@ import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.injectLazy
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Class that handles the loading of the extensions installed in the system.
@@ -58,6 +59,7 @@ object ExtensionLoader {
 
     private const val MAX_CONCURRENT_LOADS = 4
     private val loadDispatcher = Dispatchers.IO.limitedParallelism(MAX_CONCURRENT_LOADS)
+    private val loadedApkFingerprints = ConcurrentHashMap<String, ApkFingerprint>()
 
     @Suppress("DEPRECATION")
     private val PACKAGE_FLAGS = PackageManager.GET_CONFIGURATIONS or
@@ -341,11 +343,15 @@ object ExtensionLoader {
             return LoadResult.Error
         }
 
+        val apkFile = File(appInfo.sourceDir)
+        val apkFingerprint = ApkFingerprint(apkFile.length(), apkFile.lastModified())
         if (alreadyLoaded != null &&
             alreadyLoaded.versionCode == versionCode &&
             alreadyLoaded.isShared == extensionInfo.isShared &&
             alreadyLoaded.libVersion == libVersion &&
-            alreadyLoaded.signatureHash == signatures.last()
+            alreadyLoaded.signatureHash == signatures.last() &&
+            apkFingerprint.length > 0L &&
+            loadedApkFingerprints[pkgName] == apkFingerprint
         ) {
             return LoadResult.Success(alreadyLoaded)
         }
@@ -468,6 +474,9 @@ object ExtensionLoader {
             isShared = extensionInfo.isShared,
             signatureHash = signatures.last(),
         )
+        if (apkFingerprint.length > 0L) {
+            loadedApkFingerprints[pkgName] = apkFingerprint
+        }
         return LoadResult.Success(extension)
     }
 
@@ -536,6 +545,11 @@ object ExtensionLoader {
             publicSourceDir = apkPath
         }
     }
+
+    private data class ApkFingerprint(
+        val length: Long,
+        val lastModified: Long,
+    )
 
     private data class ExtensionInfo(
         val packageInfo: PackageInfo,

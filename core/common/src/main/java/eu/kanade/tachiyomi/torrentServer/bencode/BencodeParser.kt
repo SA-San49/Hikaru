@@ -5,6 +5,8 @@ import java.io.InputStream
 import java.util.TreeMap
 
 class BencodeParser private constructor(private val input: InputStream) {
+    private var totalElements = 0
+    private var totalBytes = 0L
     companion object {
         fun parse(input: InputStream): BencodeValue {
             val parser = BencodeParser(input)
@@ -23,11 +25,15 @@ class BencodeParser private constructor(private val input: InputStream) {
         private const val BYTE_CHAR_1: Byte = '1'.code.toByte()
         private const val BYTE_CHAR_9: Byte = '9'.code.toByte()
         private const val MAX_BYTE_STRING_LENGTH = 32 * 1024 * 1024
+        private const val MAX_TOTAL_BYTES = 64L * 1024 * 1024
+        private const val MAX_TOTAL_ELEMENTS = 100_000
         private const val MAX_NESTING_DEPTH = 64
     }
 
     private fun parseValue(head: Byte, depth: Int = 0): BencodeValue {
         require(depth <= MAX_NESTING_DEPTH) { "Bencode nesting depth exceeded" }
+        totalElements++
+        require(totalElements <= MAX_TOTAL_ELEMENTS) { "Bencode element limit exceeded" }
         return when (head) {
             BYTE_CHAR_LOWERCASE_I -> parseInteger()
             in BYTE_CHAR_0..BYTE_CHAR_9 -> parseByteString(head)
@@ -44,6 +50,8 @@ class BencodeParser private constructor(private val input: InputStream) {
 
     private fun parseByteString(head: Byte): BencodeValue.ByteString {
         val length = parseStringLength(head)
+        totalBytes += length
+        require(totalBytes <= MAX_TOTAL_BYTES) { "Bencode total payload size exceeded" }
         val result = ByteArray(length)
         var offset = 0
         while (offset < length) {
