@@ -116,6 +116,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -3289,7 +3290,7 @@ class PlayerViewModel @JvmOverloads constructor(
                     // Preload first 2 tilemaps
                     thumbInfo.imageTileUrls.take(2).forEachIndexed { index, tileUrl ->
                         val bitmap = source.getImageTile(tileUrl)
-                        ensureActive()
+                        currentCoroutineContext().ensureActive()
                         if (bitmap != null) {
                             synchronized(thumbnailTileCache) {
                                 thumbnailTileCache[index] = bitmap
