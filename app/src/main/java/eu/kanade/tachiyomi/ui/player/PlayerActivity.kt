@@ -184,6 +184,7 @@ class PlayerActivity : BaseActivity() {
     private val videoLoadLock = Any()
     private var httpServerLease: HttpServerService.Lease? = null
     private var httpServerRequestVersion: Long = 0L
+    private var videoLoadVersion: Long = 0L
     private var currentHttpServerVideo: Video? = null
     private var currentHttpServerOriginalVideo: Video? = null
     private var pendingHttpServerVideo: Pair<Video, Long?>? = null
@@ -480,6 +481,7 @@ class PlayerActivity : BaseActivity() {
         val leaseToRelease = synchronized(httpServerLock) {
             player.isExiting = true
             httpServerRequestVersion++
+            videoLoadVersion++
             currentHttpServerVideo = null
             currentHttpServerOriginalVideo = null
             pendingHttpServerVideo = null
@@ -1538,6 +1540,14 @@ class PlayerActivity : BaseActivity() {
             pendingHttpServerVideo.also { pendingHttpServerVideo = null }
         }
 
+    fun cancelPendingPlaybackRequests() {
+        synchronized(httpServerLock) {
+            httpServerRequestVersion++
+            videoLoadVersion++
+            pendingHttpServerVideo = null
+        }
+    }
+
     enum class RestoreHttpServerResult {
         STARTED,
         SUPERSEDED,
@@ -1701,7 +1711,8 @@ class PlayerActivity : BaseActivity() {
                 if (latestVideo != null && video !== latestVideo) {
                     return RestoreHttpServerResult.SUPERSEDED
                 }
-                activeRequestVersion = ++httpServerRequestVersion
+                httpServerRequestVersion++
+                activeRequestVersion = ++videoLoadVersion
                 currentHttpServerVideo = null
                 currentHttpServerOriginalVideo = null
                 pendingHttpServerVideo = null
@@ -1715,7 +1726,7 @@ class PlayerActivity : BaseActivity() {
                 if (latestVideo != null && originalVideo != null && originalVideo !== latestVideo) {
                     return RestoreHttpServerResult.SUPERSEDED
                 }
-                activeRequestVersion = httpServerRequestVersion
+                activeRequestVersion = ++videoLoadVersion
                 null
             }
         }
@@ -1789,9 +1800,9 @@ class PlayerActivity : BaseActivity() {
         return RestoreHttpServerResult.STARTED
     }
 
-    private fun isVideoRequestStale(video: Video, requestVersion: Long): Boolean =
+    private fun isVideoRequestStale(video: Video, loadVersion: Long): Boolean =
         synchronized(httpServerLock) {
-            if (isDestroyed || requestVersion != httpServerRequestVersion) {
+            if (isDestroyed || loadVersion != videoLoadVersion) {
                 return true
             }
             val expectedVideo = if (video === currentHttpServerVideo) {

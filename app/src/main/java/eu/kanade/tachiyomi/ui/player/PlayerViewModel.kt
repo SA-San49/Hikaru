@@ -2555,7 +2555,7 @@ class PlayerViewModel @JvmOverloads constructor(
         _currentEpisode.update { _ -> chosenEpisode }
         updateEpisode(chosenEpisode)
         cancelPreload()
-        activity.cancelPendingHttpServerRequest()
+        activity.cancelPendingPlaybackRequests()
 
         return withIOContext {
             val meta = preloadedMeta
