@@ -2301,6 +2301,7 @@ class PlayerViewModel @JvmOverloads constructor(
     private enum class LoadVideoResult {
         LOADED,
         RESTORED_PREVIOUS,
+        SUPERSEDED,
         FAILED,
     }
 
@@ -2357,15 +2358,24 @@ class PlayerViewModel @JvmOverloads constructor(
                     hosterIndex,
                     selectedHosterState.getChangedAt(videoIndex, video, Video.State.ERROR),
                 )
-                var restored = false
-                if (_selectedHosterVideoIndex.value == Pair(hosterIndex, videoIndex)) {
-                    _selectedHosterVideoIndex.update { _ -> oldSelectedIndex }
-                    val sameEpisode = currentEpisode.value?.id == originatingEpisodeId
-                    if (sameEpisode && canceledPending != null && currentVideo.value === canceledPending.first) {
-                        restored = activity.restorePendingHttpServerRequest(canceledPending)
+                if (_selectedHosterVideoIndex.value != Pair(hosterIndex, videoIndex)) {
+                    return LoadVideoResult.SUPERSEDED
+                }
+                _selectedHosterVideoIndex.update { _ -> oldSelectedIndex }
+                if (currentEpisode.value?.id != originatingEpisodeId) {
+                    return LoadVideoResult.SUPERSEDED
+                }
+                if (canceledPending != null) {
+                    if (currentVideo.value !== canceledPending.first) {
+                        return LoadVideoResult.SUPERSEDED
+                    }
+                    return when (activity.restorePendingHttpServerRequest(canceledPending)) {
+                        PlayerActivity.RestoreHttpServerResult.STARTED -> LoadVideoResult.RESTORED_PREVIOUS
+                        PlayerActivity.RestoreHttpServerResult.SUPERSEDED -> LoadVideoResult.SUPERSEDED
+                        PlayerActivity.RestoreHttpServerResult.FAILED -> LoadVideoResult.FAILED
                     }
                 }
-                return if (restored) LoadVideoResult.RESTORED_PREVIOUS else LoadVideoResult.FAILED
+                return LoadVideoResult.FAILED
             }
         }
 
@@ -2473,7 +2483,9 @@ class PlayerViewModel @JvmOverloads constructor(
                             dismissSheet()
                         }
                     }
-                    LoadVideoResult.RESTORED_PREVIOUS -> Unit
+                    LoadVideoResult.RESTORED_PREVIOUS,
+                    LoadVideoResult.SUPERSEDED,
+                    -> Unit
                     LoadVideoResult.FAILED -> {
                         updateIsLoadingEpisode(false)
                         isLoading.value = false

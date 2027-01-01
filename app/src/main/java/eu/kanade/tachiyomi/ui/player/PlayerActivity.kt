@@ -1538,7 +1538,13 @@ class PlayerActivity : BaseActivity() {
             pendingHttpServerVideo.also { pendingHttpServerVideo = null }
         }
 
-    fun restorePendingHttpServerRequest(pending: Pair<Video, Long?>): Boolean =
+    enum class RestoreHttpServerResult {
+        STARTED,
+        SUPERSEDED,
+        FAILED,
+    }
+
+    fun restorePendingHttpServerRequest(pending: Pair<Video, Long?>): RestoreHttpServerResult =
         setVideoInternal(pending.first, pending.second, queuePendingIfExiting = true)
 
     fun setVideo(video: Video?, position: Long? = null) {
@@ -1549,49 +1555,52 @@ class PlayerActivity : BaseActivity() {
         video: Video?,
         position: Long? = null,
         queuePendingIfExiting: Boolean,
-    ): Boolean {
-        if (video == null) return false
+    ): RestoreHttpServerResult {
+        if (video == null) return RestoreHttpServerResult.FAILED
 
-        val canProceed = synchronized(httpServerLock) {
+        val initialResult = synchronized(httpServerLock) {
             if (isDestroyed) {
-                false
+                RestoreHttpServerResult.FAILED
             } else if (player.isExiting) {
                 if (queuePendingIfExiting && video.usesHttpServer()) {
                     val latestVideo = viewModel.currentVideo.value
                     if (latestVideo == null || video === latestVideo) {
                         pendingHttpServerVideo = video to position
-                        return true
+                        RestoreHttpServerResult.STARTED
+                    } else {
+                        RestoreHttpServerResult.SUPERSEDED
                     }
+                } else {
+                    RestoreHttpServerResult.SUPERSEDED
                 }
-                false
             } else {
-                true
+                null
             }
         }
-        if (!canProceed) return false
+        if (initialResult != null) return initialResult
 
         if (!player.isReadyForPlayback) {
             player.queueOrPlayVideo(video, position) { v, pos ->
                 runOnUiThread { setVideo(v, pos) }
             }
-            return true
+            return RestoreHttpServerResult.STARTED
         }
 
         // Start the extension's local HTTP server if this video references the placeholder host.
         if (video.usesHttpServer()) {
             val expectedSelection = viewModel.selectedHosterVideoIndex.value
             val requestVersion = synchronized(httpServerLock) {
-                if (isDestroyed) return false
+                if (isDestroyed) return RestoreHttpServerResult.FAILED
                 val latestVideo = viewModel.currentVideo.value
                 if (latestVideo != null && video !== latestVideo) {
-                    return false
+                    return RestoreHttpServerResult.SUPERSEDED
                 }
                 if (player.isExiting) {
                     if (queuePendingIfExiting) {
                         pendingHttpServerVideo = video to position
-                        return true
+                        return RestoreHttpServerResult.STARTED
                     }
-                    return false
+                    return RestoreHttpServerResult.SUPERSEDED
                 }
                 pendingHttpServerVideo = video to position
                 ++httpServerRequestVersion
@@ -1637,11 +1646,19 @@ class PlayerActivity : BaseActivity() {
                         runOnUiThread {
                             val shouldReportError = synchronized(httpServerLock) {
                                 if (requestVersion == httpServerRequestVersion) {
-                                    pendingHttpServerVideo = null
                                     val latestVideo = viewModel.currentVideo.value
                                     val selectionMatches = viewModel.selectedHosterVideoIndex.value == expectedSelection
                                     val videoMatches = latestVideo == null || video === latestVideo
-                                    !isDestroyed && !player.isExiting && selectionMatches && videoMatches
+                                    if (isDestroyed || !selectionMatches || !videoMatches) {
+                                        pendingHttpServerVideo = null
+                                        false
+                                    } else if (player.isExiting) {
+                                        // Keep pendingHttpServerVideo so onResume() retries playback.
+                                        false
+                                    } else {
+                                        pendingHttpServerVideo = null
+                                        true
+                                    }
                                 } else {
                                     false
                                 }
@@ -1655,11 +1672,18 @@ class PlayerActivity : BaseActivity() {
             } else {
                 val shouldReportError = synchronized(httpServerLock) {
                     if (requestVersion == httpServerRequestVersion) {
-                        pendingHttpServerVideo = null
                         val latestVideo = viewModel.currentVideo.value
                         val selectionMatches = viewModel.selectedHosterVideoIndex.value == expectedSelection
                         val videoMatches = latestVideo == null || video === latestVideo
-                        !isDestroyed && !player.isExiting && selectionMatches && videoMatches
+                        if (isDestroyed || !selectionMatches || !videoMatches) {
+                            pendingHttpServerVideo = null
+                            false
+                        } else if (player.isExiting) {
+                            false
+                        } else {
+                            pendingHttpServerVideo = null
+                            true
+                        }
                     } else {
                         false
                     }
@@ -1668,14 +1692,14 @@ class PlayerActivity : BaseActivity() {
                     onVideoError("Cannot start extension HTTP server: current source is null")
                 }
             }
-            return true
+            return RestoreHttpServerResult.STARTED
         }
         val activeRequestVersion: Long
         val leaseToRelease = synchronized(httpServerLock) {
             if (video !== currentHttpServerVideo) {
                 val latestVideo = viewModel.currentVideo.value
                 if (latestVideo != null && video !== latestVideo) {
-                    return false
+                    return RestoreHttpServerResult.SUPERSEDED
                 }
                 activeRequestVersion = ++httpServerRequestVersion
                 currentHttpServerVideo = null
@@ -1685,8 +1709,11 @@ class PlayerActivity : BaseActivity() {
             } else {
                 val latestVideo = viewModel.currentVideo.value
                 val originalVideo = currentHttpServerOriginalVideo
-                if (isDestroyed || (latestVideo != null && originalVideo != null && originalVideo !== latestVideo)) {
-                    return false
+                if (isDestroyed) {
+                    return RestoreHttpServerResult.FAILED
+                }
+                if (latestVideo != null && originalVideo != null && originalVideo !== latestVideo) {
+                    return RestoreHttpServerResult.SUPERSEDED
                 }
                 activeRequestVersion = httpServerRequestVersion
                 null
@@ -1695,7 +1722,7 @@ class PlayerActivity : BaseActivity() {
         leaseToRelease?.let { HttpServerService.release(this, it) }
 
         val shouldLaunchTorrent = synchronized(videoLoadLock) {
-            if (isVideoRequestStale(video, activeRequestVersion)) return false
+            if (isVideoRequestStale(video, activeRequestVersion)) return RestoreHttpServerResult.SUPERSEDED
 
             // Re-apply saved subtitle properties before every file load. Some mpv
             // runtime defaults can overwrite options set during initialization.
@@ -1712,7 +1739,7 @@ class PlayerActivity : BaseActivity() {
                 MPVLib.setOptionString("android-mime-type", it)
             }
 
-            if (isVideoRequestStale(video, activeRequestVersion)) return false
+            if (isVideoRequestStale(video, activeRequestVersion)) return RestoreHttpServerResult.SUPERSEDED
 
             if (viewModel.isLoadingEpisode.value) {
                 viewModel.currentEpisode.value?.let { episode ->
@@ -1730,7 +1757,7 @@ class PlayerActivity : BaseActivity() {
                     MPVLib.command(arrayOf("set", "start", "${player.timePos}"))
                 }
             }
-            if (isVideoRequestStale(video, activeRequestVersion)) return false
+            if (isVideoRequestStale(video, activeRequestVersion)) return RestoreHttpServerResult.SUPERSEDED
 
             if (video.videoUrl.startsWith(TorrentServerUtils.hostUrl) ||
                 video.videoUrl.startsWith("magnet") ||
@@ -1759,7 +1786,7 @@ class PlayerActivity : BaseActivity() {
             }
         }
         updateDiscordRPC(exitingPlayer = false)
-        return true
+        return RestoreHttpServerResult.STARTED
     }
 
     private fun isVideoRequestStale(video: Video, requestVersion: Long): Boolean =
