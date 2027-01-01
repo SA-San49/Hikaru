@@ -184,6 +184,7 @@ class PlayerActivity : BaseActivity() {
     private var httpServerRequestVersion: Long = 0L
     @Volatile
     private var currentHttpServerVideo: Video? = null
+    private var pendingHttpServerVideo: Pair<Video, Long?>? = null
 
     val isTv by lazy {
         packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
@@ -477,6 +478,7 @@ class PlayerActivity : BaseActivity() {
         PlayerStats.reset()
         httpServerRequestVersion++
         currentHttpServerVideo = null
+        pendingHttpServerVideo = null
         httpServerLease?.let { HttpServerService.release(this, it) }
         httpServerLease = null
 
@@ -877,6 +879,11 @@ class PlayerActivity : BaseActivity() {
 
         player.isExiting = false
         super.onResume()
+
+        pendingHttpServerVideo?.let { (video, position) ->
+            pendingHttpServerVideo = null
+            setVideo(video, position)
+        }
 
         viewModel.currentVolume.update {
             audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).also {
@@ -1531,6 +1538,7 @@ class PlayerActivity : BaseActivity() {
         // Start the extension's local HTTP server if this video references the placeholder host.
         if (video.usesHttpServer()) {
             val requestVersion = ++httpServerRequestVersion
+            pendingHttpServerVideo = video to position
             val sourceId = viewModel.currentSource.value?.id
             if (sourceId != null) {
                 launchIO {
@@ -1538,13 +1546,19 @@ class PlayerActivity : BaseActivity() {
                     if (lease != null && lease.port > 1) {
                         val rewrittenVideo = video.copyHttpServer(lease.port)
                         runOnUiThread {
-                            if (player.isExiting || isDestroyed || requestVersion != httpServerRequestVersion) {
+                            if (isDestroyed || requestVersion != httpServerRequestVersion) {
                                 HttpServerService.release(this@PlayerActivity, lease)
+                                return@runOnUiThread
+                            }
+                            if (player.isExiting) {
+                                HttpServerService.release(this@PlayerActivity, lease)
+                                // Keep pendingHttpServerVideo so onResume() retries playback.
                                 return@runOnUiThread
                             }
                             val previousLease = httpServerLease
                             httpServerLease = lease
                             currentHttpServerVideo = rewrittenVideo
+                            pendingHttpServerVideo = null
                             if (previousLease != null && previousLease != lease) {
                                 HttpServerService.release(this@PlayerActivity, previousLease)
                             }
@@ -1552,13 +1566,17 @@ class PlayerActivity : BaseActivity() {
                         }
                     } else {
                         runOnUiThread {
-                            if (!player.isExiting && !isDestroyed && requestVersion == httpServerRequestVersion) {
-                                onVideoError("Failed to start extension HTTP server for source $sourceId")
+                            if (!isDestroyed && requestVersion == httpServerRequestVersion) {
+                                pendingHttpServerVideo = null
+                                if (!player.isExiting) {
+                                    onVideoError("Failed to start extension HTTP server for source $sourceId")
+                                }
                             }
                         }
                     }
                 }
             } else {
+                pendingHttpServerVideo = null
                 onVideoError("Cannot start extension HTTP server: current source is null")
             }
             return
@@ -1566,6 +1584,7 @@ class PlayerActivity : BaseActivity() {
         if (video !== currentHttpServerVideo) {
             httpServerRequestVersion++
             currentHttpServerVideo = null
+            pendingHttpServerVideo = null
             httpServerLease?.let { HttpServerService.release(this, it) }
             httpServerLease = null
         }
@@ -1612,8 +1631,8 @@ class PlayerActivity : BaseActivity() {
             }
         } else if (video.mpvArgs.isNotEmpty()) {
             val videoOptions = video.mpvArgs.joinToString(",") { (option, value) ->
-                val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
-                "$option=\"$escaped\""
+                val byteLength = value.toByteArray(Charsets.UTF_8).size
+                "$option=%$byteLength%$value"
             }
             MPVLib.command(arrayOf("loadfile", parseVideoUrl(video.videoUrl), "replace", "0", videoOptions))
         } else {

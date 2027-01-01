@@ -108,20 +108,19 @@ object ExtensionLoader {
             getPrivateExtensionDir(context),
             "${extension.packageName}.$PRIVATE_EXTENSION_EXTENSION",
         )
-        val parentDir = target.parentFile ?: run {
-            logcat(LogPriority.ERROR) { "Missing parent directory for extension target ${target.name}" }
-            return false
-        }
-        parentDir.mkdirs()
-        if (target.canonicalFile.parentFile != parentDir.canonicalFile) {
-            logcat(LogPriority.ERROR) { "Invalid extension target path: ${target.name}" }
-            return false
-        }
-        val staged = File.createTempFile("${target.name}.", ".part", parentDir)
+        var staged: File? = null
         return try {
-            file.copyAndSetReadOnlyTo(staged, overwrite = true)
-            if (!staged.renameTo(target)) {
-                throw IOException("Failed to rename ${staged.name} to ${target.name}")
+            val parentDir = target.parentFile
+                ?: throw IOException("Missing parent directory for extension target ${target.name}")
+            parentDir.mkdirs()
+            if (target.canonicalFile.parentFile != parentDir.canonicalFile) {
+                throw IOException("Invalid extension target path: ${target.name}")
+            }
+            val tempFile = File.createTempFile("${target.name}.", ".part", parentDir)
+            staged = tempFile
+            file.copyAndSetReadOnlyTo(tempFile, overwrite = true)
+            if (!tempFile.renameTo(target)) {
+                throw IOException("Failed to rename ${tempFile.name} to ${target.name}")
             }
             if (currentExtension != null) {
                 ExtensionInstallReceiver.notifyReplaced(context, extension.packageName)
@@ -133,7 +132,7 @@ object ExtensionLoader {
             logcat(LogPriority.ERROR, e) { "Failed to copy extension file." }
             false
         } finally {
-            staged.delete()
+            staged?.delete()
         }
     }
 

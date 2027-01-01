@@ -38,6 +38,7 @@ class GetRelatedAnime(
                         if (completed) close()
                     },
                 )
+                close()
             } else {
                 close()
             }

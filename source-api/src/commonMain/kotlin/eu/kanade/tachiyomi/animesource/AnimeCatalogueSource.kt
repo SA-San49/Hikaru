@@ -119,7 +119,9 @@ interface AnimeCatalogueSource : AnimeSource {
         try {
             val related = fetchRelatedAnimeList(anime)
             if (related.isNotEmpty()) {
-                pushResults(Pair("", related), false)
+                pushResults(Pair("", related), true)
+            } else {
+                pushResults(Pair("", emptyList()), true)
             }
         } catch (e: Throwable) {
             // Ignored
