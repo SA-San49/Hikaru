@@ -320,6 +320,7 @@ class PlayerActivity : BaseActivity() {
     private var iptvSavedMpvProps: MutableMap<String, String>? = null
     @Volatile private var iptvLivePropsApplied: Boolean = false
     @Volatile private var iptvReconnectAttempts: Int = 0
+    private val proxySessionLock = Any()
     @Volatile private var iptvProxySessionId: String? = null
     @Volatile private var iptvDirectFallbackUsed: Boolean = false
     @Volatile private var iptvLastVideoUrl: String? = null
@@ -558,7 +559,13 @@ class PlayerActivity : BaseActivity() {
         player.isExiting = true
         stopIptvWatchdog()
         stopIptvCatchUp()
-        releaseIptvProxy()
+        val destroySid = synchronized(proxySessionLock) {
+            playerLoadSeq.incrementAndGet()
+            iptvProxySessionId.also { iptvProxySessionId = null }
+        }
+        if (!destroySid.isNullOrBlank()) {
+            IptvWorkScheduler.runCleanupAsync { IptvHttpProxy.unregister(destroySid) }
+        }
         IptvWorkScheduler.clearPlayerLaunching()
         if (iptvSessionEntered) {
             iptvSessionEntered = false
@@ -620,9 +627,12 @@ class PlayerActivity : BaseActivity() {
         player.isExiting = true
         if (isFinishing) {
             releaseIptvProxy()
-            runCatching {
-                mpvControlExecutor.execute {
-                    runCatching { MPVLib.command(arrayOf("stop")) }
+            val closingEngine = player.currentEngine
+            if (closingEngine != null) {
+                runCatching {
+                    mpvControlExecutor.execute {
+                        runCatching { closingEngine.command("stop") }
+                    }
                 }
             }
         } else {
@@ -1090,15 +1100,15 @@ class PlayerActivity : BaseActivity() {
         when (property) {
             "interpolation" -> PlayerStats.isInterpolating.value = value
             "pause" -> {
-                lastKnownPaused = value
                 if (value) {
+                    lastKnownPaused = true
                     val now = SystemClock.elapsedRealtime()
                     val fromMpvKey = lastMpvKeyEventMs > 0L && (now - lastMpvKeyEventMs) < 1_000L
                     if (hasUnpausedSinceLoad || fromMpvKey) {
                         viewModel.markUserPaused()
                     }
                     if (viewModel.isLiveStreamMode() && viewModel.isUserPaused()) cancelIptvWatchdogTimer()
-                    viewModel.pause(userInitiated = false)
+                    viewModel.syncPausedFromObserver(true)
                     runOnUiThread {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         if (isPipSupportedAndEnabled) {
@@ -1108,8 +1118,14 @@ class PlayerActivity : BaseActivity() {
                         }
                     }
                 } else {
+                    val now = SystemClock.elapsedRealtime()
+                    val fromMpvKey = lastMpvKeyEventMs > 0L && (now - lastMpvKeyEventMs) < 1_000L
+                    // Ignore delayed pause=false notifications arriving after a newer user pause.
+                    if (viewModel.isUserPaused() && !fromMpvKey) return
+                    if (fromMpvKey) viewModel.clearUserPaused()
+                    lastKnownPaused = false
                     hasUnpausedSinceLoad = true
-                    viewModel.unpause()
+                    viewModel.syncPausedFromObserver(false)
                     if (viewModel.isLiveStreamMode()) {
                         if (iptvLiveCatchUp && iptvCatchUpJob?.isActive != true) startIptvCatchUp()
                         val active = viewModel.currentVideo.value
@@ -1682,10 +1698,15 @@ class PlayerActivity : BaseActivity() {
         }
         iptvLastVideoUrl = video.videoUrl
 
-        // Release any previous channel proxy session asynchronously so stale requests abort without blocking UI.
-        releaseIptvProxy()
-
-        val loadId = playerLoadSeq.incrementAndGet()
+        // Invalidate the previous load and detach its proxy session atomically before launching the next load.
+        val loadId: Long
+        val staleSid = synchronized(proxySessionLock) {
+            loadId = playerLoadSeq.incrementAndGet()
+            iptvProxySessionId.also { iptvProxySessionId = null }
+        }
+        if (!staleSid.isNullOrBlank()) {
+            IptvWorkScheduler.runCleanupAsync { IptvHttpProxy.unregister(staleSid) }
+        }
         resetLivePauseTracking()
         player.ensureSurfaceSynced()
 
@@ -1733,14 +1754,27 @@ class PlayerActivity : BaseActivity() {
                 } else {
                     null
                 }
-                if (player.isExiting || !player.initialized || playerLoadSeq.get() != loadId) {
+                var replacedSid: String? = null
+                val ownsLoad = synchronized(proxySessionLock) {
+                    if (player.isExiting || !player.initialized || playerLoadSeq.get() != loadId) {
+                        false
+                    } else {
+                        if (proxyReg != null) {
+                            replacedSid = iptvProxySessionId
+                            iptvProxySessionId = proxyReg.sessionId
+                        }
+                        true
+                    }
+                }
+                if (!replacedSid.isNullOrBlank()) {
+                    val stale = replacedSid
+                    IptvWorkScheduler.runCleanupAsync { IptvHttpProxy.unregister(stale) }
+                }
+                if (!ownsLoad) {
                     if (proxyReg != null) {
                         IptvWorkScheduler.runCleanupAsync { IptvHttpProxy.unregister(proxyReg.sessionId) }
                     }
                     return@launch
-                }
-                if (proxyReg != null) {
-                    iptvProxySessionId = proxyReg.sessionId
                 }
                 val viaProxy = proxyReg != null
 
@@ -1851,8 +1885,9 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun releaseIptvProxy() {
-        val sid = iptvProxySessionId
-        iptvProxySessionId = null
+        val sid = synchronized(proxySessionLock) {
+            iptvProxySessionId.also { iptvProxySessionId = null }
+        }
         if (!sid.isNullOrBlank()) {
             IptvWorkScheduler.runCleanupAsync { IptvHttpProxy.unregister(sid) }
         }

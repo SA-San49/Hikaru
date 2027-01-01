@@ -675,7 +675,8 @@ object IptvHttpProxy {
                 return
             }
 
-            val (skipOffset, normalizedMime) = if (rangeFromZero || code == 200) {
+            // Relay HLS keys and init segments (Kind.GENERIC) byte-for-byte without media sniffing or prefix stripping.
+            val (skipOffset, normalizedMime) = if (kind != Kind.GENERIC && (rangeFromZero || code == 200)) {
                 unwrapDisguisedMedia(head, ctLower)
             } else {
                 0 to null

@@ -399,23 +399,26 @@ fun IptvBrowseContent(
         effectiveCountry,
         debouncedQuery,
     ) {
-        val isIndexedReady = baseIndexedAll.isNotEmpty() || (indexedChannelsRef != null && channels.isEmpty() && !isLoadingCache && !isRefreshing)
-        val isSourceComplete = indexedChannelsRef === channels && !isLoadingCache && !isRefreshing && baseIndexedAll.isNotEmpty()
+        // Capture immutable snapshots before switching dispatchers so mid-loop Compose state updates can never race.
+        val indexSnapshot = baseIndexedAll
+        val qualitySnapshot = qualityMap
+        val isIndexedReady = indexSnapshot.isNotEmpty() || (indexedChannelsRef != null && channels.isEmpty() && !isLoadingCache && !isRefreshing)
+        val isSourceComplete = indexedChannelsRef === channels && !isLoadingCache && !isRefreshing && indexSnapshot.isNotEmpty()
         val needsFavs = scopeFilter == IptvScopeFilter.FAVORITES
         val needsRecent = scopeFilter == IptvScopeFilter.RECENT
-        uiSnapshot = uiSnapshot.copy(isComputing = baseIndexedAll.isNotEmpty())
+        uiSnapshot = uiSnapshot.copy(isComputing = indexSnapshot.isNotEmpty())
         val next = withContext(IptvWorkScheduler.computeDispatcher) {
             val ctx = currentCoroutineContext()
-            val indexedAll = if (qualityMap.isEmpty()) {
-                baseIndexedAll
+            val indexedAll = if (qualitySnapshot.isEmpty()) {
+                indexSnapshot
             } else {
                 var patched: ArrayList<IndexedChannel>? = null
-                for (i in baseIndexedAll.indices) {
-                    val ic = baseIndexedAll[i]
-                    val q: IptvMeasuredQuality? = qualityMap[ic.channel.id]
+                for (i in indexSnapshot.indices) {
+                    val ic = indexSnapshot[i]
+                    val q: IptvMeasuredQuality? = qualitySnapshot[ic.channel.id]
                     if (q != null && q.height > 0) {
                         if (patched == null) {
-                            patched = ArrayList(baseIndexedAll)
+                            patched = ArrayList(indexSnapshot)
                         }
                         val lowBr = IptvChannelMeta.isLowBitrateForHeight(q.height, q.bitrateKbps)
                         patched[i] = ic.copy(
@@ -426,7 +429,7 @@ fun IptvBrowseContent(
                         )
                     }
                 }
-                patched ?: baseIndexedAll
+                patched ?: indexSnapshot
             }
             ctx.ensureActive()
 
@@ -589,8 +592,9 @@ fun IptvBrowseContent(
     // Progressive lazy window: keep Compose slot tables light on huge playlists and expand smoothly on scroll.
     val listState = rememberLazyListState()
     val gridState = rememberLazyGridState()
-    var visibleLimit by remember(selectedRepoId, scopeFilter, selectedGroup, debouncedQuery, settings.sortOrder, settings.viewMode) {
-        mutableIntStateOf(INITIAL_RENDER_LIMIT)
+    var visibleLimit by remember { mutableIntStateOf(INITIAL_RENDER_LIMIT) }
+    LaunchedEffect(selectedRepoId, scopeFilter, selectedGroup, debouncedQuery, settings.sortOrder, settings.viewMode) {
+        visibleLimit = INITIAL_RENDER_LIMIT
     }
     val displayedChannels = remember(filteredChannels, visibleLimit) {
         if (filteredChannels.size <= visibleLimit) filteredChannels else filteredChannels.subList(0, visibleLimit)

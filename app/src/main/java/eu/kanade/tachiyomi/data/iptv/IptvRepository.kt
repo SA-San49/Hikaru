@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -588,7 +589,7 @@ class IptvRepository(
         if (!geoMutex.tryLock()) return
         _isDetectingLocation.value = true
         try {
-            val detected = withContext(IptvWorkScheduler.ioDispatcher) { fetchCountryOnlyGeo() }
+            val detected = withContext(IptvWorkScheduler.networkDispatcher) { fetchCountryOnlyGeo() }
             if (detected == null) {
                 lastGeoFailureMs = System.currentTimeMillis()
                 return
@@ -641,10 +642,37 @@ class IptvRepository(
      * Records a recently opened channel after any active player-launch window finishes,
      * keeping channel opening free of disk I/O and UI recomposition spikes.
      */
+    private val recentQueueLock = Any()
+    private val pendingRecentIds = ArrayDeque<String>()
+    private var recentDrainJob: Job? = null
+
     fun scheduleRecent(channelId: String) {
-        bgScope.launch {
-            IptvWorkScheduler.awaitIdleIfLaunching()
-            runCatching { recordRecent(channelId) }
+        if (channelId.isBlank()) return
+        synchronized(recentQueueLock) {
+            pendingRecentIds.addLast(channelId)
+            if (recentDrainJob?.isActive == true) return
+            recentDrainJob = bgScope.launch {
+                try {
+                    while (true) {
+                        IptvWorkScheduler.awaitIdleIfLaunching()
+                        val nextId = synchronized(recentQueueLock) {
+                            if (pendingRecentIds.isEmpty()) {
+                                recentDrainJob = null
+                                return@launch
+                            }
+                            pendingRecentIds.removeFirst()
+                        }
+                        runCatching { recordRecent(nextId) }
+                    }
+                } finally {
+                    val self = currentCoroutineContext()[Job]
+                    synchronized(recentQueueLock) {
+                        if (recentDrainJob === self) {
+                            recentDrainJob = null
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -707,7 +735,7 @@ class IptvRepository(
             val hasCache = withContext(IptvWorkScheduler.ioDispatcher) { cacheFileFor(repo.id).exists() }
             val hasInMemory = synchronized(channelPublishLock) { repo.id in channelsByRepo }
             val emitProgressive = repo.isVisible && !hasCache && !hasInMemory
-            val fetchResult = withContext(IptvWorkScheduler.ioDispatcher) {
+            val fetchResult = withContext(IptvWorkScheduler.networkDispatcher) {
                 when (repo.type) {
                     IptvRepoType.JSON_REPO -> fetchJsonRepo(repo)
                     IptvRepoType.M3U, IptvRepoType.XTREAM -> {

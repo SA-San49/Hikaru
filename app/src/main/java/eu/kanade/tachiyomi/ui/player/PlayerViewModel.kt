@@ -315,6 +315,8 @@ class PlayerViewModel @JvmOverloads constructor(
     val pausedState = _pausedState.asStateFlow()
     @Volatile private var userPaused: Boolean = false
     fun isUserPaused(): Boolean = userPaused
+
+    fun clearUserPaused() { userPaused = false }
     fun markUserPaused() { userPaused = true }
 
     private val _controlsShown = MutableStateFlow(!playerPreferences.hideControls().get())
@@ -1244,6 +1246,16 @@ class PlayerViewModel @JvmOverloads constructor(
         userPaused = false
         activity.player.paused = false
         _paused.update { false }
+    }
+
+    /** Updates observed pause state in the UI without writing a command back into MPV. */
+    fun syncPausedFromObserver(isPaused: Boolean) {
+        _paused.update { isPaused }
+        if (isPaused) {
+            runCatching {
+                activity.setPictureInPictureParams(activity.createPipParams())
+            }
+        }
     }
 
     private val showStatusBar = playerPreferences.showSystemStatusBar().get()

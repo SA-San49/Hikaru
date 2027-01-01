@@ -64,6 +64,8 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     private var surfaceAttached = false
     val isReadyForPlayback: Boolean
         get() = initialized && surfaceAttached
+    val currentEngine: MPV?
+        get() = mpv
 
     fun initialize(
         configDir: String,

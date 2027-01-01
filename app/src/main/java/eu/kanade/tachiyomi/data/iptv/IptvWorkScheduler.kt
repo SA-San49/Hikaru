@@ -40,9 +40,20 @@ object IptvWorkScheduler {
         }
     }
 
+    private val networkExecutor = ThreadPoolExecutor(
+        2,
+        2,
+        45L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        lowPriorityFactory("hikaru-iptv-net"),
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
     private val ioExecutor = ThreadPoolExecutor(
         2,
-        3,
+        2,
         45L,
         TimeUnit.SECONDS,
         LinkedBlockingQueue(),
@@ -67,7 +78,10 @@ object IptvWorkScheduler {
         lowPriorityFactory("hikaru-iptv-cleanup", Process.THREAD_PRIORITY_LESS_FAVORABLE),
     )
 
-    /** Bounded low-priority pool for IPTV network fetches, cache decoding, and disk writes. */
+    /** Bounded low-priority pool for blocking IPTV HTTP playlist downloads so they never starve disk writes. */
+    val networkDispatcher: CoroutineDispatcher = networkExecutor.asCoroutineDispatcher()
+
+    /** Bounded low-priority pool reserved for fast local IPTV cache reads and state/prefs/quality writes. */
     val ioDispatcher: CoroutineDispatcher = ioExecutor.asCoroutineDispatcher()
 
     /** Bounded low-priority pool for M3U parsing, indexing, filtering, deduplication, and sorting. */
