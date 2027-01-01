@@ -109,7 +109,7 @@ class PackageInstallerInstaller(private val service: Service) : Installer(servic
             if (activeEntry == entry) {
                 abandonSessionSafely(sessionId)
                 activeSession = null
-                return false
+                return true
             }
         }
         return true

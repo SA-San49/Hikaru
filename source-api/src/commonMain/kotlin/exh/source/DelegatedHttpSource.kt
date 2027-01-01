@@ -9,6 +9,7 @@ import eu.kanade.tachiyomi.source.online.HttpSource
 import android.graphics.Bitmap
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeRelation
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.HttpServer
 import eu.kanade.tachiyomi.animesource.model.SAnimeEpisodeUpdate
 import eu.kanade.tachiyomi.animesource.model.SAnimeSeasonUpdate
@@ -393,6 +394,27 @@ abstract class DelegatedHttpSource(val delegate: HttpSource) : HttpSource(), Con
 
     override val supportsRelatedAnime: Boolean
         get() = delegate.supportsRelatedAnime
+
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> {
+        ensureDelegateCompatible()
+        return delegate.getSeasonList(anime)
+    }
+
+    override suspend fun getHosterList(anime: SAnime, episode: SEpisode): List<Hoster> {
+        ensureDelegateCompatible()
+        return delegate.getHosterList(anime, episode)
+    }
+
+    @Deprecated("Use the version with anime instead", ReplaceWith("getHosterList(anime, episode)"))
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+        ensureDelegateCompatible()
+        return delegate.getHosterList(episode)
+    }
+
+    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+        ensureDelegateCompatible()
+        return delegate.getVideoList(hoster)
+    }
 
     override suspend fun getRelatedAnimeList(anime: SAnime): List<AnimeRelation> {
         ensureDelegateCompatible()

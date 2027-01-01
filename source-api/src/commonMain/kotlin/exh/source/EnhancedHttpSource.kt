@@ -357,6 +357,19 @@ class EnhancedHttpSource(
     override val supportsRelatedAnime: Boolean
         get() = source().supportsRelatedAnime
 
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> =
+        source().getSeasonList(anime)
+
+    override suspend fun getHosterList(anime: SAnime, episode: SEpisode): List<Hoster> =
+        source().getHosterList(anime, episode)
+
+    @Deprecated("Use the version with anime instead", ReplaceWith("getHosterList(anime, episode)"))
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> =
+        source().getHosterList(episode)
+
+    override suspend fun getVideoList(hoster: Hoster): List<Video> =
+        source().getVideoList(hoster)
+
     override suspend fun getRelatedAnimeList(anime: SAnime): List<AnimeRelation> =
         source().getRelatedAnimeList(anime)
 

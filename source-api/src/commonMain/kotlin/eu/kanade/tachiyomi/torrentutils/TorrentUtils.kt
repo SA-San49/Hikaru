@@ -23,7 +23,8 @@ object TorrentUtils {
         url: String,
         title: String,
     ): TorrentInfo {
-        val torrent: Torrent = if (url.startsWith("magnet:", ignoreCase = true)) {
+        val isMagnet = url.startsWith("magnet:", ignoreCase = true)
+        val torrent: Torrent = if (isMagnet) {
             // Magnet links require TorrServer to resolve file metadata.
             try {
                 TorrentServerApi.addTorrent(url, title, "", "", false)
@@ -53,7 +54,8 @@ object TorrentUtils {
                 throw e
             }
         }
-        return torrentToTorrentInfo(torrent, title)
+        val overrideTitle = if (isMagnet || torrent.title.isBlank()) title else null
+        return torrentToTorrentInfo(torrent, overrideTitle)
     }
 
     // Binary-compatibility overload for extensions compiled against forks where getTorrentInfo

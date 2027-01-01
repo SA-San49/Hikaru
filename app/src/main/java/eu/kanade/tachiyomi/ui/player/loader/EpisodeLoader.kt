@@ -7,6 +7,8 @@ import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import exh.source.DelegatedHttpSource
+import exh.source.EnhancedHttpSource
 import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.ui.player.controls.components.sheets.HosterState
@@ -67,7 +69,16 @@ class EpisodeLoader {
         }
 
         private fun checkHasHosters(source: AnimeHttpSource): Boolean {
-            var current: Class<in AnimeHttpSource> = source.javaClass
+            var target: AnimeHttpSource = source
+            val visited = HashSet<AnimeHttpSource>()
+            while (visited.add(target)) {
+                target = when (target) {
+                    is EnhancedHttpSource -> target.source()
+                    is DelegatedHttpSource -> target.delegate
+                    else -> break
+                }
+            }
+            var current: Class<in AnimeHttpSource> = target.javaClass
             while (true) {
                 if (current == ParsedAnimeHttpSource::class.java ||
                     current == AnimeHttpSource::class.java ||

@@ -484,7 +484,19 @@ class HttpServerService : Service() {
                     cancelAndCleanup(context, requestId, sourceId, token)
                     null
                 } else {
-                    Lease(sourceId = sourceId, port = boundPort, token = token)
+                    val leaseValid = synchronized(lock) {
+                        val entry = servers[sourceId]
+                        entry != null &&
+                            entry.leases.contains(token) &&
+                            entry.server.isRunning() &&
+                            entry.server.listeningPort == boundPort
+                    }
+                    if (leaseValid) {
+                        Lease(sourceId = sourceId, port = boundPort, token = token)
+                    } else {
+                        cancelAndCleanup(context, requestId, sourceId, token)
+                        null
+                    }
                 }
             } catch (e: CancellationException) {
                 cancelAndCleanup(context, requestId, sourceId, token)
