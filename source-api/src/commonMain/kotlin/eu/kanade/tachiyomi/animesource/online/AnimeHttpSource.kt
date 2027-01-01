@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.network.newCachelessCallWithProgress
 import exh.pref.DelegateSourcePreferences
 import exh.source.DelegatedHttpSource
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -621,7 +622,16 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         currentCoroutineContext().ensureActive()
         val maxBytes = 10 * 1024 * 1024
         val maxDimension = 4096
-        val bytes = client.newCall(GET(url, headers)).await().use { response ->
+        val tileHeaders = run {
+            val targetUrl = url.toHttpUrlOrNull()
+            val originUrl = baseUrl.toHttpUrlOrNull()
+            val isSameOrigin = targetUrl != null && originUrl != null &&
+                targetUrl.scheme.equals(originUrl.scheme, ignoreCase = true) &&
+                targetUrl.host.equals(originUrl.host, ignoreCase = true) &&
+                targetUrl.port == originUrl.port
+            if (isSameOrigin) headers else Headers.Builder().build()
+        }
+        val bytes = client.newCall(GET(url, tileHeaders)).await().use { response ->
             currentCoroutineContext().ensureActive()
             if (!response.isSuccessful) return@use null
             val declaredLength = response.body.contentLength()

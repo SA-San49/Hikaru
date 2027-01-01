@@ -47,7 +47,9 @@ class HttpServerService : Service() {
 
     @Suppress("ReturnCount")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        lastStartId = startId
+        synchronized(lock) {
+            lastStartId = startId
+        }
         when (intent?.action) {
             ACTION_USER_STOP -> {
                 stopAllServers()
@@ -57,7 +59,7 @@ class HttpServerService : Service() {
             }
             ACTION_STOP_IF_EMPTY -> {
                 val shouldStop = synchronized(lock) {
-                    servers.isEmpty() && pendingStarts.isEmpty()
+                    servers.isEmpty() && pendingStarts.isEmpty() && activeStarters.isEmpty()
                 }
                 if (shouldStop) {
                     stopForegroundIfNeeded()
@@ -102,9 +104,11 @@ class HttpServerService : Service() {
                         runCatching { existing.server.stop() }
                     }
                     val waitingList = startingSources.getOrPut(sourceId) { ArrayList() }
-                    if (waitingList.isEmpty()) {
+                    if (!activeStarters.containsKey(sourceId)) {
+                        activeStarters[sourceId] = this
                         startNewServer = true
                     }
+                    pending.ownerService = this
                     waitingList.add(pending)
                     pendingToStart = pending
                 }
@@ -131,43 +135,62 @@ class HttpServerService : Service() {
     }
 
     private fun startSourceServer(sourceId: Long) {
-        val server = try {
-            (sourceManager.get(sourceId) as? AnimeHttpSource)?.createHttpServer()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e) { "createHttpServer() threw for source $sourceId" }
-            null
-        }
+        var completed = false
+        var createdServer: HttpServer? = null
+        try {
+            val server = try {
+                (sourceManager.get(sourceId) as? AnimeHttpSource)?.createHttpServer()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: LinkageError) {
+                logcat(LogPriority.ERROR, e) { "createHttpServer() linkage error for source $sourceId" }
+                null
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e) { "createHttpServer() threw for source $sourceId" }
+                null
+            }
 
-        if (server == null) {
-            logcat(LogPriority.WARN) { "Source $sourceId did not provide an HttpServer instance" }
-            completeStartingSource(sourceId, null, null)
-            return
-        }
+            if (server == null) {
+                logcat(LogPriority.WARN) { "Source $sourceId did not provide an HttpServer instance" }
+                completed = true
+                completeStartingSource(sourceId, null, null)
+                return
+            }
+            createdServer = server
 
-        val listeningPort = try {
-            server.start()
-            val boundPort = server.listeningPort
-            if (!server.isRunning() || boundPort <= 1) {
+            val listeningPort = try {
+                server.start()
+                val boundPort = server.listeningPort
+                if (!server.isRunning() || boundPort <= 1) {
+                    runCatching { server.stop() }
+                    null
+                } else {
+                    boundPort
+                }
+            } catch (e: CancellationException) {
+                runCatching { server.stop() }
+                throw e
+            } catch (e: LinkageError) {
+                logcat(LogPriority.ERROR, e) { "Linkage error starting extension HTTP server for source $sourceId" }
                 runCatching { server.stop() }
                 null
-            } else {
-                boundPort
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e) { "Failed to start extension HTTP server for source $sourceId" }
+                runCatching { server.stop() }
+                null
             }
-        } catch (e: CancellationException) {
-            runCatching { server.stop() }
-            throw e
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e) { "Failed to start extension HTTP server for source $sourceId" }
-            runCatching { server.stop() }
-            null
-        }
 
-        if (listeningPort == null) {
-            completeStartingSource(sourceId, null, null)
-        } else {
-            completeStartingSource(sourceId, server, listeningPort)
+            completed = true
+            if (listeningPort == null) {
+                completeStartingSource(sourceId, null, null)
+            } else {
+                completeStartingSource(sourceId, server, listeningPort)
+            }
+        } finally {
+            if (!completed) {
+                createdServer?.let { runCatching { it.stop() } }
+                completeStartingSource(sourceId, null, null)
+            }
         }
     }
 
@@ -175,15 +198,26 @@ class HttpServerService : Service() {
         val toComplete: List<PendingStart>
         val activeLeases = HashSet<Long>()
         var stopNewServer = false
+        var supersededByNewStarter = false
         synchronized(lock) {
-            toComplete = startingSources.remove(sourceId).orEmpty()
-            toComplete.forEach { pending ->
-                pendingStarts.remove(pending.requestId)
-                if (!pending.cancelled) {
-                    activeLeases.add(pending.token)
+            val currentStarter = activeStarters[sourceId]
+            if (currentStarter != null && currentStarter !== this) {
+                supersededByNewStarter = true
+                toComplete = emptyList()
+                stopNewServer = server != null
+            } else {
+                activeStarters.remove(sourceId)
+                toComplete = startingSources.remove(sourceId).orEmpty()
+            }
+            if (!supersededByNewStarter) {
+                toComplete.forEach { pending ->
+                    pendingStarts.remove(pending.requestId)
+                    if (!pending.cancelled) {
+                        activeLeases.add(pending.token)
+                    }
                 }
             }
-            if (serviceScope.isActive && server != null && boundPort != null && boundPort > 1 && activeLeases.isNotEmpty()) {
+            if (!supersededByNewStarter && serviceScope.isActive && server != null && boundPort != null && boundPort > 1 && activeLeases.isNotEmpty()) {
                 val entry = ServerEntry(server = server, leases = activeLeases, ownerService = this)
                 servers[sourceId] = entry
                 instanceServers[sourceId] = entry
@@ -206,15 +240,23 @@ class HttpServerService : Service() {
         }
 
         updatePublishedState()
-        synchronized(lock) {
-            if (servers.isEmpty() && pendingStarts.isEmpty()) {
+        if (supersededByNewStarter) {
+            return
+        }
+        val stopId = synchronized(lock) {
+            if (servers.isEmpty() && pendingStarts.isEmpty() && activeStarters.isEmpty()) {
+                lastStartId
+            } else {
+                null
+            }
+        }
+        if (stopId != null) {
+            val stopped = if (stopId > 0) stopSelfResult(stopId) else {
+                stopSelf()
+                true
+            }
+            if (stopped) {
                 stopForegroundIfNeeded()
-                val stopId = lastStartId
-                if (stopId > 0) {
-                    stopSelf(stopId)
-                } else {
-                    stopSelf()
-                }
             }
         }
     }
@@ -278,7 +320,7 @@ class HttpServerService : Service() {
 
     private fun maybeStopIfIdle(startId: Int) {
         val shouldStop = synchronized(lock) {
-            servers.isEmpty() && pendingStarts.isEmpty()
+            servers.isEmpty() && pendingStarts.isEmpty() && activeStarters.isEmpty()
         }
         if (shouldStop) {
             stopForegroundIfNeeded()
@@ -301,6 +343,7 @@ class HttpServerService : Service() {
             waitersToFail = pendingStarts.values.toList()
             pendingStarts.clear()
             startingSources.clear()
+            activeStarters.clear()
         }
         toStop.forEach { runCatching { it.stop() } }
         waitersToFail.forEach {
@@ -320,6 +363,7 @@ class HttpServerService : Service() {
     override fun onDestroy() {
         serviceScope.cancel()
         val toStop: List<HttpServer>
+        val waitersToFail: List<PendingStart>
         synchronized(lock) {
             toStop = instanceServers.values.map { it.server }
             // Only remove entries owned by this service instance so a newer start is untouched.
@@ -330,8 +374,22 @@ class HttpServerService : Service() {
                 }
             }
             instanceServers.clear()
+            val ownedWaiters = pendingStarts.values.filter { it.ownerService === this }
+            ownedWaiters.forEach { pending ->
+                pendingStarts.remove(pending.requestId)
+                startingSources[pending.sourceId]?.remove(pending)
+                if (startingSources[pending.sourceId]?.isEmpty() == true) {
+                    startingSources.remove(pending.sourceId)
+                }
+            }
+            activeStarters.entries.removeAll { it.value === this }
+            waitersToFail = ownedWaiters
         }
         toStop.forEach { runCatching { it.stop() } }
+        waitersToFail.forEach {
+            it.cancelled = true
+            it.waiter.complete(null)
+        }
         updatePublishedState()
         isInForeground = false
         super.onDestroy()
@@ -355,6 +413,7 @@ class HttpServerService : Service() {
         val token: Long,
         val waiter: CompletableDeferred<Int?>,
         @Volatile var cancelled: Boolean = false,
+        @Volatile var ownerService: HttpServerService? = null,
     )
 
     companion object {
@@ -371,6 +430,7 @@ class HttpServerService : Service() {
         private val servers = HashMap<Long, ServerEntry>()
         private val pendingStarts = HashMap<Long, PendingStart>()
         private val startingSources = HashMap<Long, MutableList<PendingStart>>()
+        private val activeStarters = HashMap<Long, HttpServerService>()
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()
@@ -441,8 +501,18 @@ class HttpServerService : Service() {
             var shouldSendStop = false
             synchronized(lock) {
                 pendingStarts.remove(requestId)?.let { it.cancelled = true }
-                startingSources[sourceId]?.forEach {
-                    if (it.requestId == requestId) it.cancelled = true
+                startingSources[sourceId]?.let { waiting ->
+                    val iter = waiting.iterator()
+                    while (iter.hasNext()) {
+                        val item = iter.next()
+                        if (item.requestId == requestId) {
+                            item.cancelled = true
+                            iter.remove()
+                        }
+                    }
+                    if (waiting.isEmpty()) {
+                        startingSources.remove(sourceId)
+                    }
                 }
                 val entry = servers[sourceId]
                 if (entry != null) {
@@ -453,7 +523,7 @@ class HttpServerService : Service() {
                         serverToStop = entry.server
                     }
                 }
-                shouldSendStop = servers.isEmpty() && pendingStarts.isEmpty()
+                shouldSendStop = servers.isEmpty() && pendingStarts.isEmpty() && activeStarters.isEmpty()
             }
             serverToStop?.let { runCatching { it.stop() } }
             updatePublishedState()
@@ -476,7 +546,7 @@ class HttpServerService : Service() {
                         serverToStop = entry.server
                     }
                 }
-                shouldSendStop = servers.isEmpty() && pendingStarts.isEmpty()
+                shouldSendStop = servers.isEmpty() && pendingStarts.isEmpty() && activeStarters.isEmpty()
             }
             serverToStop?.let { runCatching { it.stop() } }
             updatePublishedState()
