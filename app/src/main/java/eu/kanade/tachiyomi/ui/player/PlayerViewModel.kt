@@ -2304,6 +2304,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
         val oldSelectedIndex = _selectedHosterVideoIndex.value
         _selectedHosterVideoIndex.update { _ -> Pair(hosterIndex, videoIndex) }
+        activity.cancelPendingHttpServerRequest()
 
         _hosterState.updateAt(
             hosterIndex,

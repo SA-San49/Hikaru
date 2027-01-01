@@ -1531,6 +1531,13 @@ class PlayerActivity : BaseActivity() {
         )
     }
 
+    fun cancelPendingHttpServerRequest() {
+        synchronized(httpServerLock) {
+            httpServerRequestVersion++
+            pendingHttpServerVideo = null
+        }
+    }
+
     fun setVideo(video: Video?, position: Long? = null) {
         if (player.isExiting) return
         if (video == null) return
@@ -1544,6 +1551,7 @@ class PlayerActivity : BaseActivity() {
 
         // Start the extension's local HTTP server if this video references the placeholder host.
         if (video.usesHttpServer()) {
+            val expectedSelection = viewModel.selectedHosterVideoIndex.value
             val requestVersion = synchronized(httpServerLock) {
                 val latestVideo = viewModel.currentVideo.value
                 if (latestVideo != null && video !== latestVideo) {
@@ -1563,7 +1571,11 @@ class PlayerActivity : BaseActivity() {
                             var previousLease: HttpServerService.Lease? = null
                             synchronized(httpServerLock) {
                                 val latestVideo = viewModel.currentVideo.value
-                                if (isDestroyed || requestVersion != httpServerRequestVersion || (latestVideo != null && video !== latestVideo)) {
+                                val selectionChanged = viewModel.selectedHosterVideoIndex.value != expectedSelection
+                                if (isDestroyed || requestVersion != httpServerRequestVersion || selectionChanged || (latestVideo != null && video !== latestVideo)) {
+                                    if (requestVersion == httpServerRequestVersion && selectionChanged) {
+                                        pendingHttpServerVideo = null
+                                    }
                                     releaseNewLease = true
                                 } else if (player.isExiting) {
                                     // Keep pendingHttpServerVideo so onResume() retries playback.
@@ -1588,9 +1600,12 @@ class PlayerActivity : BaseActivity() {
                     } else {
                         runOnUiThread {
                             val shouldReportError = synchronized(httpServerLock) {
-                                if (!isDestroyed && requestVersion == httpServerRequestVersion) {
+                                if (requestVersion == httpServerRequestVersion) {
                                     pendingHttpServerVideo = null
-                                    !player.isExiting
+                                    val latestVideo = viewModel.currentVideo.value
+                                    val selectionMatches = viewModel.selectedHosterVideoIndex.value == expectedSelection
+                                    val videoMatches = latestVideo == null || video === latestVideo
+                                    !isDestroyed && !player.isExiting && selectionMatches && videoMatches
                                 } else {
                                     false
                                 }
@@ -1602,12 +1617,20 @@ class PlayerActivity : BaseActivity() {
                     }
                 }
             } else {
-                synchronized(httpServerLock) {
+                val shouldReportError = synchronized(httpServerLock) {
                     if (requestVersion == httpServerRequestVersion) {
                         pendingHttpServerVideo = null
+                        val latestVideo = viewModel.currentVideo.value
+                        val selectionMatches = viewModel.selectedHosterVideoIndex.value == expectedSelection
+                        val videoMatches = latestVideo == null || video === latestVideo
+                        !isDestroyed && !player.isExiting && selectionMatches && videoMatches
+                    } else {
+                        false
                     }
                 }
-                onVideoError("Cannot start extension HTTP server: current source is null")
+                if (shouldReportError) {
+                    onVideoError("Cannot start extension HTTP server: current source is null")
+                }
             }
             return
         }
