@@ -1119,26 +1119,29 @@ class PlayerActivity : BaseActivity() {
                     }
                 } else {
                     val now = SystemClock.elapsedRealtime()
-                    val fromMpvKey = lastMpvKeyEventMs > 0L && (now - lastMpvKeyEventMs) < 1_000L
+                    val actionTs = lastMpvKeyEventMs
+                    val fromMpvKey = actionTs > 0L && (now - actionTs) < 1_000L
                     // Ignore delayed pause=false notifications arriving after a newer user pause.
-                    if (viewModel.isUserPaused() && !fromMpvKey) return
-                    if (fromMpvKey) viewModel.clearUserPaused()
-                    lastKnownPaused = false
-                    hasUnpausedSinceLoad = true
-                    viewModel.syncPausedFromObserver(false)
-                    if (viewModel.isLiveStreamMode()) {
-                        if (iptvLiveCatchUp && iptvCatchUpJob?.isActive != true) startIptvCatchUp()
-                        val active = viewModel.currentVideo.value
-                        if (active != null && (viewModel.isLoadingEpisode.value || viewModel.isLoading.value)) startIptvWatchdog(active)
-                    }
-                    runOnUiThread {
-                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        if (isPipSupportedAndEnabled) {
-                            runCatching {
-                                setPictureInPictureParams(createPipParams())
+                    if (viewModel.isUserPaused()) {
+                        if (!fromMpvKey || mpvControlExecutor.isShutdown) return
+                        // Verify MPV's live native state off the UI thread so a stale notification
+                        // from an earlier custom/hardware key cannot clear a newer user pause.
+                        runCatching {
+                            lifecycleScope.launch(mpvControlDispatcher) {
+                                if (player.isExiting || !player.initialized) return@launch
+                                if (player.paused == false) {
+                                    runOnUiThread {
+                                        if (isFinishing || isDestroyed || player.isExiting || !player.initialized) return@runOnUiThread
+                                        if (lastMpvKeyEventMs != actionTs) return@runOnUiThread
+                                        viewModel.clearUserPaused()
+                                        applyObservedUnpause()
+                                    }
+                                }
                             }
                         }
+                        return
                     }
+                    applyObservedUnpause()
                 }
 
                 updateDiscordRPC(exitingPlayer = false)
@@ -2128,6 +2131,27 @@ class PlayerActivity : BaseActivity() {
                 }
             }
         }
+    }
+
+    private fun applyObservedUnpause() {
+        lastKnownPaused = false
+        hasUnpausedSinceLoad = true
+        viewModel.syncPausedFromObserver(false)
+        if (viewModel.isLiveStreamMode()) {
+            if (iptvLiveCatchUp && iptvCatchUpJob?.isActive != true) startIptvCatchUp()
+            val active = viewModel.currentVideo.value
+            if (active != null && (viewModel.isLoadingEpisode.value || viewModel.isLoading.value)) startIptvWatchdog(active)
+        }
+        runOnUiThread {
+            if (isFinishing || isDestroyed || player.isExiting) return@runOnUiThread
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (isPipSupportedAndEnabled) {
+                runCatching {
+                    setPictureInPictureParams(createPipParams())
+                }
+            }
+        }
+        updateDiscordRPC(exitingPlayer = false)
     }
 
     internal fun resetLivePauseTracking() {
