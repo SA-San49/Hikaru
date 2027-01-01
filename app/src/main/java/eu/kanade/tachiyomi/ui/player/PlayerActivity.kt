@@ -1531,10 +1531,29 @@ class PlayerActivity : BaseActivity() {
         )
     }
 
-    fun cancelPendingHttpServerRequest() {
+    fun cancelPendingHttpServerRequest(): Pair<Video, Long?>? =
         synchronized(httpServerLock) {
             httpServerRequestVersion++
-            pendingHttpServerVideo = null
+            pendingHttpServerVideo.also { pendingHttpServerVideo = null }
+        }
+
+    fun restorePendingHttpServerRequest(pending: Pair<Video, Long?>) {
+        val (video, position) = pending
+        val shouldStart = synchronized(httpServerLock) {
+            if (isDestroyed) {
+                false
+            } else if (player.isExiting) {
+                val latestVideo = viewModel.currentVideo.value
+                if (latestVideo == null || video === latestVideo) {
+                    pendingHttpServerVideo = pending
+                }
+                false
+            } else {
+                true
+            }
+        }
+        if (shouldStart) {
+            setVideo(video, position)
         }
     }
 

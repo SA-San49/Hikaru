@@ -2304,7 +2304,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
         val oldSelectedIndex = _selectedHosterVideoIndex.value
         _selectedHosterVideoIndex.update { _ -> Pair(hosterIndex, videoIndex) }
-        activity.cancelPendingHttpServerRequest()
+        val canceledPending = activity.cancelPendingHttpServerRequest()
 
         _hosterState.updateAt(
             hosterIndex,
@@ -2345,11 +2345,16 @@ class PlayerViewModel @JvmOverloads constructor(
 
                 return loadVideo(source, newVideo, newHosterIdx, newVideoIdx)
             } else {
-                _selectedHosterVideoIndex.update { _ -> oldSelectedIndex }
                 _hosterState.updateAt(
                     hosterIndex,
                     selectedHosterState.getChangedAt(videoIndex, video, Video.State.ERROR),
                 )
+                if (_selectedHosterVideoIndex.value == Pair(hosterIndex, videoIndex)) {
+                    _selectedHosterVideoIndex.update { _ -> oldSelectedIndex }
+                    if (canceledPending != null && currentVideo.value === canceledPending.first) {
+                        activity.restorePendingHttpServerRequest(canceledPending)
+                    }
+                }
                 return false
             }
         }
