@@ -180,9 +180,9 @@ class PlayerActivity : BaseActivity() {
     }
 
     private var pipReceiver: BroadcastReceiver? = null
+    private val httpServerLock = Any()
     private var httpServerLease: HttpServerService.Lease? = null
     private var httpServerRequestVersion: Long = 0L
-    @Volatile
     private var currentHttpServerVideo: Video? = null
     private var pendingHttpServerVideo: Pair<Video, Long?>? = null
 
@@ -476,11 +476,13 @@ class PlayerActivity : BaseActivity() {
     override fun onDestroy() {
         player.isExiting = true
         PlayerStats.reset()
-        httpServerRequestVersion++
-        currentHttpServerVideo = null
-        pendingHttpServerVideo = null
-        httpServerLease?.let { HttpServerService.release(this, it) }
-        httpServerLease = null
+        val leaseToRelease = synchronized(httpServerLock) {
+            httpServerRequestVersion++
+            currentHttpServerVideo = null
+            pendingHttpServerVideo = null
+            httpServerLease.also { httpServerLease = null }
+        }
+        leaseToRelease?.let { HttpServerService.release(this, it) }
 
         audioFocusRequest?.let {
             AudioManagerCompat.abandonAudioFocusRequest(audioManager, it)
@@ -880,8 +882,10 @@ class PlayerActivity : BaseActivity() {
         player.isExiting = false
         super.onResume()
 
-        pendingHttpServerVideo?.let { (video, position) ->
-            pendingHttpServerVideo = null
+        val pending = synchronized(httpServerLock) {
+            pendingHttpServerVideo.also { pendingHttpServerVideo = null }
+        }
+        pending?.let { (video, position) ->
             setVideo(video, position)
         }
 
@@ -963,7 +967,7 @@ class PlayerActivity : BaseActivity() {
                 viewModel.loadChapters()
                 viewModel.updateChapter(0)
             }
-            "track-list" -> viewModel.loadTracks(currentHttpServerVideo)
+            "track-list" -> viewModel.loadTracks(synchronized(httpServerLock) { currentHttpServerVideo })
         }
     }
 
@@ -1537,8 +1541,14 @@ class PlayerActivity : BaseActivity() {
 
         // Start the extension's local HTTP server if this video references the placeholder host.
         if (video.usesHttpServer()) {
-            val requestVersion = ++httpServerRequestVersion
-            pendingHttpServerVideo = video to position
+            val requestVersion = synchronized(httpServerLock) {
+                val latestVideo = viewModel.currentVideo.value
+                if (latestVideo != null && video !== latestVideo) {
+                    return
+                }
+                pendingHttpServerVideo = video to position
+                ++httpServerRequestVersion
+            }
             val sourceId = viewModel.currentSource.value?.id
             if (sourceId != null) {
                 launchIO {
@@ -1546,19 +1556,26 @@ class PlayerActivity : BaseActivity() {
                     if (lease != null && lease.port > 1) {
                         val rewrittenVideo = video.copyHttpServer(lease.port)
                         runOnUiThread {
-                            if (isDestroyed || requestVersion != httpServerRequestVersion) {
+                            var releaseNewLease = false
+                            var previousLease: HttpServerService.Lease? = null
+                            synchronized(httpServerLock) {
+                                val latestVideo = viewModel.currentVideo.value
+                                if (isDestroyed || requestVersion != httpServerRequestVersion || (latestVideo != null && video !== latestVideo)) {
+                                    releaseNewLease = true
+                                } else if (player.isExiting) {
+                                    // Keep pendingHttpServerVideo so onResume() retries playback.
+                                    releaseNewLease = true
+                                } else {
+                                    previousLease = httpServerLease
+                                    httpServerLease = lease
+                                    currentHttpServerVideo = rewrittenVideo
+                                    pendingHttpServerVideo = null
+                                }
+                            }
+                            if (releaseNewLease) {
                                 HttpServerService.release(this@PlayerActivity, lease)
                                 return@runOnUiThread
                             }
-                            if (player.isExiting) {
-                                HttpServerService.release(this@PlayerActivity, lease)
-                                // Keep pendingHttpServerVideo so onResume() retries playback.
-                                return@runOnUiThread
-                            }
-                            val previousLease = httpServerLease
-                            httpServerLease = lease
-                            currentHttpServerVideo = rewrittenVideo
-                            pendingHttpServerVideo = null
                             if (previousLease != null && previousLease != lease) {
                                 HttpServerService.release(this@PlayerActivity, previousLease)
                             }
@@ -1566,28 +1583,45 @@ class PlayerActivity : BaseActivity() {
                         }
                     } else {
                         runOnUiThread {
-                            if (!isDestroyed && requestVersion == httpServerRequestVersion) {
-                                pendingHttpServerVideo = null
-                                if (!player.isExiting) {
-                                    onVideoError("Failed to start extension HTTP server for source $sourceId")
+                            val shouldReportError = synchronized(httpServerLock) {
+                                if (!isDestroyed && requestVersion == httpServerRequestVersion) {
+                                    pendingHttpServerVideo = null
+                                    !player.isExiting
+                                } else {
+                                    false
                                 }
+                            }
+                            if (shouldReportError) {
+                                onVideoError("Failed to start extension HTTP server for source $sourceId")
                             }
                         }
                     }
                 }
             } else {
-                pendingHttpServerVideo = null
+                synchronized(httpServerLock) {
+                    if (requestVersion == httpServerRequestVersion) {
+                        pendingHttpServerVideo = null
+                    }
+                }
                 onVideoError("Cannot start extension HTTP server: current source is null")
             }
             return
         }
-        if (video !== currentHttpServerVideo) {
-            httpServerRequestVersion++
-            currentHttpServerVideo = null
-            pendingHttpServerVideo = null
-            httpServerLease?.let { HttpServerService.release(this, it) }
-            httpServerLease = null
+        val leaseToRelease = synchronized(httpServerLock) {
+            if (video !== currentHttpServerVideo) {
+                val latestVideo = viewModel.currentVideo.value
+                if (latestVideo != null && video !== latestVideo) {
+                    return
+                }
+                httpServerRequestVersion++
+                currentHttpServerVideo = null
+                pendingHttpServerVideo = null
+                httpServerLease.also { httpServerLease = null }
+            } else {
+                null
+            }
         }
+        leaseToRelease?.let { HttpServerService.release(this, it) }
 
         // Re-apply saved subtitle properties before every file load. Some mpv
         // runtime defaults can overwrite options set during initialization.
@@ -1952,7 +1986,7 @@ class PlayerActivity : BaseActivity() {
     private fun setupTracks() {
         if (player.isExiting) return
         viewModel.isLoadingTracks.update { _ -> false }
-        viewModel.loadTracks(currentHttpServerVideo)
+        viewModel.loadTracks(synchronized(httpServerLock) { currentHttpServerVideo })
     }
 
     private fun setupChapters() {
