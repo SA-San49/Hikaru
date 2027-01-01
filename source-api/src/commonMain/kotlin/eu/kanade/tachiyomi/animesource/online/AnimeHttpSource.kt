@@ -31,6 +31,7 @@ import eu.kanade.tachiyomi.animesource.model.ThumbnailInfo
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
+import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.URISyntaxException
 import java.security.MessageDigest
@@ -618,11 +619,41 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      */
     open suspend fun getImageTile(url: String): Bitmap? {
         currentCoroutineContext().ensureActive()
-        val bitmap = client.newCall(GET(url, headers)).await().use { response ->
+        val maxBytes = 10 * 1024 * 1024
+        val maxDimension = 4096
+        val bytes = client.newCall(GET(url, headers)).await().use { response ->
             currentCoroutineContext().ensureActive()
             if (!response.isSuccessful) return@use null
-            response.body.byteStream().use { BitmapFactory.decodeStream(it) }
+            val declaredLength = response.body.contentLength()
+            if (declaredLength > maxBytes) return@use null
+            response.body.byteStream().use { input ->
+                val buffer = ByteArray(8192)
+                val out = ByteArrayOutputStream()
+                var total = 0
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    total += read
+                    if (total > maxBytes) return@use null
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+        } ?: return null
+        currentCoroutineContext().ensureActive()
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while (
+            bounds.outWidth / sampleSize > maxDimension ||
+            bounds.outHeight / sampleSize > maxDimension
+        ) {
+            sampleSize *= 2
         }
+        val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
         currentCoroutineContext().ensureActive()
         return bitmap
     }

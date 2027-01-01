@@ -203,7 +203,6 @@ class PlayerActivity : BaseActivity() {
             "user-agent",
             "referrer",
             "http-header-fields",
-            "tls-verify",
             "network-timeout",
             "force-seekable",
             "correct-pts",

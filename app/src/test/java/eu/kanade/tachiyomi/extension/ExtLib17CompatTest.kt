@@ -99,9 +99,10 @@ class ExtLib17CompatTest {
     @Test
     fun bencodeParserRejectsOverlongIntegerToken() {
         val payload = ("i" + "1".repeat(64) + "e").toByteArray(Charsets.US_ASCII)
-        assertThrows(IllegalArgumentException::class.java) {
+        val ex = assertThrows(IllegalArgumentException::class.java) {
             BencodeParser.parse(ByteArrayInputStream(payload))
         }
+        assertTrue(ex.message?.contains("too long") == true)
     }
 
     @Test

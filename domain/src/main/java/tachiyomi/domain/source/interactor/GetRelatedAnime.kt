@@ -11,7 +11,7 @@ class GetRelatedAnime(
     private val sourceManager: SourceManager,
 ) {
     fun subscribe(anime: Anime) = callbackFlow {
-        val source = sourceManager.get(anime.source) as? CatalogueSource ?: run {
+        val source = sourceManager.get(anime.source) ?: run {
             close()
             return@callbackFlow
         }
@@ -23,7 +23,7 @@ class GetRelatedAnime(
                     trySend(relation.name to relation.animes)
                 }
                 close()
-            } else {
+            } else if (source is CatalogueSource) {
                 source.getRelatedAnimeList(
                     anime = sAnime,
                     exceptionHandler = { e ->
@@ -38,6 +38,8 @@ class GetRelatedAnime(
                         if (completed) close()
                     },
                 )
+            } else {
+                close()
             }
         } catch (e: UnsupportedOperationException) {
             close()
