@@ -476,9 +476,9 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
-        player.isExiting = true
         PlayerStats.reset()
         val leaseToRelease = synchronized(httpServerLock) {
+            player.isExiting = true
             httpServerRequestVersion++
             currentHttpServerVideo = null
             currentHttpServerOriginalVideo = null
@@ -523,7 +523,9 @@ class PlayerActivity : BaseActivity() {
             return
         }
 
-        player.isExiting = true
+        synchronized(httpServerLock) {
+            player.isExiting = true
+        }
         if (isFinishing) {
             MPVLib.command(arrayOf("stop"))
         } else {
@@ -882,12 +884,11 @@ class PlayerActivity : BaseActivity() {
             return
         }
 
-        player.isExiting = false
-        super.onResume()
-
         val pending = synchronized(httpServerLock) {
+            player.isExiting = false
             pendingHttpServerVideo.also { pendingHttpServerVideo = null }
         }
+        super.onResume()
         pending?.let { (video, position) ->
             setVideo(video, position)
         }
@@ -1537,49 +1538,60 @@ class PlayerActivity : BaseActivity() {
             pendingHttpServerVideo.also { pendingHttpServerVideo = null }
         }
 
-    fun restorePendingHttpServerRequest(pending: Pair<Video, Long?>): Boolean {
-        val (video, position) = pending
-        var queuedForResume = false
-        val shouldStart = synchronized(httpServerLock) {
+    fun restorePendingHttpServerRequest(pending: Pair<Video, Long?>): Boolean =
+        setVideoInternal(pending.first, pending.second, queuePendingIfExiting = true)
+
+    fun setVideo(video: Video?, position: Long? = null) {
+        setVideoInternal(video, position, queuePendingIfExiting = false)
+    }
+
+    private fun setVideoInternal(
+        video: Video?,
+        position: Long? = null,
+        queuePendingIfExiting: Boolean,
+    ): Boolean {
+        if (video == null) return false
+
+        val canProceed = synchronized(httpServerLock) {
             if (isDestroyed) {
                 false
             } else if (player.isExiting) {
-                val latestVideo = viewModel.currentVideo.value
-                if (latestVideo == null || video === latestVideo) {
-                    pendingHttpServerVideo = pending
-                    queuedForResume = true
+                if (queuePendingIfExiting && video.usesHttpServer()) {
+                    val latestVideo = viewModel.currentVideo.value
+                    if (latestVideo == null || video === latestVideo) {
+                        pendingHttpServerVideo = video to position
+                        return true
+                    }
                 }
                 false
             } else {
-                val latestVideo = viewModel.currentVideo.value
-                latestVideo == null || video === latestVideo
+                true
             }
         }
-        if (shouldStart) {
-            setVideo(video, position)
-            return true
-        }
-        return queuedForResume
-    }
-
-    fun setVideo(video: Video?, position: Long? = null) {
-        if (player.isExiting) return
-        if (video == null) return
+        if (!canProceed) return false
 
         if (!player.isReadyForPlayback) {
             player.queueOrPlayVideo(video, position) { v, pos ->
                 runOnUiThread { setVideo(v, pos) }
             }
-            return
+            return true
         }
 
         // Start the extension's local HTTP server if this video references the placeholder host.
         if (video.usesHttpServer()) {
             val expectedSelection = viewModel.selectedHosterVideoIndex.value
             val requestVersion = synchronized(httpServerLock) {
+                if (isDestroyed) return false
                 val latestVideo = viewModel.currentVideo.value
                 if (latestVideo != null && video !== latestVideo) {
-                    return
+                    return false
+                }
+                if (player.isExiting) {
+                    if (queuePendingIfExiting) {
+                        pendingHttpServerVideo = video to position
+                        return true
+                    }
+                    return false
                 }
                 pendingHttpServerVideo = video to position
                 ++httpServerRequestVersion
@@ -1656,14 +1668,14 @@ class PlayerActivity : BaseActivity() {
                     onVideoError("Cannot start extension HTTP server: current source is null")
                 }
             }
-            return
+            return true
         }
         val activeRequestVersion: Long
         val leaseToRelease = synchronized(httpServerLock) {
             if (video !== currentHttpServerVideo) {
                 val latestVideo = viewModel.currentVideo.value
                 if (latestVideo != null && video !== latestVideo) {
-                    return
+                    return false
                 }
                 activeRequestVersion = ++httpServerRequestVersion
                 currentHttpServerVideo = null
@@ -1674,7 +1686,7 @@ class PlayerActivity : BaseActivity() {
                 val latestVideo = viewModel.currentVideo.value
                 val originalVideo = currentHttpServerOriginalVideo
                 if (isDestroyed || (latestVideo != null && originalVideo != null && originalVideo !== latestVideo)) {
-                    return
+                    return false
                 }
                 activeRequestVersion = httpServerRequestVersion
                 null
@@ -1683,7 +1695,7 @@ class PlayerActivity : BaseActivity() {
         leaseToRelease?.let { HttpServerService.release(this, it) }
 
         val shouldLaunchTorrent = synchronized(videoLoadLock) {
-            if (isVideoRequestStale(video, activeRequestVersion)) return
+            if (isVideoRequestStale(video, activeRequestVersion)) return false
 
             // Re-apply saved subtitle properties before every file load. Some mpv
             // runtime defaults can overwrite options set during initialization.
@@ -1700,7 +1712,7 @@ class PlayerActivity : BaseActivity() {
                 MPVLib.setOptionString("android-mime-type", it)
             }
 
-            if (isVideoRequestStale(video, activeRequestVersion)) return
+            if (isVideoRequestStale(video, activeRequestVersion)) return false
 
             if (viewModel.isLoadingEpisode.value) {
                 viewModel.currentEpisode.value?.let { episode ->
@@ -1718,7 +1730,7 @@ class PlayerActivity : BaseActivity() {
                     MPVLib.command(arrayOf("set", "start", "${player.timePos}"))
                 }
             }
-            if (isVideoRequestStale(video, activeRequestVersion)) return
+            if (isVideoRequestStale(video, activeRequestVersion)) return false
 
             if (video.videoUrl.startsWith(TorrentServerUtils.hostUrl) ||
                 video.videoUrl.startsWith("magnet") ||
@@ -1747,6 +1759,7 @@ class PlayerActivity : BaseActivity() {
             }
         }
         updateDiscordRPC(exitingPlayer = false)
+        return true
     }
 
     private fun isVideoRequestStale(video: Video, requestVersion: Long): Boolean =
