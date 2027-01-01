@@ -1537,8 +1537,9 @@ class PlayerActivity : BaseActivity() {
             pendingHttpServerVideo.also { pendingHttpServerVideo = null }
         }
 
-    fun restorePendingHttpServerRequest(pending: Pair<Video, Long?>) {
+    fun restorePendingHttpServerRequest(pending: Pair<Video, Long?>): Boolean {
         val (video, position) = pending
+        var queuedForResume = false
         val shouldStart = synchronized(httpServerLock) {
             if (isDestroyed) {
                 false
@@ -1546,15 +1547,19 @@ class PlayerActivity : BaseActivity() {
                 val latestVideo = viewModel.currentVideo.value
                 if (latestVideo == null || video === latestVideo) {
                     pendingHttpServerVideo = pending
+                    queuedForResume = true
                 }
                 false
             } else {
-                true
+                val latestVideo = viewModel.currentVideo.value
+                latestVideo == null || video === latestVideo
             }
         }
         if (shouldStart) {
             setVideo(video, position)
+            return true
         }
+        return queuedForResume
     }
 
     fun setVideo(video: Video?, position: Long? = null) {

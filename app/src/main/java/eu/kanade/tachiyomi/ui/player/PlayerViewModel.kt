@@ -2217,8 +2217,8 @@ class PlayerViewModel @JvmOverloads constructor(
 
                         val video = (hosterState.value[hosterIdx] as HosterState.Ready).videoList[videoIdx]
 
-                        val success = loadVideo(source, video, hosterIdx, videoIdx)
-                        if (!success) {
+                        val result = loadVideo(source, video, hosterIdx, videoIdx)
+                        if (result == LoadVideoResult.FAILED) {
                             updateIsLoadingEpisode(false)
                             isLoading.value = false
                             setIsStopped(true)
@@ -2257,11 +2257,12 @@ class PlayerViewModel @JvmOverloads constructor(
             hasFoundPreferredVideo.set(false)
             return false
         }
-        val success = loadVideo(source, video, hosterIndex, videoIndex)
-        if (!success) {
+        val result = loadVideo(source, video, hosterIndex, videoIndex)
+        val loaded = result == LoadVideoResult.LOADED
+        if (!loaded) {
             hasFoundPreferredVideo.set(false)
         }
-        return success
+        return loaded
     }
 
     private suspend fun tryLoadRankedVideos(
@@ -2297,8 +2298,15 @@ class PlayerViewModel @JvmOverloads constructor(
         }
     }
 
-    private suspend fun loadVideo(source: AnimeSource?, video: Video, hosterIndex: Int, videoIndex: Int): Boolean {
-        val selectedHosterState = (_hosterState.value[hosterIndex] as? HosterState.Ready) ?: return false
+    private enum class LoadVideoResult {
+        LOADED,
+        RESTORED_PREVIOUS,
+        FAILED,
+    }
+
+    private suspend fun loadVideo(source: AnimeSource?, video: Video, hosterIndex: Int, videoIndex: Int): LoadVideoResult {
+        val selectedHosterState = (_hosterState.value[hosterIndex] as? HosterState.Ready) ?: return LoadVideoResult.FAILED
+        val originatingEpisodeId = currentEpisode.value?.id
         updateIsLoadingEpisode(true)
         setIsStopped(false)
 
@@ -2335,7 +2343,7 @@ class PlayerViewModel @JvmOverloads constructor(
                 if (newHosterIdx == -1) {
                     if (_hosterState.value.any { it is HosterState.Loading }) {
                         _selectedHosterVideoIndex.update { _ -> Pair(-1, -1) }
-                        return false
+                        return LoadVideoResult.FAILED
                     } else {
                         throw ExceptionWithStringResource("No available videos", MR.strings.no_available_videos)
                     }
@@ -2349,13 +2357,15 @@ class PlayerViewModel @JvmOverloads constructor(
                     hosterIndex,
                     selectedHosterState.getChangedAt(videoIndex, video, Video.State.ERROR),
                 )
+                var restored = false
                 if (_selectedHosterVideoIndex.value == Pair(hosterIndex, videoIndex)) {
                     _selectedHosterVideoIndex.update { _ -> oldSelectedIndex }
-                    if (canceledPending != null && currentVideo.value === canceledPending.first) {
-                        activity.restorePendingHttpServerRequest(canceledPending)
+                    val sameEpisode = currentEpisode.value?.id == originatingEpisodeId
+                    if (sameEpisode && canceledPending != null && currentVideo.value === canceledPending.first) {
+                        restored = activity.restorePendingHttpServerRequest(canceledPending)
                     }
                 }
-                return false
+                return if (restored) LoadVideoResult.RESTORED_PREVIOUS else LoadVideoResult.FAILED
             }
         }
 
@@ -2373,7 +2383,7 @@ class PlayerViewModel @JvmOverloads constructor(
         }
 
         activity.setVideo(resolvedVideo)
-        return true
+        return LoadVideoResult.LOADED
     }
 
     fun setCurrentVideoError() {
@@ -2395,8 +2405,8 @@ class PlayerViewModel @JvmOverloads constructor(
         val newVideo = (hosterState.value[hosterIdx] as HosterState.Ready).videoList[videoIdx]
         viewModelScope.launchIO {
             try {
-                val success = loadVideo(source, newVideo, hosterIdx, videoIdx)
-                if (!success) {
+                val result = loadVideo(source, newVideo, hosterIdx, videoIdx)
+                if (result == LoadVideoResult.FAILED) {
                     updateIsLoadingEpisode(false)
                     isLoading.value = false
                     setIsStopped(true)
@@ -2457,15 +2467,18 @@ class PlayerViewModel @JvmOverloads constructor(
 
         viewModelScope.launchIO {
             try {
-                val success = loadVideo(currentSource.value, video, hosterIndex, videoIndex)
-                if (success) {
-                    if (sheetShown.value == Sheets.QualityTracks) {
-                        dismissSheet()
+                when (loadVideo(currentSource.value, video, hosterIndex, videoIndex)) {
+                    LoadVideoResult.LOADED -> {
+                        if (sheetShown.value == Sheets.QualityTracks) {
+                            dismissSheet()
+                        }
                     }
-                } else {
-                    updateIsLoadingEpisode(false)
-                    isLoading.value = false
-                    setIsStopped(true)
+                    LoadVideoResult.RESTORED_PREVIOUS -> Unit
+                    LoadVideoResult.FAILED -> {
+                        updateIsLoadingEpisode(false)
+                        isLoading.value = false
+                        setIsStopped(true)
+                    }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -2530,6 +2543,7 @@ class PlayerViewModel @JvmOverloads constructor(
         _currentEpisode.update { _ -> chosenEpisode }
         updateEpisode(chosenEpisode)
         cancelPreload()
+        activity.cancelPendingHttpServerRequest()
 
         return withIOContext {
             val meta = preloadedMeta
