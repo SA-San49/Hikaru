@@ -111,7 +111,9 @@ import kotlinx.coroutines.runBlocking
 import logcat.LogPriority
 import tachiyomi.domain.anime.model.asAnimeCover
 import tachiyomi.core.common.i18n.stringResource
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicReference
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.launchNonCancellable
 import tachiyomi.core.common.util.lang.launchUI
@@ -182,6 +184,8 @@ class PlayerActivity : BaseActivity() {
     private var pipReceiver: BroadcastReceiver? = null
     private val httpServerLock = Any()
     private val videoLoadLock = Any()
+    private val durationPollJob = AtomicReference<Job?>(null)
+    private var appliedTelegramStreamingOptions = false
     private var httpServerLease: HttpServerService.Lease? = null
     private var httpServerRequestVersion: Long = 0L
     private var videoLoadVersion: Long = 0L
@@ -232,8 +236,12 @@ class PlayerActivity : BaseActivity() {
         private const val TG_DEMUXER_BACK_BYTES = 6 * 1024 * 1024
         private const val TG_EXT_DEMUXER_MAX_BYTES = 24 * 1024 * 1024
         private const val TG_EXT_DEMUXER_BACK_BYTES = 8 * 1024 * 1024
-        private const val TG_LAVF_PROBESIZE = "2097152"
-        private const val TG_LAVF_ANALYZE_SECS = "2.5"
+        private const val DEFAULT_LAVF_PROBESIZE = "5000000"
+        private const val DEFAULT_LAVF_ANALYZE_SECS = "5"
+        private const val TG_LAVF_PROBESIZE = "5242880"
+        private const val TG_LAVF_ANALYZE_SECS = "5"
+        private const val DURATION_POLL_ATTEMPTS = 15
+        private const val DURATION_POLL_DELAY_MS = 300L
         private const val TG_PROBE_ATTEMPTS = 15
         private const val TG_PROBE_DELAY_MS = 200L
         private const val ANISKIP_DURATION_POLL_ATTEMPTS = 8
@@ -477,6 +485,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        durationPollJob.getAndSet(null)?.cancel()
         PlayerStats.reset()
         val leaseToRelease = synchronized(httpServerLock) {
             player.isExiting = true
@@ -943,16 +952,20 @@ class PlayerActivity : BaseActivity() {
                 viewModel.coreIdle.update { value == 1L }
             }
             "time-pos" -> {
+                val posSeconds = value.toFloat()
+                if (viewModel.duration.value <= 0f || posSeconds > viewModel.duration.value) {
+                    refreshDurationFromMpv()
+                }
                 if (!viewModel.isSeekingUI.value) {
-                    viewModel.updatePlayBackPos(value.toFloat())
-                    viewModel.setChapter(value.toFloat())
+                    viewModel.updatePlayBackPos(posSeconds)
+                    viewModel.setChapter(posSeconds)
                 }
             }
             "demuxer-cache-time" -> viewModel.updateReadAhead(value = value)
             "volume" -> viewModel.setMPVVolume(value.toInt())
             "volume-max" -> viewModel.volumeBoostCap = value.toInt() - 100
             // "chapter" -> viewModel.updateChapter(value)
-            "duration" -> viewModel.duration.update { value.toFloat() }
+            "duration" -> updateDurationFromMpv(value.toDouble())
             "user-data/current-anime/intro-length" -> viewModel.setAnimeSkipIntroLength(value)
         }
     }
@@ -974,6 +987,7 @@ class PlayerActivity : BaseActivity() {
                 viewModel.updateChapter(0)
             }
             "track-list" -> viewModel.loadTracks(synchronized(httpServerLock) { currentHttpServerVideo })
+            "duration" -> refreshDurationFromMpv()
         }
     }
 
@@ -1060,6 +1074,7 @@ class PlayerActivity : BaseActivity() {
     internal fun onObserverEvent(property: String, value: Double) {
         if (player.isExiting || !player.initialized) return
         when (property) {
+            "duration" -> updateDurationFromMpv(value)
             "speed" -> viewModel.playbackSpeed.update { value.toFloat() }
             "video-zoom" -> viewModel.videoZoom.update { value.toFloat() }
             "video-pan-x" -> viewModel.videoPanX.update { value.toFloat() }
@@ -1085,12 +1100,14 @@ class PlayerActivity : BaseActivity() {
                 viewModel.viewModelScope.launchIO { fileLoaded() }
             }
             MPVLib.mpvEventId.MPV_EVENT_VIDEO_RECONFIG -> {
+                refreshDurationFromMpv()
                 runOnUiThread { player.ensureSurfaceSynced() }
                 viewModel.restoreAspectRatio()
             }
             MPVLib.mpvEventId.MPV_EVENT_SEEK -> viewModel.isLoading.update { true }
             MPVLib.mpvEventId.MPV_EVENT_PLAYBACK_RESTART -> {
                 player.isExiting = false
+                refreshDurationFromMpv()
                 runOnUiThread { player.ensureSurfaceSynced() }
                 viewModel.restoreAspectRatio()
             }
@@ -1735,6 +1752,9 @@ class PlayerActivity : BaseActivity() {
         val shouldLaunchTorrent = synchronized(videoLoadLock) {
             if (isVideoRequestStale(video, activeRequestVersion)) return RestoreHttpServerResult.SUPERSEDED
 
+            durationPollJob.getAndSet(null)?.cancel()
+            viewModel.duration.update { 0f }
+
             // Re-apply saved subtitle properties before every file load. Some mpv
             // runtime defaults can overwrite options set during initialization.
             player.ensureSurfaceSynced()
@@ -1874,7 +1894,17 @@ class PlayerActivity : BaseActivity() {
 
     private fun applyTelegramStreamingOptions(video: Video) {
         val url = video.videoUrl
-        if (!isTelegramVideo(video)) return
+        if (!isTelegramVideo(video)) {
+            if (appliedTelegramStreamingOptions) {
+                MPVLib.setOptionString("demuxer-lavf-probesize", DEFAULT_LAVF_PROBESIZE)
+                MPVLib.setOptionString("demuxer-lavf-analyzeduration", DEFAULT_LAVF_ANALYZE_SECS)
+                MPVLib.setOptionString("demuxer-lavf-o", "")
+                MPVLib.setOptionString("stream-lavf-o", "")
+                appliedTelegramStreamingOptions = false
+            }
+            return
+        }
+        appliedTelegramStreamingOptions = true
         val isExtensionStream = url.contains("src=ext") ||
             viewModel.currentSource.value is ExternalCatalogueSource
         val maxBytes = if (isExtensionStream) TG_EXT_DEMUXER_MAX_BYTES else TG_DEMUXER_MAX_BYTES
@@ -1883,7 +1913,7 @@ class PlayerActivity : BaseActivity() {
         val cacheSecs = "60"
         MPVLib.setOptionString("demuxer-lavf-probesize", TG_LAVF_PROBESIZE)
         MPVLib.setOptionString("demuxer-lavf-analyzeduration", TG_LAVF_ANALYZE_SECS)
-        MPVLib.setOptionString("demuxer-lavf-o", "fflags=+fastseek")
+        MPVLib.setOptionString("demuxer-lavf-o", "")
         MPVLib.setOptionString(
             "stream-lavf-o",
             "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2",
@@ -2044,6 +2074,10 @@ class PlayerActivity : BaseActivity() {
         setupChapters()
         ensureRealVideoTrackSelected()
         setupTracks()
+        val loadedDuration = refreshDurationFromMpv()
+        if (loadedDuration == null || loadedDuration <= 0.0) {
+            scheduleDurationRefresh()
+        }
         viewModel.isLoading.update { viewModel.pausedForCache.value }
         val activeVideoUrl = viewModel.currentVideo.value?.videoUrl.orEmpty()
         val isTelegramStream = viewModel.isDirectVideoMode() ||
@@ -2098,6 +2132,40 @@ class PlayerActivity : BaseActivity() {
             }
         }
         updateDiscordRPC(exitingPlayer = false)
+    }
+
+    private fun updateDurationFromMpv(rawDuration: Double) {
+        if (!rawDuration.isFinite() || rawDuration <= 0.0) return
+        val seconds = rawDuration.toFloat()
+        viewModel.duration.update { seconds }
+    }
+
+    private fun refreshDurationFromMpv(): Double? {
+        if (!player.initialized || player.isExiting) return null
+        val doubleDuration = MPVLib.getPropertyDouble("duration")
+            ?.takeIf { it.isFinite() && it > 0.0 }
+        val resolved = doubleDuration
+            ?: MPVLib.getPropertyInt("duration")?.takeIf { it > 0 }?.toDouble()
+        if (resolved != null) {
+            updateDurationFromMpv(resolved)
+        }
+        return resolved
+    }
+
+    private fun scheduleDurationRefresh() {
+        val expectedLoadVersion = synchronized(httpServerLock) { videoLoadVersion }
+        val newJob = lifecycleScope.launchIO {
+            var tries = 0
+            while (tries < DURATION_POLL_ATTEMPTS && !player.isExiting) {
+                val stillCurrent = synchronized(httpServerLock) { videoLoadVersion == expectedLoadVersion }
+                if (!stillCurrent) break
+                val current = refreshDurationFromMpv()
+                if (current != null && current > 0.0) break
+                delay(DURATION_POLL_DELAY_MS)
+                tries++
+            }
+        }
+        durationPollJob.getAndSet(newJob)?.cancel()
     }
 
     @Suppress("CyclomaticComplexMethod")

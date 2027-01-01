@@ -169,7 +169,10 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     }
 
     val duration: Int?
-        get() = getPropertyInt("duration")
+        get() = getPropertyDouble("duration")
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.toInt()
+            ?: getPropertyInt("duration")?.takeIf { it > 0 }
 
     var timePos: Int?
         get() = getPropertyInt("time-pos")
@@ -405,7 +408,7 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         "track-list" to MPVLib.mpvFormat.MPV_FORMAT_NONE,
         "time-pos" to MPVLib.mpvFormat.MPV_FORMAT_INT64,
         "demuxer-cache-time" to MPVLib.mpvFormat.MPV_FORMAT_INT64,
-        "duration" to MPVLib.mpvFormat.MPV_FORMAT_INT64,
+        "duration" to MPVLib.mpvFormat.MPV_FORMAT_DOUBLE,
         "volume" to MPVLib.mpvFormat.MPV_FORMAT_INT64,
         "volume-max" to MPVLib.mpvFormat.MPV_FORMAT_INT64,
         "sid" to MPVLib.mpvFormat.MPV_FORMAT_STRING,
