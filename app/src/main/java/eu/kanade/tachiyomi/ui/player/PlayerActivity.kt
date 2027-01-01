@@ -2181,7 +2181,14 @@ class PlayerActivity : BaseActivity() {
                 tries++
             }
         }
-        durationPollJob.getAndSet(newJob)?.cancel()
+        val jobToCancel = synchronized(httpServerLock) {
+            if (isDestroyed || player.isExiting || videoLoadVersion != expectedLoadVersion) {
+                newJob
+            } else {
+                durationPollJob.getAndSet(newJob)
+            }
+        }
+        jobToCancel?.cancel()
     }
 
     @Suppress("CyclomaticComplexMethod")
