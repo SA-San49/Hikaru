@@ -28,6 +28,7 @@ class BencodeParser private constructor(private val input: InputStream) {
         private const val MAX_TOTAL_BYTES = 64L * 1024 * 1024
         private const val MAX_TOTAL_ELEMENTS = 100_000
         private const val MAX_NESTING_DEPTH = 64
+        private const val MAX_NUMBER_LENGTH = 20
     }
 
     private fun parseValue(head: Byte, depth: Int = 0): BencodeValue {
@@ -101,6 +102,7 @@ class BencodeParser private constructor(private val input: InputStream) {
                 else -> (b in BYTE_CHAR_0..BYTE_CHAR_9)
             }
             require(ok) { "Unexpected integer character" }
+            require(sb.length < MAX_NUMBER_LENGTH) { "Bencode integer token too long" }
             sb.append(Char(b.toInt() and 0xFF))
         } while ((readNextByte().also { b = it }) != terminatingCharacter)
         return sb.toString().toLong()

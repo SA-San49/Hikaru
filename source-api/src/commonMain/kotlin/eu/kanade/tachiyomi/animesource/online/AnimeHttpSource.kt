@@ -13,6 +13,7 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.ProgressListener
 import eu.kanade.tachiyomi.network.asObservableSuccess
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.newCachelessCallWithProgress
 import exh.pref.DelegateSourcePreferences
@@ -617,7 +618,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      */
     open suspend fun getImageTile(url: String): Bitmap? {
         currentCoroutineContext().ensureActive()
-        val bitmap = client.newCall(GET(url, headers)).execute().use { response ->
+        val bitmap = client.newCall(GET(url, headers)).await().use { response ->
             currentCoroutineContext().ensureActive()
             if (!response.isSuccessful) return@use null
             response.body.byteStream().use { BitmapFactory.decodeStream(it) }

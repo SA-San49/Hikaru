@@ -199,6 +199,25 @@ class PlayerActivity : BaseActivity() {
     }
 
     companion object {
+        private val SAFE_METADATA_MPV_OPTIONS = setOf(
+            "user-agent",
+            "referrer",
+            "http-header-fields",
+            "tls-verify",
+            "network-timeout",
+            "force-seekable",
+            "correct-pts",
+            "video-aspect-override",
+            "demuxer-max-bytes",
+            "demuxer-readahead-secs",
+            "cache",
+            "cache-secs",
+            "hwdec",
+            "audio-delay",
+            "sub-delay",
+            "volume",
+            "speed",
+        )
         private const val EXTRA_DIRECT_URL = "directUrl"
         private const val EXTRA_DIRECT_TITLE = "directTitle"
         private const val EXTRA_DIRECT_SOURCE = "directSource"
@@ -1667,7 +1686,6 @@ class PlayerActivity : BaseActivity() {
         MPVLib.setOptionString("demuxer-lavf-analyzeduration", TG_LAVF_ANALYZE_SECS)
         MPVLib.setOptionString("demuxer-lavf-o", "fflags=+fastseek")
         MPVLib.setOptionString(
-            "stream-lavf-o",
             "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2",
         )
         MPVLib.setPropertyString("cache", "yes")
@@ -1805,7 +1823,9 @@ class PlayerActivity : BaseActivity() {
                 }
                 ?: return
             opts.forEach { (option, value) ->
-                MPVLib.setPropertyString(option, value)
+                if (option in SAFE_METADATA_MPV_OPTIONS) {
+                    MPVLib.setPropertyString(option, value)
+                }
             }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to read video metadata" }

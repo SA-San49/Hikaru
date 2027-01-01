@@ -36,6 +36,7 @@ object TorrentHelpers {
 
             val (torrentSize: Long, fileStats: List<FileStat>) = when {
                 lengthEntry !== null && filesEntry === null -> {
+                    require(lengthEntry.value >= 0L) { "Negative torrent file length" }
                     lengthEntry.value to listOf(FileStat(null, title, lengthEntry.value))
                 }
                 filesEntry !== null && lengthEntry === null -> {
@@ -43,10 +44,15 @@ object TorrentHelpers {
                     val parsedFiles = filesEntry.value.mapIndexed { i, file ->
                         val fileAsDict = file as BencodeValue.Dictionary
                         val fileSize = (fileAsDict.getByString("length") as BencodeValue.Integer).value
+                        require(fileSize >= 0L) { "Negative torrent file length" }
                         val filePath = (fileAsDict.getByString("path") as BencodeValue.List).value.joinToString("/") {
                             (it as BencodeValue.ByteString).toUTF8String()
                         }
-                        totalSizeAcc += fileSize
+                        totalSizeAcc = try {
+                            Math.addExact(totalSizeAcc, fileSize)
+                        } catch (e: ArithmeticException) {
+                            throw IllegalArgumentException("Torrent total size overflow", e)
+                        }
                         FileStat(
                             id = i + 1,
                             path = filePath,
