@@ -31,8 +31,12 @@ object TorrentUtils {
             }
         } else {
             // Parse .torrent files directly without starting TorrServer.
-            network.client.get(url).use { response ->
-                TorrentHelpers.parseTorrentDetailsFromTorrentFileContent(response.body.byteStream())
+            try {
+                network.client.get(url).use { response ->
+                    TorrentHelpers.parseTorrentDetailsFromTorrentFileContent(response.body.byteStream())
+                }
+            } catch (_: SocketTimeoutException) {
+                throw DeadTorrentException()
             }
         }
         return torrentToTorrentInfo(torrent, title)

@@ -22,6 +22,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import rx.Observable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import tachiyomi.core.common.util.lang.awaitSingle
 import android.graphics.Bitmap
 import eu.kanade.tachiyomi.animesource.model.ThumbnailInfo
@@ -614,10 +616,14 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * @since extensions-lib 17
      */
     open suspend fun getImageTile(url: String): Bitmap? {
-        return client.newCall(GET(url, headers)).execute().use { response ->
+        currentCoroutineContext().ensureActive()
+        val bitmap = client.newCall(GET(url, headers)).execute().use { response ->
+            currentCoroutineContext().ensureActive()
             if (!response.isSuccessful) return@use null
             response.body.byteStream().use { BitmapFactory.decodeStream(it) }
         }
+        currentCoroutineContext().ensureActive()
+        return bitmap
     }
 
     /**

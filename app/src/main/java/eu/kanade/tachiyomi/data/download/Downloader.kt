@@ -638,11 +638,18 @@ class Downloader(
             }
 
             if (download.changeDownloader) {
-                val success = externalDownload(download, animeDir, episodeDirname, activeVideo)
-                if (success) {
-                    // External downloader fetches the URL asynchronously after handoff; keep the server alive
-                    // (user can stop it via the foreground notification's Close action).
-                    releaseLeaseInFinally = false
+                val success = externalDownload(
+                    download = download,
+                    animeDir = animeDir,
+                    episodeDirname = episodeDirname,
+                    videoOverride = activeVideo,
+                    onHandoffComplete = {
+                        // External downloader fetches the URL asynchronously after handoff; keep the server alive
+                        // immediately so cancellation during the post-handoff delay cannot stop it.
+                        releaseLeaseInFinally = false
+                    },
+                )
+                if (success || !releaseLeaseInFinally) {
                     return
                 } else {
                     throw Exception("Could not open external downloader")
@@ -650,7 +657,7 @@ class Downloader(
             }
 
             val videoFile = when (download.engineType) {
-                "Torrent" -> torrentDownload(download, sandboxDir, videoFilename)
+                "Torrent" -> torrentDownload(download, sandboxDir, videoFilename, activeVideo = activeVideo)
                 "HLS" -> nativeHlsDownload(download, sandboxDir, videoFilename, activeVideo)
                 "DASH" -> UniFile.fromFile(nativeDashMuxDownload(download, sandboxDir, videoFilename, activeVideo))!!
                 else -> internalDownload(download, sandboxDir, videoFilename, activeVideo)
@@ -1380,6 +1387,7 @@ class Downloader(
         animeDir: UniFile,
         episodeDirname: String,
         videoOverride: Video? = null,
+        onHandoffComplete: () -> Unit = {},
     ): Boolean {
         val video = videoOverride ?: download.video ?: return false
         val url = video.videoUrl
@@ -1493,6 +1501,8 @@ class Downloader(
                 context.startActivity(chooser)
             }
             
+            // Transfer lease ownership immediately after startActivity succeeds, before any cancellable delay.
+            onHandoffComplete()
             // Explicitly remove from queue after successful handoff
             download.status = Download.State.DOWNLOADED
             _queueState.update { it - download }
@@ -1859,34 +1869,41 @@ class Downloader(
         filename: String,
         video: Video = download.video!!,
     ): java.io.File = ffmpegDownload(download, sandboxDir, filename, video)
-    private suspend fun torrentDownload(download: Download, sandboxDir: File, filename: String, destDir: UniFile? = null): UniFile {
+    private suspend fun torrentDownload(
+        download: Download,
+        sandboxDir: File,
+        filename: String,
+        destDir: UniFile? = null,
+        activeVideo: Video = download.video!!,
+    ): UniFile {
         retry {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             TorrentServerService.start()
             TorrentServerService.wait(10)
         }
+        val sourceUrl = activeVideo.videoUrl
         val currentTorrent = retry {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             TorrentServerApi.addTorrent(
-                link = download.video!!.videoUrl,
-                title = download.video!!.quality,
+                link = sourceUrl,
+                title = activeVideo.quality,
                 poster = "",
                 data = "",
                 save = false,
             )
         }
         var index = 0
-        if (download.video!!.videoUrl.contains("index=")) {
+        if (sourceUrl.contains("index=")) {
             index = try {
-                download.video!!.videoUrl.substringAfter("index=")
+                sourceUrl.substringAfter("index=")
                     .substringBefore("&").toInt()
             } catch (_: Exception) {
                 0
             }
         }
         val torrentUrl = TorrentServerUtils.getTorrentPlayLink(currentTorrent, index)
-        download.video!!.videoUrl = torrentUrl
-        return internalDownload(download, sandboxDir, filename)
+        val resolvedTorrentVideo = activeVideo.copy(videoUrl = torrentUrl)
+        return internalDownload(download, sandboxDir, filename, resolvedTorrentVideo)
     }
 
     private fun isNetworkConstraintFailed(): Boolean {

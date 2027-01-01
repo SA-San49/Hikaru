@@ -16,20 +16,29 @@ class GetRelatedAnime(
             return@callbackFlow
         }
         try {
-            source.getRelatedAnimeList(
-                anime = anime.toSAnime(),
-                exceptionHandler = { e ->
-                    if (e is UnsupportedOperationException) {
-                        close()
-                    } else {
-                        close(e)
-                    }
-                },
-                pushResults = { relatedAnime, completed ->
-                    trySend(relatedAnime)
-                    if (completed) close()
-                },
-            )
+            val sAnime = anime.toSAnime()
+            if (source.supportsRelatedAnime) {
+                val relations = source.getRelatedAnimeList(sAnime)
+                relations.forEach { relation ->
+                    trySend(relation.name to relation.animes)
+                }
+                close()
+            } else {
+                source.getRelatedAnimeList(
+                    anime = sAnime,
+                    exceptionHandler = { e ->
+                        if (e is UnsupportedOperationException) {
+                            close()
+                        } else {
+                            close(e)
+                        }
+                    },
+                    pushResults = { relatedAnime, completed ->
+                        trySend(relatedAnime)
+                        if (completed) close()
+                    },
+                )
+            }
         } catch (e: UnsupportedOperationException) {
             close()
         } catch (e: Exception) {

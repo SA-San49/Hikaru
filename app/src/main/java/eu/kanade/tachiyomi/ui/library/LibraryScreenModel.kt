@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import tachiyomi.core.common.i18n.stringResource
+import tachiyomi.i18n.MR
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.core.common.util.lang.compareToWithCollator
@@ -1142,6 +1143,7 @@ class LibraryScreenModel(
                                 R.string.publishing_finished,
                             )
                             SAnime.COMPLETED.toLong() -> context.getString(R.string.completed)
+                            SAnime.UPCOMING.toLong() -> context.stringResource(MR.strings.label_upcoming)
                             else -> context.getString(R.string.unknown)
                         },
                         order = when (it.key) {
@@ -1151,7 +1153,8 @@ class LibraryScreenModel(
                             SAnime.ON_HIATUS.toLong() -> 4
                             SAnime.PUBLISHING_FINISHED.toLong() -> 5
                             SAnime.COMPLETED.toLong() -> 6
-                            else -> 7
+                            SAnime.UPCOMING.toLong() -> 7
+                            else -> 8
                         },
                         flags = 0,
                         hidden = false,

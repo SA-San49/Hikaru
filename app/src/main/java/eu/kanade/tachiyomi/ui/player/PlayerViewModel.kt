@@ -116,6 +116,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -1135,6 +1136,7 @@ class PlayerViewModel @JvmOverloads constructor(
                     try {
                         val tileUrl = thumbInfo.imageTileUrls[info.imageIndex]
                         val bitmap = source.getImageTile(tileUrl)
+                        ensureActive()
                         if (bitmap != null) {
                             synchronized(thumbnailTileCache) {
                                 thumbnailTileCache[info.imageIndex] = bitmap
@@ -2366,6 +2368,10 @@ class PlayerViewModel @JvmOverloads constructor(
         return true
     }
 
+    fun updateActiveVideoForHttpServer(video: Video) {
+        _currentVideo.update { _ -> video }
+    }
+
     fun setCurrentVideoError() {
         val (hosterIdx, videoIdx) = selectedHosterVideoIndex.value
         if (hosterIdx == -1 || videoIdx == -1) return
@@ -3283,6 +3289,7 @@ class PlayerViewModel @JvmOverloads constructor(
                     // Preload first 2 tilemaps
                     thumbInfo.imageTileUrls.take(2).forEachIndexed { index, tileUrl ->
                         val bitmap = source.getImageTile(tileUrl)
+                        ensureActive()
                         if (bitmap != null) {
                             synchronized(thumbnailTileCache) {
                                 thumbnailTileCache[index] = bitmap

@@ -44,7 +44,7 @@ class EpisodeLoader {
             val isDownloaded = isDownload(episode, anime)
             return when {
                 isDownloaded -> getHostersOnDownloaded(episode, anime, source)
-                source is AnimeHttpSource -> getHostersOnHttp(episode, source)
+                source is AnimeHttpSource -> getHostersOnHttp(anime, episode, source)
                 else -> error("source not supported")
             }
         }
@@ -92,10 +92,10 @@ class EpisodeLoader {
          * @param episode the episode being parsed.
          * @param source the online source of the episode.
          */
-        private suspend fun getHostersOnHttp(episode: Episode, source: AnimeHttpSource): List<Hoster> {
+        private suspend fun getHostersOnHttp(anime: Anime, episode: Episode, source: AnimeHttpSource): List<Hoster> {
             // TODO(1.6): Remove else block when dropping support for ext lib <1.6
             return if (checkHasHosters(source)) {
-                source.getHosterList(episode.toSEpisode())
+                source.getHosterList(anime.toSAnime(), episode.toSEpisode())
                     .let { source.run { it.sortHosters() } }
             } else {
                 source.getVideoList(episode.toSEpisode())

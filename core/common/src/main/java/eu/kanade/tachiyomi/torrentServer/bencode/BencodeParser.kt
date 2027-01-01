@@ -23,14 +23,16 @@ class BencodeParser private constructor(private val input: InputStream) {
         private const val BYTE_CHAR_1: Byte = '1'.code.toByte()
         private const val BYTE_CHAR_9: Byte = '9'.code.toByte()
         private const val MAX_BYTE_STRING_LENGTH = 32 * 1024 * 1024
+        private const val MAX_NESTING_DEPTH = 64
     }
 
-    private fun parseValue(head: Byte): BencodeValue {
+    private fun parseValue(head: Byte, depth: Int = 0): BencodeValue {
+        require(depth <= MAX_NESTING_DEPTH) { "Bencode nesting depth exceeded" }
         return when (head) {
             BYTE_CHAR_LOWERCASE_I -> parseInteger()
             in BYTE_CHAR_0..BYTE_CHAR_9 -> parseByteString(head)
-            BYTE_CHAR_LOWERCASE_L -> parseList()
-            BYTE_CHAR_LOWERCASE_D -> parseDictionary()
+            BYTE_CHAR_LOWERCASE_L -> parseList(depth + 1)
+            BYTE_CHAR_LOWERCASE_D -> parseDictionary(depth + 1)
             else -> throw IllegalArgumentException("Unexpected value type")
         }
     }
@@ -58,24 +60,24 @@ class BencodeParser private constructor(private val input: InputStream) {
         return result.toInt()
     }
 
-    private fun parseList(): BencodeValue.List {
+    private fun parseList(depth: Int): BencodeValue.List {
         val result = ArrayList<BencodeValue>()
         while (true) {
             val b = readNextByte()
             if (b == BYTE_CHAR_LOWERCASE_E) break
-            result.add(parseValue(b))
+            result.add(parseValue(b, depth))
         }
         return BencodeValue.List(result)
     }
 
-    private fun parseDictionary(): BencodeValue.Dictionary {
+    private fun parseDictionary(depth: Int): BencodeValue.Dictionary {
         val result = TreeMap<BencodeValue.ByteString, BencodeValue>()
         while (true) {
             val b = readNextByte()
             if (b == BYTE_CHAR_LOWERCASE_E) break
             val key = parseByteString(b)
             require(result.isEmpty() || result.lastKey() < key) { "Dictionary keys out of order" }
-            result[key] = parseValue(readNextByte())
+            result[key] = parseValue(readNextByte(), depth)
         }
         return BencodeValue.Dictionary(result)
     }

@@ -49,12 +49,21 @@ class ExtLib17CompatTest {
     }
 
     @Test
-    fun videoHttpServerDoesNotMatchOtherPorts() {
-        val video = Video(
+    fun videoHttpServerDoesNotMatchOtherPortsOrQueryStrings() {
+        val otherPort = Video(
             videoUrl = "http://localhost:1234/stream.m3u8",
             videoTitle = "720p",
         )
-        assertFalse(video.usesHttpServer())
+        assertFalse(otherPort.usesHttpServer())
+
+        val queryStringUrl = "https://cdn.example/video.mp4?next=http://localhost:1/a"
+        val remoteWithQuery = Video(videoUrl = queryStringUrl, videoTitle = "1080p")
+        assertFalse(remoteWithQuery.usesHttpServer())
+        assertEquals(queryStringUrl, remoteWithQuery.copyHttpServer(49152).videoUrl)
+
+        val rootPlaceholder = Video(videoUrl = "http://localhost:1", videoTitle = "1080p")
+        assertTrue(rootPlaceholder.usesHttpServer())
+        assertEquals("http://localhost:49152", rootPlaceholder.copyHttpServer(49152).videoUrl)
     }
 
     @Test
@@ -66,6 +75,14 @@ class ExtLib17CompatTest {
     @Test
     fun bencodeParserRejectsOversizedByteStringLength() {
         val payload = "999999999:abc".toByteArray(Charsets.US_ASCII)
+        assertThrows(IllegalArgumentException::class.java) {
+            BencodeParser.parse(ByteArrayInputStream(payload))
+        }
+    }
+
+    @Test
+    fun bencodeParserRejectsExcessiveNestingDepth() {
+        val payload = ("l".repeat(128) + "e".repeat(128)).toByteArray(Charsets.US_ASCII)
         assertThrows(IllegalArgumentException::class.java) {
             BencodeParser.parse(ByteArrayInputStream(payload))
         }

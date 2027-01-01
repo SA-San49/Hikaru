@@ -1529,14 +1529,19 @@ class PlayerActivity : BaseActivity() {
                             if (previousLease != null && previousLease != lease) {
                                 HttpServerService.release(this@PlayerActivity, previousLease)
                             }
+                            viewModel.updateActiveVideoForHttpServer(rewrittenVideo)
                             setVideo(rewrittenVideo, position)
                         }
                     } else {
-                        logcat(LogPriority.ERROR) { "Failed to start extension HTTP server for source $sourceId" }
+                        runOnUiThread {
+                            if (!player.isExiting && !isDestroyed && requestVersion == httpServerRequestVersion) {
+                                onVideoError("Failed to start extension HTTP server for source $sourceId")
+                            }
+                        }
                     }
                 }
             } else {
-                logcat(LogPriority.ERROR) { "Cannot start extension HTTP server: current source is null" }
+                onVideoError("Cannot start extension HTTP server: current source is null")
             }
             return
         }

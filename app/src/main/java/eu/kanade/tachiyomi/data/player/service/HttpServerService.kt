@@ -302,6 +302,13 @@ class HttpServerService : Service() {
         updatePublishedState()
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        logcat(LogPriority.WARN) { "HttpServerService hit foreground-service timeout (fgsType=$fgsType); stopping servers" }
+        stopAllServers()
+        stopForegroundIfNeeded()
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         serviceScope.cancel()
         val toStop: List<HttpServer>

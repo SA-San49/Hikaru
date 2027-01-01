@@ -18,13 +18,17 @@ import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.util.lang.Hash
 import eu.kanade.tachiyomi.util.storage.copyAndSetReadOnlyTo
 import eu.kanade.tachiyomi.util.system.ChildFirstPathClassLoader
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.injectLazy
 import java.io.File
+import java.io.IOException
 
 /**
  * Class that handles the loading of the extensions installed in the system.
@@ -52,11 +56,17 @@ object ExtensionLoader {
     const val LIB_VERSION_MIN = 12
     const val LIB_VERSION_MAX = 17
 
+    private const val MAX_CONCURRENT_LOADS = 4
+    private val loadDispatcher = Dispatchers.IO.limitedParallelism(MAX_CONCURRENT_LOADS)
+
     @Suppress("DEPRECATION")
     private val PACKAGE_FLAGS = PackageManager.GET_CONFIGURATIONS or
         PackageManager.GET_META_DATA or
-        PackageManager.GET_SIGNATURES or
-        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) PackageManager.GET_SIGNING_CERTIFICATES else 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
 
     const val PRIVATE_EXTENSION_EXTENSION = "ext"
 
@@ -97,9 +107,12 @@ object ExtensionLoader {
             getPrivateExtensionDir(context),
             "${extension.packageName}.$PRIVATE_EXTENSION_EXTENSION",
         )
+        val staged = File(target.parentFile, "${target.name}.part")
         return try {
-            target.delete()
-            file.copyAndSetReadOnlyTo(target, overwrite = true)
+            file.copyAndSetReadOnlyTo(staged, overwrite = true)
+            if (!staged.renameTo(target)) {
+                throw IOException("Failed to rename ${staged.name} to ${target.name}")
+            }
             if (currentExtension != null) {
                 ExtensionInstallReceiver.notifyReplaced(context, extension.packageName)
             } else {
@@ -108,8 +121,9 @@ object ExtensionLoader {
             true
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to copy extension file." }
-            target.delete()
             false
+        } finally {
+            staged.delete()
         }
     }
 
@@ -122,59 +136,80 @@ object ExtensionLoader {
      *
      * @param context The application context.
      */
-    suspend fun loadExtensions(context: Context): List<LoadResult> {
+    suspend fun loadExtensions(
+        context: Context,
+        alreadyLoaded: Map<String, Extension.Installed> = emptyMap(),
+    ): List<LoadResult> = withContext(Dispatchers.IO) {
         val pkgManager = context.packageManager
 
-        val installedPkgs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pkgManager.getInstalledPackages(
-                PackageManager.PackageInfoFlags.of(PACKAGE_FLAGS.toLong()),
-            )
-        } else {
-            pkgManager.getInstalledPackages(PACKAGE_FLAGS)
+        val installedPkgsDeferred = async {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pkgManager.getInstalledPackages(
+                    PackageManager.PackageInfoFlags.of(PACKAGE_FLAGS.toLong()),
+                )
+            } else {
+                pkgManager.getInstalledPackages(PACKAGE_FLAGS)
+            }
         }
 
-        val sharedExtPkgs = installedPkgs
+        // Scan private .ext archives once concurrently with getInstalledPackages.
+        val privateExtFiles = getPrivateExtensionDir(context)
+            .listFiles()
+            ?.filter { it.isFile && it.extension == PRIVATE_EXTENSION_EXTENSION }
+            .orEmpty()
+
+        val privateExtPkgs = privateExtFiles
+            .map { file ->
+                async(loadDispatcher) {
+                    // Just in case, since Android 14+ requires them to be read-only
+                    if (file.canWrite()) {
+                        file.setReadOnly()
+                    }
+
+                    val path = file.absolutePath
+                    pkgManager.getPackageArchiveInfo(path, PACKAGE_FLAGS)
+                        ?.apply { applicationInfo!!.fixBasePaths(path) }
+                        ?.takeIf { isPackageAnExtension(it) }
+                        ?.let { ExtensionInfo(packageInfo = it, isShared = false) }
+                }
+            }
+            .awaitAll()
+            .filterNotNull()
+
+        val sharedExtPkgs = installedPkgsDeferred.await()
             .asSequence()
             .filter { isPackageAnExtension(it) }
             .map { ExtensionInfo(packageInfo = it, isShared = true) }
 
-        val privateExtPkgs = getPrivateExtensionDir(context)
-            .listFiles()
-            ?.asSequence()
-            ?.filter { it.isFile && it.extension == PRIVATE_EXTENSION_EXTENSION }
-            ?.mapNotNull {
-                // Just in case, since Android 14+ requires them to be read-only
-                if (it.canWrite()) {
-                    it.setReadOnly()
-                }
+        // Only unambiguous package names are kept, matching the previous singleOrNull lookup.
+        val privateExtPkgsByName = privateExtPkgs
+            .groupBy { it.packageInfo.packageName }
+            .mapNotNull { (packageName, infos) -> infos.singleOrNull()?.let { packageName to it } }
+            .toMap()
 
-                val path = it.absolutePath
-                pkgManager.getPackageArchiveInfo(path, PACKAGE_FLAGS)
-                    ?.apply { applicationInfo!!.fixBasePaths(path) }
-            }
-            ?.filter { isPackageAnExtension(it) }
-            ?.map { ExtensionInfo(packageInfo = it, isShared = false) }
-            ?: emptySequence()
-
-        val extPkgs = (sharedExtPkgs + privateExtPkgs)
+        val extPkgs = (sharedExtPkgs + privateExtPkgs.asSequence())
             // Remove duplicates. Shared takes priority than private by default
             .distinctBy { it.packageInfo.packageName }
             // Compare version number
             .mapNotNull { sharedPkg ->
-                val privatePkg = privateExtPkgs
-                    .singleOrNull { it.packageInfo.packageName == sharedPkg.packageInfo.packageName }
+                val privatePkg = privateExtPkgsByName[sharedPkg.packageInfo.packageName]
                 selectExtensionPackage(sharedPkg, privatePkg)
             }
             .toList()
 
-        if (extPkgs.isEmpty()) return emptyList()
+        if (extPkgs.isEmpty()) return@withContext emptyList()
 
-        // Load each extension concurrently and wait for completion
-        return kotlinx.coroutines.coroutineScope {
-            val deferred = extPkgs.map {
-                async { loadExtension(context, it) }
-            }
-            deferred.awaitAll()
+        // Bound concurrent extension DEX/icon loading to prevent GC spikes during startup.
+        coroutineScope {
+            extPkgs.map {
+                async(loadDispatcher) {
+                    loadExtension(
+                        context = context,
+                        extensionInfo = it,
+                        alreadyLoaded = alreadyLoaded[it.packageInfo.packageName],
+                    )
+                }
+            }.awaitAll()
         }
     }
 
@@ -239,7 +274,11 @@ object ExtensionLoader {
      * @param context The application context.
      * @param extensionInfo The extension to load.
      */
-    private suspend fun loadExtension(context: Context, extensionInfo: ExtensionInfo): LoadResult {
+    private suspend fun loadExtension(
+        context: Context,
+        extensionInfo: ExtensionInfo,
+        alreadyLoaded: Extension.Installed? = null,
+    ): LoadResult {
         val pkgManager = context.packageManager
 
         val pkgInfo = extensionInfo.packageInfo
@@ -259,12 +298,12 @@ object ExtensionLoader {
         // Validate lib version (prefer extensions-lib 17 metadata, fall back to versionName prefix)
         val metadataLibVersion = when (val raw = appInfo.metaData?.get(METADATA_EXTENSION_LIB)) {
             is Int -> raw.takeUnless { it == 0 }?.toDouble()
-            is Float -> raw.takeUnless { it == 0f }?.toDouble()
-            is Double -> raw.takeUnless { it == 0.0 }
-            is String -> raw.trim().toDoubleOrNull()?.takeUnless { it == 0.0 }
+            is Float -> raw.toDouble().takeIf { it.isFinite() && it != 0.0 }
+            is Double -> raw.takeIf { it.isFinite() && it != 0.0 }
+            is String -> raw.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it != 0.0 }
             else -> null
         }
-        val libVersion = metadataLibVersion ?: versionName.substringBeforeLast('.').toDoubleOrNull()
+        val libVersion = metadataLibVersion ?: versionName.substringBeforeLast('.').toDoubleOrNull()?.takeIf { it.isFinite() }
         if (libVersion == null || libVersion < LIB_VERSION_MIN || libVersion > LIB_VERSION_MAX) {
             logcat(LogPriority.WARN) {
                 "Lib version is $libVersion, while only versions " +
@@ -300,6 +339,15 @@ object ExtensionLoader {
         if (!loadNsfwSource && isNsfw) {
             logcat(LogPriority.WARN) { "NSFW extension $pkgName not allowed" }
             return LoadResult.Error
+        }
+
+        if (alreadyLoaded != null &&
+            alreadyLoaded.versionCode == versionCode &&
+            alreadyLoaded.isShared == extensionInfo.isShared &&
+            alreadyLoaded.libVersion == libVersion &&
+            alreadyLoaded.signatureHash == signatures.last()
+        ) {
+            return LoadResult.Success(alreadyLoaded)
         }
 
         val isTorrent = when (val v = appInfo.metaData?.get(METADATA_IS_TORRENT) ?: appInfo.metaData?.get(METADATA_TORRENT)) {

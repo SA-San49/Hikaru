@@ -35,6 +35,8 @@ import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import logcat.LogPriority
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.withIOContext
@@ -71,6 +73,8 @@ class ExternalIntents {
     lateinit var episode: Episode
 
     var animeId: Long? = null
+    private val leaseMutex = Mutex()
+    @Volatile
     private var activeHttpServerLease: HttpServerService.Lease? = null
     var episodeId: Long? = null
 
@@ -94,15 +98,17 @@ class ExternalIntents {
             ?: HosterLoader.getBestVideo(source, hosters)
             ?: throw Exception("Video list is empty")
 
-        releaseHttpServer(context)
         var activeVideo = video
-        if (video.usesHttpServer()) {
-            val lease = HttpServerService.acquire(context, source.id) ?: run {
-                makeErrorToast(context, Exception("Failed to start extension HTTP server."))
-                return null
+        leaseMutex.withLock {
+            releaseHttpServer(context)
+            if (video.usesHttpServer()) {
+                val lease = HttpServerService.acquire(context, source.id) ?: run {
+                    makeErrorToast(context, Exception("Failed to start extension HTTP server."))
+                    return null
+                }
+                activeHttpServerLease = lease
+                activeVideo = video.copyHttpServer(lease.port)
             }
-            activeHttpServerLease = lease
-            activeVideo = video.copyHttpServer(lease.port)
         }
 
         return try {

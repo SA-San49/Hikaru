@@ -1036,7 +1036,7 @@ class AnimeScreenModel(
                         launch {
                             val keywords = eu.kanade.tachiyomi.util.lang.StringSimilarity.getSearchKeywords(anime.title)
                             try {
-                                val searchResult = source.getSearchAnime(1, keywords, source.getFilterList())
+                                val searchResult = source.getSearchAnime(1, keywords, AnimeFilterList())
                                 val domainAnimes = searchResult.animes
                                     .take(12)
                                     .map { async { networkToLocalAnime.await(it.toDomainAnime(anime.source)) } }
@@ -1431,7 +1431,12 @@ class AnimeScreenModel(
 
         try {
             withIOContext {
-                val episodes = state.source.getEpisodeList(state.anime.toSAnime())
+                val episodes = state.source.getAnimeEpisodeUpdate(
+                    anime = state.anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                ).episodes
                 val newEpisodes = syncEpisodesWithSource.await(episodes, state.anime, state.source, manualFetch)
                 if (manualFetch) downloadNewEpisodes(newEpisodes)
             }
@@ -1474,7 +1479,12 @@ class AnimeScreenModel(
         if (episodes.isEmpty()) {
             val source = sourceManager.getOrStub(season.anime.source)
             try {
-                val fetched = source.getEpisodeList(season.anime.toSAnime())
+                val fetched = source.getAnimeEpisodeUpdate(
+                    anime = season.anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                ).episodes
                 syncEpisodesWithSource.await(fetched, season.anime, source, false)
                 episodes = getAnimeAndEpisodesAndSeasons.awaitEpisodes(season.anime.id)
             } catch (e: Exception) {
