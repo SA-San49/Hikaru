@@ -1486,6 +1486,7 @@ class PlayerActivity : BaseActivity() {
                                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             }
                             SingleActionGesture.Custom -> {
+                                lastMpvKeyEventMs = SystemClock.elapsedRealtime()
                                 MPVLib.command(arrayOf("keypress", CustomKeyCodes.MediaPlay.keyCode))
                             }
 
@@ -1515,6 +1516,7 @@ class PlayerActivity : BaseActivity() {
                                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             }
                             SingleActionGesture.Custom -> {
+                                lastMpvKeyEventMs = SystemClock.elapsedRealtime()
                                 MPVLib.command(arrayOf("keypress", CustomKeyCodes.MediaPlay.keyCode))
                             }
 
@@ -1532,6 +1534,7 @@ class PlayerActivity : BaseActivity() {
                                 viewModel.pauseUnpause()
                             }
                             SingleActionGesture.Custom -> {
+                                lastMpvKeyEventMs = SystemClock.elapsedRealtime()
                                 MPVLib.command(arrayOf("keypress", CustomKeyCodes.MediaPrevious.keyCode))
                             }
 
@@ -1549,6 +1552,7 @@ class PlayerActivity : BaseActivity() {
                                 viewModel.pauseUnpause()
                             }
                             SingleActionGesture.Custom -> {
+                                lastMpvKeyEventMs = SystemClock.elapsedRealtime()
                                 MPVLib.command(arrayOf("keypress", CustomKeyCodes.MediaNext.keyCode))
                             }
 
