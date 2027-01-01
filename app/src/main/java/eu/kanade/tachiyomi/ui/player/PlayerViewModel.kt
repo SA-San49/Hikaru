@@ -446,6 +446,16 @@ class PlayerViewModel @JvmOverloads constructor(
 
     fun isLiveStreamMode(): Boolean = directLiveMode
 
+    /** Resets direct/IPTV/live state when a singleTask PlayerActivity switches to an episode intent. */
+    fun clearDirectVideoMode() {
+        directVideoMode = false
+        directIptvMode = false
+        directLiveMode = false
+        directBaseUrl = ""
+        directHeaders = null
+        telegramQualityManuallySelected = false
+    }
+
     private fun isSupportedDirectUrl(url: String): Boolean =
         url.startsWith("http", ignoreCase = true) ||
             url.startsWith("rtsp", ignoreCase = true) ||

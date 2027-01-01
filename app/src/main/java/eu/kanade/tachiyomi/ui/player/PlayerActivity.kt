@@ -411,6 +411,7 @@ class PlayerActivity : BaseActivity() {
             finish()
             return
         }
+        exitIptvModeForEpisode()
         NotificationReceiver.dismissNotification(
             this,
             animeId.hashCode(),
@@ -1831,8 +1832,19 @@ class PlayerActivity : BaseActivity() {
                     }
                 }
                 if (player.isExiting || !player.initialized || playerLoadSeq.get() != loadId) return@launch
-                val targetUrl = proxyReg?.proxyUrl ?: parseVideoUrl(video.videoUrl)
-                MPVLib.command(arrayOf("loadfile", targetUrl))
+                val isTorrent = video.videoUrl.startsWith(TorrentServerUtils.hostUrl) ||
+                    video.videoUrl.startsWith("magnet") ||
+                    video.videoUrl.endsWith(".torrent")
+                if (isTorrent) {
+                    launchIO {
+                        TorrentServerService.start()
+                        TorrentServerService.wait(10)
+                        torrentLinkHandler(video.videoUrl, video.quality)
+                    }
+                } else {
+                    val targetUrl = proxyReg?.proxyUrl ?: parseVideoUrl(video.videoUrl)
+                    MPVLib.command(arrayOf("loadfile", targetUrl))
+                }
             } }
             updateDiscordRPC(exitingPlayer = false)
             return
@@ -2127,6 +2139,37 @@ class PlayerActivity : BaseActivity() {
                         viewModel.updateIsLoadingEpisode(false)
                         viewModel.isLoading.update { false }
                         showToast(deadProxyError?.userMessage() ?: "Channel timed out or may be offline / geo-blocked")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun exitIptvModeForEpisode() {
+        viewModel.clearDirectVideoMode()
+        stopIptvWatchdog()
+        stopIptvCatchUp()
+        val staleSid = synchronized(proxySessionLock) {
+            playerLoadSeq.incrementAndGet()
+            iptvProxySessionId.also { iptvProxySessionId = null }
+        }
+        if (!staleSid.isNullOrBlank()) {
+            IptvWorkScheduler.runCleanupAsync { IptvHttpProxy.unregister(staleSid) }
+        }
+        iptvChannelId = null
+        iptvDirectFallbackUsed = false
+        iptvReconnectAttempts = 0
+        iptvLastVideoUrl = null
+        IptvWorkScheduler.clearPlayerLaunching()
+        if (iptvSessionEntered) {
+            iptvSessionEntered = false
+            IptvWorkScheduler.exitPlayerSession()
+        }
+        if (iptvLivePropsApplied && !mpvControlExecutor.isShutdown) {
+            runCatching {
+                lifecycleScope.launch(mpvControlDispatcher) {
+                    if (!player.isExiting && player.initialized) {
+                        restoreNonLiveMpvOptions()
                     }
                 }
             }
