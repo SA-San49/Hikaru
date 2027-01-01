@@ -182,6 +182,7 @@ class PlayerActivity : BaseActivity() {
     private var pipReceiver: BroadcastReceiver? = null
     private var httpServerLease: HttpServerService.Lease? = null
     private var httpServerRequestVersion: Long = 0L
+    @Volatile
     private var currentHttpServerVideo: Video? = null
 
     val isTv by lazy {
@@ -955,7 +956,7 @@ class PlayerActivity : BaseActivity() {
                 viewModel.loadChapters()
                 viewModel.updateChapter(0)
             }
-            "track-list" -> viewModel.loadTracks()
+            "track-list" -> viewModel.loadTracks(currentHttpServerVideo)
         }
     }
 
@@ -1547,7 +1548,6 @@ class PlayerActivity : BaseActivity() {
                             if (previousLease != null && previousLease != lease) {
                                 HttpServerService.release(this@PlayerActivity, previousLease)
                             }
-                            viewModel.updateActiveVideoForHttpServer(rewrittenVideo)
                             setVideo(rewrittenVideo, position)
                         }
                     } else {
@@ -1933,7 +1933,7 @@ class PlayerActivity : BaseActivity() {
     private fun setupTracks() {
         if (player.isExiting) return
         viewModel.isLoadingTracks.update { _ -> false }
-        viewModel.loadTracks()
+        viewModel.loadTracks(currentHttpServerVideo)
     }
 
     private fun setupChapters() {

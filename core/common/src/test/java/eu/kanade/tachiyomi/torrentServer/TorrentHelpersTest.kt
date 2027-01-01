@@ -5,7 +5,10 @@ import eu.kanade.tachiyomi.torrentServer.model.Torrent
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.DynamicTest
 import org.junit.jupiter.api.DynamicTest.dynamicTest
+import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
 class TorrentHelpersTest {
@@ -60,6 +63,37 @@ class TorrentHelpersTest {
         return testCases.map {
             dynamicTest(it.inputFile) { testBody(it) }
         }
+    }
+
+    @Test
+    fun testUtf8OverridesPreferredOverLegacyBytes() {
+        val out = ByteArrayOutputStream()
+        fun writeRaw(s: String) = out.write(s.toByteArray(Charsets.US_ASCII))
+        fun writeBytes(bytes: ByteArray) {
+            writeRaw("${bytes.size}:")
+            out.write(bytes)
+        }
+        val invalidUtf8 = byteArrayOf(0xFF.toByte(), 0xFE.toByte())
+        val utf8Title = "アニメ".toByteArray(Charsets.UTF_8)
+        val utf8Dir = "第1話".toByteArray(Charsets.UTF_8)
+        val utf8File = "video.mkv".toByteArray(Charsets.UTF_8)
+
+        writeRaw("d4:infod")
+        writeRaw("5:filesld6:lengthi100e4:pathl")
+        writeBytes(invalidUtf8)
+        writeRaw("e10:path.utf-8l")
+        writeBytes(utf8Dir)
+        writeBytes(utf8File)
+        writeRaw("eee4:name")
+        writeBytes(invalidUtf8)
+        writeRaw("10:name.utf-8")
+        writeBytes(utf8Title)
+        writeRaw("ee")
+
+        val torrent = TorrentHelpers.parseTorrentDetailsFromTorrentFileContent(ByteArrayInputStream(out.toByteArray()))
+        assertEquals("アニメ", torrent.title)
+        assertEquals(100L, torrent.torrent_size)
+        assertEquals(listOf(FileStat(id = 1, path = "第1話/video.mkv", length = 100L)), torrent.file_stats)
     }
 
     private fun getTestResource(relativeResourcePath: String): InputStream {

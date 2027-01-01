@@ -108,7 +108,16 @@ object ExtensionLoader {
             getPrivateExtensionDir(context),
             "${extension.packageName}.$PRIVATE_EXTENSION_EXTENSION",
         )
-        val staged = File(target.parentFile, "${target.name}.part")
+        val parentDir = target.parentFile ?: run {
+            logcat(LogPriority.ERROR) { "Missing parent directory for extension target ${target.name}" }
+            return false
+        }
+        parentDir.mkdirs()
+        if (target.canonicalFile.parentFile != parentDir.canonicalFile) {
+            logcat(LogPriority.ERROR) { "Invalid extension target path: ${target.name}" }
+            return false
+        }
+        val staged = File.createTempFile("${target.name}.", ".part", parentDir)
         return try {
             file.copyAndSetReadOnlyTo(staged, overwrite = true)
             if (!staged.renameTo(target)) {

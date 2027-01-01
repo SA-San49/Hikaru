@@ -83,9 +83,10 @@ interface AnimeSource {
         fetchDetails: Boolean,
         fetchEpisodes: Boolean,
     ): SAnimeEpisodeUpdate {
+        val originalFetchType = anime.fetch_type
         val updatedAnime = if (fetchDetails) getAnimeDetails(anime) else anime
-        val typeChanged = fetchDetails && updatedAnime.fetch_type != anime.fetch_type
-        val newEpisodes = if (fetchEpisodes && !typeChanged) getEpisodeList(updatedAnime) else episodes
+        val typeChanged = fetchDetails && updatedAnime.fetch_type != originalFetchType
+        val newEpisodes = if (fetchEpisodes && !typeChanged) getEpisodeList(anime) else episodes
         return SAnimeEpisodeUpdate(updatedAnime, newEpisodes)
     }
 
@@ -102,9 +103,10 @@ interface AnimeSource {
         fetchDetails: Boolean,
         fetchSeasons: Boolean,
     ): SAnimeSeasonUpdate {
+        val originalFetchType = anime.fetch_type
         val updatedAnime = if (fetchDetails) getAnimeDetails(anime) else anime
-        val typeChanged = fetchDetails && updatedAnime.fetch_type != anime.fetch_type
-        val newSeasons = if (fetchSeasons && !typeChanged) getSeasonList(updatedAnime) else seasons
+        val typeChanged = fetchDetails && updatedAnime.fetch_type != originalFetchType
+        val newSeasons = if (fetchSeasons && !typeChanged) getSeasonList(anime) else seasons
         return SAnimeSeasonUpdate(updatedAnime, newSeasons)
     }
 

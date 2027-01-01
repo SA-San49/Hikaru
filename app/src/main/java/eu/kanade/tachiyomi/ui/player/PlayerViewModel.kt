@@ -616,9 +616,10 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     private var trackLoadingJob: Job? = null
-    fun loadTracks() {
+    fun loadTracks(activeVideoOverride: Video? = null) {
         trackLoadingJob?.cancel()
         trackLoadingJob = viewModelScope.launch {
+            val activeVideo = activeVideoOverride ?: currentVideo.value
             val possibleTrackTypes = listOf("audio", "sub")
             val subTracks = mutableListOf<VideoTrack>()
             val audioTracks = mutableListOf<VideoTrack>(
@@ -630,14 +631,14 @@ class PlayerViewModel @JvmOverloads constructor(
                 val mpvSubNameToId = mutableMapOf<String, Int>()
                 val mpvAudioNameToId = mutableMapOf<String, Int>()
 
-                val externalSubUrls = currentVideo.value?.subtitleTracks?.flatMap { sub ->
+                val externalSubUrls = activeVideo?.subtitleTracks?.flatMap { sub ->
                     val resolvedUrl = _subtitleTracks.value
                         .filterIsInstance<VideoTrack.External>()
                         .find { it.url == sub.url }?.resolvedUrl
                     listOfNotNull(sub.url, resolvedUrl)
                 }?.toSet().orEmpty()
 
-                val externalAudioUrls = currentVideo.value?.audioTracks?.flatMap { audio ->
+                val externalAudioUrls = activeVideo?.audioTracks?.flatMap { audio ->
                     val resolvedUrl = _audioTracks.value
                         .filterIsInstance<VideoTrack.External>()
                         .find { it.url == audio.url }?.resolvedUrl
@@ -676,7 +677,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
 
                 val videoFilename = DiskUtil.buildValidFilename(currentEpisode.value?.name ?: "")
-                currentVideo.value?.subtitleTracks?.forEachIndexed { index, sub ->
+                activeVideo?.subtitleTracks?.forEachIndexed { index, sub ->
                     val cleanLang = if (sub.url.startsWith("content://") || sub.url.startsWith("file://")) {
                         sub.lang.removePrefix(videoFilename).trimStart('.')
                     } else {
@@ -705,7 +706,7 @@ class PlayerViewModel @JvmOverloads constructor(
                     )
                 }
 
-                currentVideo.value?.audioTracks?.forEachIndexed { index, audio ->
+                activeVideo?.audioTracks?.forEachIndexed { index, audio ->
                     val resolvedUrl = _audioTracks.value
                         .filterIsInstance<VideoTrack.External>()
                         .find { it.index == index }?.resolvedUrl
@@ -1119,7 +1120,7 @@ class PlayerViewModel @JvmOverloads constructor(
                 thumbnailFetchJob?.cancel()
                 thumbnailFetchJob = viewModelScope.launchIO {
                     try {
-                        val thumbnail = Bitmap.createBitmap(tileBitmap, info.x, info.y, info.width, info.height)
+                        val thumbnail = cropThumbnailTile(tileBitmap, info) ?: return@launchIO
                         val imageBitmap = thumbnail.asImageBitmap()
                         _thumbnailImage.update { _ -> imageBitmap }
                     } catch (e: Exception) {
@@ -1142,7 +1143,7 @@ class PlayerViewModel @JvmOverloads constructor(
                             synchronized(thumbnailTileCache) {
                                 thumbnailTileCache[info.imageIndex] = bitmap
                             }
-                            val thumbnail = Bitmap.createBitmap(bitmap, info.x, info.y, info.width, info.height)
+                            val thumbnail = cropThumbnailTile(bitmap, info) ?: return@launchIO
                             val imageBitmap = thumbnail.asImageBitmap()
                             _thumbnailImage.update { _ -> imageBitmap }
                         }
@@ -2369,10 +2370,6 @@ class PlayerViewModel @JvmOverloads constructor(
         return true
     }
 
-    fun updateActiveVideoForHttpServer(video: Video) {
-        _currentVideo.update { _ -> video }
-    }
-
     fun setCurrentVideoError() {
         val (hosterIdx, videoIdx) = selectedHosterVideoIndex.value
         if (hosterIdx == -1 || videoIdx == -1) return
@@ -3270,6 +3267,16 @@ class PlayerViewModel @JvmOverloads constructor(
         data class SetCoverResult(val result: SetAsCover) : Event()
         data class SavedImage(val result: SaveImageResult) : Event()
         data class ShareImage(val uri: Uri, val seconds: String) : Event()
+    }
+
+    private fun cropThumbnailTile(bitmap: Bitmap, info: eu.kanade.tachiyomi.animesource.model.TileInfo): Bitmap? {
+        val (scaleX, scaleY) = AnimeHttpSource.getImageTileScale(bitmap)
+        val x = (info.x * scaleX).toInt().coerceIn(0, (bitmap.width - 1).coerceAtLeast(0))
+        val y = (info.y * scaleY).toInt().coerceIn(0, (bitmap.height - 1).coerceAtLeast(0))
+        val width = (info.width * scaleX).toInt().coerceAtLeast(1).coerceAtMost(bitmap.width - x)
+        val height = (info.height * scaleY).toInt().coerceAtLeast(1).coerceAtMost(bitmap.height - y)
+        if (width <= 0 || height <= 0 || x + width > bitmap.width || y + height > bitmap.height) return null
+        return Bitmap.createBitmap(bitmap, x, y, width, height)
     }
 
     suspend fun loadThumbnails(video: Video, source: AnimeSource?) {

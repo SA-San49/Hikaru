@@ -86,6 +86,7 @@ class HttpServerService : Service() {
         var reusePort: Int? = null
         var pendingToStart: PendingStart? = null
         var startNewServer = false
+        var pendingStarterId = -1L
         synchronized(lock) {
             val pending = pendingStarts[requestId]
             if (pending == null || pending.cancelled || pending.sourceId != sourceId) {
@@ -105,7 +106,9 @@ class HttpServerService : Service() {
                     }
                     val waitingList = startingSources.getOrPut(sourceId) { ArrayList() }
                     if (!activeStarters.containsKey(sourceId)) {
-                        activeStarters[sourceId] = this
+                        val starterId = nextStarterId.incrementAndGet()
+                        activeStarters[sourceId] = ActiveStarter(starterId = starterId, ownerService = this)
+                        pendingStarterId = starterId
                         startNewServer = true
                     }
                     pending.ownerService = this
@@ -126,15 +129,16 @@ class HttpServerService : Service() {
         }
 
         if (startNewServer) {
+            val starterId = pendingStarterId
             serviceScope.launch {
-                startSourceServer(sourceId)
+                startSourceServer(sourceId, starterId)
             }
         }
 
         return START_STICKY
     }
 
-    private fun startSourceServer(sourceId: Long) {
+    private fun startSourceServer(sourceId: Long, starterId: Long) {
         var completed = false
         var createdServer: HttpServer? = null
         try {
@@ -153,7 +157,7 @@ class HttpServerService : Service() {
             if (server == null) {
                 logcat(LogPriority.WARN) { "Source $sourceId did not provide an HttpServer instance" }
                 completed = true
-                completeStartingSource(sourceId, null, null)
+                completeStartingSource(sourceId, starterId, null, null)
                 return
             }
             createdServer = server
@@ -182,26 +186,26 @@ class HttpServerService : Service() {
 
             completed = true
             if (listeningPort == null) {
-                completeStartingSource(sourceId, null, null)
+                completeStartingSource(sourceId, starterId, null, null)
             } else {
-                completeStartingSource(sourceId, server, listeningPort)
+                completeStartingSource(sourceId, starterId, server, listeningPort)
             }
         } finally {
             if (!completed) {
                 createdServer?.let { runCatching { it.stop() } }
-                completeStartingSource(sourceId, null, null)
+                completeStartingSource(sourceId, starterId, null, null)
             }
         }
     }
 
-    private fun completeStartingSource(sourceId: Long, server: HttpServer?, boundPort: Int?) {
+    private fun completeStartingSource(sourceId: Long, starterId: Long, server: HttpServer?, boundPort: Int?) {
         val toComplete: List<PendingStart>
         val activeLeases = HashSet<Long>()
         var stopNewServer = false
         var supersededByNewStarter = false
         synchronized(lock) {
             val currentStarter = activeStarters[sourceId]
-            if (currentStarter != null && currentStarter !== this) {
+            if (currentStarter == null || currentStarter.ownerService !== this || currentStarter.starterId != starterId) {
                 supersededByNewStarter = true
                 toComplete = emptyList()
                 stopNewServer = server != null
@@ -268,6 +272,7 @@ class HttpServerService : Service() {
                 startingSources[removed.sourceId]?.remove(removed)
                 if (startingSources[removed.sourceId]?.isEmpty() == true) {
                     startingSources.remove(removed.sourceId)
+                    activeStarters.remove(removed.sourceId)
                 }
             }
             removed
@@ -382,7 +387,7 @@ class HttpServerService : Service() {
                     startingSources.remove(pending.sourceId)
                 }
             }
-            activeStarters.entries.removeAll { it.value === this }
+            activeStarters.entries.removeAll { it.value.ownerService === this }
             waitersToFail = ownedWaiters
         }
         toStop.forEach { runCatching { it.stop() } }
@@ -407,6 +412,11 @@ class HttpServerService : Service() {
         @Volatile var ownerService: HttpServerService? = null,
     )
 
+    private class ActiveStarter(
+        val starterId: Long,
+        val ownerService: HttpServerService,
+    )
+
     private class PendingStart(
         val requestId: Long,
         val sourceId: Long,
@@ -427,10 +437,11 @@ class HttpServerService : Service() {
         private val lock = Any()
         private val nextRequestId = AtomicLong(0L)
         private val nextLeaseToken = AtomicLong(0L)
+        private val nextStarterId = AtomicLong(0L)
         private val servers = HashMap<Long, ServerEntry>()
         private val pendingStarts = HashMap<Long, PendingStart>()
         private val startingSources = HashMap<Long, MutableList<PendingStart>>()
-        private val activeStarters = HashMap<Long, HttpServerService>()
+        private val activeStarters = HashMap<Long, ActiveStarter>()
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()
@@ -524,6 +535,7 @@ class HttpServerService : Service() {
                     }
                     if (waiting.isEmpty()) {
                         startingSources.remove(sourceId)
+                        activeStarters.remove(sourceId)
                     }
                 }
                 val entry = servers[sourceId]

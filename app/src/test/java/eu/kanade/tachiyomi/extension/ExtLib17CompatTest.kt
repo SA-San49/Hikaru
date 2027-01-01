@@ -1,6 +1,10 @@
 package eu.kanade.tachiyomi.extension
 
+import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeRelation
+import eu.kanade.tachiyomi.animesource.model.FetchType
+import eu.kanade.tachiyomi.animesource.model.SEpisode
+import kotlinx.coroutines.runBlocking
 import eu.kanade.tachiyomi.animesource.model.HttpServer
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SAnimeEpisodeUpdate
@@ -115,5 +119,68 @@ class ExtLib17CompatTest {
         assertEquals(1, relation.animes.size)
         assertEquals("Hikaru", epUpdate.anime.title)
         assertEquals(1, seasonUpdate.seasons.size)
+    }
+
+    @Test
+    fun animeEpisodeUpdateUsesOriginalAnimeWhenDetailsLacksUrl() = runBlocking {
+        val original = SAnime.create().apply {
+            url = "/anime/original"
+            title = "Original Title"
+            fetch_type = FetchType.Episodes
+        }
+        var receivedEpisodeUrl: String? = null
+        val source = object : AnimeSource {
+            override val id = 1L
+            override val name = "Test"
+            override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+                return SAnime.create().apply {
+                    title = "Updated Title"
+                    fetch_type = FetchType.Episodes
+                }
+            }
+            override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+                receivedEpisodeUrl = anime.url
+                return listOf(SEpisode.create().apply { url = "/ep/1"; name = "Ep 1" })
+            }
+        }
+        val result = source.getAnimeEpisodeUpdate(
+            anime = original,
+            episodes = emptyList(),
+            fetchDetails = true,
+            fetchEpisodes = true,
+        )
+        assertEquals("/anime/original", receivedEpisodeUrl)
+        assertEquals("Updated Title", result.anime.title)
+        assertEquals(1, result.episodes.size)
+    }
+
+    @Test
+    fun animeEpisodeUpdateDetectsInPlaceFetchTypeChange() = runBlocking {
+        val original = SAnime.create().apply {
+            url = "/anime/in-place"
+            title = "In Place"
+            fetch_type = FetchType.Episodes
+        }
+        var episodeListCalled = false
+        val source = object : AnimeSource {
+            override val id = 2L
+            override val name = "TestInPlace"
+            override suspend fun getAnimeDetails(anime: SAnime): SAnime {
+                anime.fetch_type = FetchType.Seasons
+                return anime
+            }
+            override suspend fun getEpisodeList(anime: SAnime): List<SEpisode> {
+                episodeListCalled = true
+                return emptyList()
+            }
+        }
+        val result = source.getAnimeEpisodeUpdate(
+            anime = original,
+            episodes = emptyList(),
+            fetchDetails = true,
+            fetchEpisodes = true,
+        )
+        assertFalse(episodeListCalled)
+        assertEquals(FetchType.Seasons, result.anime.fetch_type)
     }
 }

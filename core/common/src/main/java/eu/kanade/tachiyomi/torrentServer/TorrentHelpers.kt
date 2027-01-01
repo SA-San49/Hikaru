@@ -16,7 +16,7 @@ object TorrentHelpers {
         try {
             val parsed = BencodeParser.parse(torrentFileContent) as BencodeValue.Dictionary
             val infoDictionary = parsed.getByString("info") as BencodeValue.Dictionary
-            val title = (infoDictionary.getByString("name") as BencodeValue.ByteString).toUTF8String()
+            val title = readUtf8Field(infoDictionary, "name")
             val hash = calculateInfoHash(infoDictionary)
 
             val trackers = ArrayList<String>()
@@ -45,9 +45,7 @@ object TorrentHelpers {
                         val fileAsDict = file as BencodeValue.Dictionary
                         val fileSize = (fileAsDict.getByString("length") as BencodeValue.Integer).value
                         require(fileSize >= 0L) { "Negative torrent file length" }
-                        val filePath = (fileAsDict.getByString("path") as BencodeValue.List).value.joinToString("/") {
-                            (it as BencodeValue.ByteString).toUTF8String()
-                        }
+                        val filePath = readUtf8Path(fileAsDict)
                         totalSizeAcc = try {
                             Math.addExact(totalSizeAcc, fileSize)
                         } catch (e: ArithmeticException) {
@@ -73,6 +71,36 @@ object TorrentHelpers {
             )
         } catch (e: ClassCastException) {
             throw IllegalArgumentException("Invalid torrent file", e)
+        }
+    }
+
+    private fun readUtf8Field(dict: BencodeValue.Dictionary, key: String): String {
+        val utf8Override = dict.getByString("$key.utf-8") as? BencodeValue.ByteString
+        if (utf8Override != null) {
+            try {
+                return utf8Override.toUTF8String()
+            } catch (_: CharacterCodingException) {
+                // Fall back to legacy field below.
+            }
+        }
+        return (dict.getByString(key) as BencodeValue.ByteString).toUTF8String()
+    }
+
+    private fun readUtf8Path(fileDict: BencodeValue.Dictionary): String {
+        val utf8Override = fileDict.getByString("path.utf-8") as? BencodeValue.List
+        if (utf8Override != null) {
+            try {
+                return utf8Override.value.joinToString("/") {
+                    (it as BencodeValue.ByteString).toUTF8String()
+                }
+            } catch (_: CharacterCodingException) {
+                // Fall back to legacy field below.
+            } catch (_: ClassCastException) {
+                // Fall back to legacy field below.
+            }
+        }
+        return (fileDict.getByString("path") as BencodeValue.List).value.joinToString("/") {
+            (it as BencodeValue.ByteString).toUTF8String()
         }
     }
 

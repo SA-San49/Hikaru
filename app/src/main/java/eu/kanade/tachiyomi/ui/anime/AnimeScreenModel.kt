@@ -1061,14 +1061,22 @@ class AnimeScreenModel(
                         // 3. Official Related (Source Provided)
                         launch {
                             try {
+                                val accumulated = mutableListOf<tachiyomi.domain.anime.model.Anime>()
+                                val seenUrls = HashSet<String>()
                                 getRelatedAnime.subscribe(anime).collect { (_, animes) ->
                                     if (animes.isNotEmpty()) {
-                                        kotlinx.coroutines.coroutineScope {
-                                            val domainAnimes = animes
-                                                .take(12)
-                                                .map { async { networkToLocalAnime.await(it.toDomainAnime(anime.source)) } }
-                                                .awaitAll()
-                                            updateSection(SuggestionSection.Type.Source, domainAnimes)
+                                        val remaining = (12 - accumulated.size).coerceAtLeast(0)
+                                        val fresh = animes
+                                            .filter { seenUrls.add(it.url) }
+                                            .take(remaining)
+                                        if (fresh.isNotEmpty()) {
+                                            kotlinx.coroutines.coroutineScope {
+                                                val domainAnimes = fresh
+                                                    .map { async { networkToLocalAnime.await(it.toDomainAnime(anime.source)) } }
+                                                    .awaitAll()
+                                                accumulated.addAll(domainAnimes)
+                                                updateSection(SuggestionSection.Type.Source, accumulated.toList())
+                                            }
                                         }
                                     }
                                 }

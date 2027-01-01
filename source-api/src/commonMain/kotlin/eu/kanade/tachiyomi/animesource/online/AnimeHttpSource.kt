@@ -36,6 +36,8 @@ import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.URISyntaxException
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.WeakHashMap
 
 /**
  * A simple implementation for sources from a website.
@@ -664,6 +666,11 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         }
         val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
+        if (bitmap != null && sampleSize > 1) {
+            val scaleX = bitmap.width.toFloat() / bounds.outWidth.toFloat()
+            val scaleY = bitmap.height.toFloat() / bounds.outHeight.toFloat()
+            recordImageTileScale(bitmap, scaleX, scaleY)
+        }
         currentCoroutineContext().ensureActive()
         return bitmap
     }
@@ -853,4 +860,16 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         this.delegate = delegate
     }
     // EXH <--
+
+    companion object {
+        private val tileScales = Collections.synchronizedMap(WeakHashMap<Bitmap, Pair<Float, Float>>())
+
+        private fun recordImageTileScale(bitmap: Bitmap, scaleX: Float, scaleY: Float) {
+            tileScales[bitmap] = scaleX to scaleY
+        }
+
+        fun getImageTileScale(bitmap: Bitmap): Pair<Float, Float> {
+            return tileScales[bitmap] ?: (1f to 1f)
+        }
+    }
 }
