@@ -1686,6 +1686,7 @@ class PlayerActivity : BaseActivity() {
         MPVLib.setOptionString("demuxer-lavf-analyzeduration", TG_LAVF_ANALYZE_SECS)
         MPVLib.setOptionString("demuxer-lavf-o", "fflags=+fastseek")
         MPVLib.setOptionString(
+            "stream-lavf-o",
             "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2",
         )
         MPVLib.setPropertyString("cache", "yes")
