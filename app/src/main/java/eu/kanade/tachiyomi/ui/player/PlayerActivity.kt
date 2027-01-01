@@ -2074,9 +2074,10 @@ class PlayerActivity : BaseActivity() {
         setupChapters()
         ensureRealVideoTrackSelected()
         setupTracks()
-        val loadedDuration = refreshDurationFromMpv()
+        val expectedLoadVersion = synchronized(httpServerLock) { videoLoadVersion }
+        val loadedDuration = refreshDurationFromMpv(expectedLoadVersion)
         if (loadedDuration == null || loadedDuration <= 0.0) {
-            scheduleDurationRefresh()
+            scheduleDurationRefresh(expectedLoadVersion)
         }
         viewModel.isLoading.update { viewModel.pausedForCache.value }
         val activeVideoUrl = viewModel.currentVideo.value?.videoUrl.orEmpty()
@@ -2140,26 +2141,41 @@ class PlayerActivity : BaseActivity() {
         viewModel.duration.update { seconds }
     }
 
-    private fun refreshDurationFromMpv(): Double? {
+    private fun refreshDurationFromMpv(
+        expectedLoadVersion: Long = synchronized(httpServerLock) { videoLoadVersion },
+    ): Double? {
         if (!player.initialized || player.isExiting) return null
         val doubleDuration = MPVLib.getPropertyDouble("duration")
             ?.takeIf { it.isFinite() && it > 0.0 }
         val resolved = doubleDuration
             ?: MPVLib.getPropertyInt("duration")?.takeIf { it > 0 }?.toDouble()
         if (resolved != null) {
-            updateDurationFromMpv(resolved)
+            synchronized(videoLoadLock) {
+                val stillCurrent = synchronized(httpServerLock) {
+                    !isDestroyed && !player.isExiting && videoLoadVersion == expectedLoadVersion
+                }
+                if (!stillCurrent) return null
+                updateDurationFromMpv(resolved)
+            }
         }
         return resolved
     }
 
-    private fun scheduleDurationRefresh() {
-        val expectedLoadVersion = synchronized(httpServerLock) { videoLoadVersion }
+    private fun scheduleDurationRefresh(
+        expectedLoadVersion: Long = synchronized(httpServerLock) { videoLoadVersion },
+    ) {
+        val stillCurrentBeforeLaunch = synchronized(httpServerLock) {
+            !isDestroyed && !player.isExiting && videoLoadVersion == expectedLoadVersion
+        }
+        if (!stillCurrentBeforeLaunch) return
         val newJob = lifecycleScope.launchIO {
             var tries = 0
             while (tries < DURATION_POLL_ATTEMPTS && !player.isExiting) {
-                val stillCurrent = synchronized(httpServerLock) { videoLoadVersion == expectedLoadVersion }
+                val stillCurrent = synchronized(httpServerLock) {
+                    !isDestroyed && !player.isExiting && videoLoadVersion == expectedLoadVersion
+                }
                 if (!stillCurrent) break
-                val current = refreshDurationFromMpv()
+                val current = refreshDurationFromMpv(expectedLoadVersion)
                 if (current != null && current > 0.0) break
                 delay(DURATION_POLL_DELAY_MS)
                 tries++
