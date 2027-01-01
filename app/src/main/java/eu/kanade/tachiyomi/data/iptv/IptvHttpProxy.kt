@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.data.iptv
 
+import android.os.Process
 import android.util.Base64
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import okhttp3.Call
@@ -153,12 +154,21 @@ object IptvHttpProxy {
 
     private val workers = ThreadPoolExecutor(
         4,
-        64,
+        24,
         30L,
         TimeUnit.SECONDS,
         SynchronousQueue(),
     ) { r ->
-        Thread(r, "hikaru-iptv-proxy").apply { isDaemon = true }
+        Thread(
+            {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_LESS_FAVORABLE) }
+                r.run()
+            },
+            "hikaru-iptv-proxy",
+        ).apply {
+            isDaemon = true
+            priority = (Thread.NORM_PRIORITY - 1).coerceAtLeast(Thread.MIN_PRIORITY)
+        }
     }
 
     data class Registration(val sessionId: String, val proxyUrl: String)
@@ -316,6 +326,7 @@ object IptvHttpProxy {
                 boundPort = ss.localPort
                 val acceptThread = Thread(
                     {
+                        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_LESS_FAVORABLE) }
                         while (!ss.isClosed) {
                             val socket = runCatching { ss.accept() }.getOrNull() ?: break
                             runCatching {

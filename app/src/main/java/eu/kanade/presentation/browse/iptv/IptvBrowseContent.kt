@@ -25,6 +25,8 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -59,7 +61,9 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -93,11 +97,16 @@ import eu.kanade.tachiyomi.data.iptv.IptvRepository
 import eu.kanade.tachiyomi.data.iptv.IptvSortOrder
 import eu.kanade.tachiyomi.data.iptv.IptvStreamTypeFilter
 import eu.kanade.tachiyomi.data.iptv.IptvViewMode
+import eu.kanade.tachiyomi.data.iptv.IptvWorkScheduler
 import eu.kanade.tachiyomi.ui.player.PlayerActivity
 import eu.kanade.tachiyomi.util.system.copyToClipboard
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -111,6 +120,10 @@ import java.util.Locale
 private const val GROUP_ALL_SENTINEL = "__iptv_all_groups__"
 private const val SEARCH_DEBOUNCE_MS = 150L
 private const val MIN_QUALITY_LOW_BITRATE_HIGHLIGHT = 0
+private const val INITIAL_RENDER_LIMIT = 90
+private const val RENDER_PAGE_STEP = 90
+private const val RENDER_PREFETCH_THRESHOLD = 20
+private const val INDEX_CHUNK_SIZE = 512
 
 private enum class IptvScopeFilter(val label: String) {
     ALL("All"),
@@ -309,41 +322,68 @@ fun IptvBrowseContent(
         if (selectedRepoId != null && visibleRepos.none { it.id == selectedRepoId }) selectedRepoId = null
     }
 
-    // Index raw channels once off the main thread; preserve previous list during recompute to avoid flashing empty.
+    // Index raw channels on the bounded low-priority compute pool; publish an initial slice fast
+    // on cold start and yield periodically so UI rendering and playback never stutter.
     var baseIndexedAll by remember { mutableStateOf<List<IndexedChannel>>(emptyList()) }
     var indexedChannelsRef by remember { mutableStateOf<List<eu.kanade.tachiyomi.data.iptv.IptvChannel>?>(null) }
     LaunchedEffect(channels) {
         val prev = baseIndexedAll
-        val indexed = withContext(Dispatchers.Default) {
-            if (prev.isEmpty()) {
-                channels.map(::indexIptvChannel)
-            } else {
-                val reuseById = HashMap<String, IndexedChannel>(prev.size)
-                for (ic in prev) reuseById[ic.channel.id] = ic
-                val out = ArrayList<IndexedChannel>(channels.size)
-                for (ch in channels) {
-                    val existing = reuseById[ch.id]
-                    if (existing != null &&
-                        existing.channel.name == ch.name &&
-                        existing.channel.groupTitle == ch.groupTitle &&
-                        existing.channel.country == ch.country &&
-                        existing.channel.language == ch.language &&
-                        existing.channel.resolution == ch.resolution &&
-                        existing.channel.qualityLabel == ch.qualityLabel
-                    ) {
-                        out.add(if (existing.channel == ch) existing else existing.copy(channel = ch))
-                    } else {
-                        out.add(indexIptvChannel(ch))
-                    }
-                }
+        val source = channels
+        if (source.isEmpty()) {
+            baseIndexedAll = emptyList()
+            indexedChannelsRef = source
+            return@LaunchedEffect
+        }
+        val firstSliceReady = if (prev.isEmpty() && source.size > INITIAL_RENDER_LIMIT * 2) {
+            val head = withContext(IptvWorkScheduler.computeDispatcher) {
+                val n = INITIAL_RENDER_LIMIT.coerceAtMost(source.size)
+                val out = ArrayList<IndexedChannel>(n)
+                for (i in 0 until n) out.add(indexIptvChannel(source[i]))
                 out
             }
+            baseIndexedAll = head
+            head
+        } else {
+            emptyList()
+        }
+        val indexed = withContext(IptvWorkScheduler.computeDispatcher) {
+            val ctx = currentCoroutineContext()
+            val reuseSource = if (prev.isNotEmpty()) prev else firstSliceReady
+            val reuseById = if (reuseSource.isEmpty()) null else HashMap<String, IndexedChannel>(reuseSource.size).also { map ->
+                for (ic in reuseSource) map[ic.channel.id] = ic
+            }
+            val out = ArrayList<IndexedChannel>(source.size)
+            for (i in source.indices) {
+                if ((i and (INDEX_CHUNK_SIZE - 1)) == 0 && i > 0) {
+                    ctx.ensureActive()
+                    yield()
+                }
+                val ch = source[i]
+                val existing = reuseById?.get(ch.id)
+                if (existing != null &&
+                    existing.channel.name == ch.name &&
+                    existing.channel.groupTitle == ch.groupTitle &&
+                    existing.channel.country == ch.country &&
+                    existing.channel.language == ch.language &&
+                    existing.channel.resolution == ch.resolution &&
+                    existing.channel.qualityLabel == ch.qualityLabel
+                ) {
+                    out.add(if (existing.channel == ch) existing else existing.copy(channel = ch))
+                } else {
+                    out.add(indexIptvChannel(ch))
+                }
+            }
+            out
         }
         baseIndexedAll = indexed
-        indexedChannelsRef = channels
+        indexedChannelsRef = source
     }
 
-    // Keep previous UI snapshot while recomputing filters/facets/sorting off-thread (zero empty-state flash & smooth UI).
+    // Only re-run the list pipeline when favorites/recents actually affect the active scope.
+    val effectiveFavorites = if (scopeFilter == IptvScopeFilter.FAVORITES) favoriteIds else emptySet()
+    val effectiveRecents = if (scopeFilter == IptvScopeFilter.RECENT) recentIds else emptyList()
+
+    // Keep previous UI snapshot while recomputing filters/facets/sorting on the bounded low-priority compute pool.
     var uiSnapshot by remember { mutableStateOf(IptvUiSnapshot()) }
     LaunchedEffect(
         baseIndexedAll,
@@ -353,8 +393,8 @@ fun IptvBrowseContent(
         qualityMap,
         selectedRepoId,
         scopeFilter,
-        favoriteIds,
-        recentIds,
+        effectiveFavorites,
+        effectiveRecents,
         settings,
         effectiveCountry,
         debouncedQuery,
@@ -364,22 +404,31 @@ fun IptvBrowseContent(
         val needsFavs = scopeFilter == IptvScopeFilter.FAVORITES
         val needsRecent = scopeFilter == IptvScopeFilter.RECENT
         uiSnapshot = uiSnapshot.copy(isComputing = baseIndexedAll.isNotEmpty())
-        val next = withContext(Dispatchers.Default) {
+        val next = withContext(IptvWorkScheduler.computeDispatcher) {
+            val ctx = currentCoroutineContext()
             val indexedAll = if (qualityMap.isEmpty()) {
                 baseIndexedAll
             } else {
-                baseIndexedAll.map { ic ->
-                    val q: IptvMeasuredQuality = qualityMap[ic.channel.id] ?: return@map ic
-                    if (q.height <= 0) return@map ic
-                    val lowBr = IptvChannelMeta.isLowBitrateForHeight(q.height, q.bitrateKbps)
-                    ic.copy(
-                        qualityHeight = q.height,
-                        qualityBadge = IptvChannelMeta.formatAccurateQualityBadge(q.height, isVerified = true, bitrateKbps = q.bitrateKbps),
-                        isQualityVerified = true,
-                        isLowBitrate = lowBr,
-                    )
+                var patched: ArrayList<IndexedChannel>? = null
+                for (i in baseIndexedAll.indices) {
+                    val ic = baseIndexedAll[i]
+                    val q: IptvMeasuredQuality? = qualityMap[ic.channel.id]
+                    if (q != null && q.height > 0) {
+                        if (patched == null) {
+                            patched = ArrayList(baseIndexedAll)
+                        }
+                        val lowBr = IptvChannelMeta.isLowBitrateForHeight(q.height, q.bitrateKbps)
+                        patched[i] = ic.copy(
+                            qualityHeight = q.height,
+                            qualityBadge = IptvChannelMeta.formatAccurateQualityBadge(q.height, isVerified = true, bitrateKbps = q.bitrateKbps),
+                            isQualityVerified = true,
+                            isLowBitrate = lowBr,
+                        )
+                    }
                 }
+                patched ?: baseIndexedAll
             }
+            ctx.ensureActive()
 
             val repoCounts = HashMap<String, Int>()
             for (ic in indexedAll) {
@@ -392,6 +441,7 @@ fun IptvBrowseContent(
             } else {
                 indexedAll.filter { it.channel.repoId == selectedRepoId }
             }
+            ctx.ensureActive()
 
             val langCounts = HashMap<String, Int>()
             val countryCounts = HashMap<String, Int>()
@@ -401,13 +451,14 @@ fun IptvBrowseContent(
             }
             val availableLanguages = langCounts.entries.sortedByDescending { it.value }.map { it.key to it.value }
             val availableCountries = countryCounts.entries.sortedByDescending { it.value }.map { it.key to it.value }
+            yield()
 
             val scopedIndexed = when {
-                needsFavs -> byRepo.filter { it.channel.id in favoriteIds }
+                needsFavs -> byRepo.filter { it.channel.id in effectiveFavorites }
                 needsRecent -> {
                     val byId = HashMap<String, IndexedChannel>(byRepo.size)
                     for (ic in byRepo) byId[ic.channel.id] = ic
-                    recentIds.mapNotNull { byId[it] }
+                    effectiveRecents.mapNotNull { byId[it] }
                 }
                 else -> byRepo
             }
@@ -451,6 +502,8 @@ fun IptvBrowseContent(
                 list = ArrayList(bestByName.values)
             }
 
+            ctx.ensureActive()
+            yield()
             val sorted = if (scopeFilter == IptvScopeFilter.RECENT) {
                 list
             } else {
@@ -527,10 +580,50 @@ fun IptvBrowseContent(
         value = if (selectedGroup == GROUP_ALL_SENTINEL) {
             filteredWithoutGroup
         } else {
-            withContext(Dispatchers.Default) {
+            withContext(IptvWorkScheduler.computeDispatcher) {
                 filteredWithoutGroup.filter { it.channel.groupTitle == selectedGroup }
             }
         }
+    }
+
+    // Progressive lazy window: keep Compose slot tables light on huge playlists and expand smoothly on scroll.
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+    var visibleLimit by remember(selectedRepoId, scopeFilter, selectedGroup, debouncedQuery, settings.sortOrder, settings.viewMode) {
+        mutableIntStateOf(INITIAL_RENDER_LIMIT)
+    }
+    val displayedChannels = remember(filteredChannels, visibleLimit) {
+        if (filteredChannels.size <= visibleLimit) filteredChannels else filteredChannels.subList(0, visibleLimit)
+    }
+    LaunchedEffect(listState, filteredChannels.size, settings.viewMode) {
+        if (settings.viewMode == IptvViewMode.GRID) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+            lastVisible >= (info.totalItemsCount - RENDER_PREFETCH_THRESHOLD) && info.totalItemsCount > 0
+        }
+            .distinctUntilChanged()
+            .filter { it }
+            .collect {
+                if (visibleLimit < filteredChannels.size) {
+                    visibleLimit = (visibleLimit + RENDER_PAGE_STEP).coerceAtMost(filteredChannels.size)
+                }
+            }
+    }
+    LaunchedEffect(gridState, filteredChannels.size, settings.viewMode) {
+        if (settings.viewMode != IptvViewMode.GRID) return@LaunchedEffect
+        snapshotFlow {
+            val info = gridState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
+            lastVisible >= (info.totalItemsCount - RENDER_PREFETCH_THRESHOLD) && info.totalItemsCount > 0
+        }
+            .distinctUntilChanged()
+            .filter { it }
+            .collect {
+                if (visibleLimit < filteredChannels.size) {
+                    visibleLimit = (visibleLimit + RENDER_PAGE_STEP).coerceAtMost(filteredChannels.size)
+                }
+            }
     }
 
     fun playChannel(ic: IndexedChannel) {
@@ -539,7 +632,7 @@ fun IptvBrowseContent(
             context.toast("Unsupported stream URL scheme")
             return
         }
-        scope.launch { repository.recordRecent(channel.id) }
+        IptvWorkScheduler.markPlayerLaunching()
         val headers = buildMap {
             channel.userAgent?.let { put("User-Agent", it) }
             channel.referrer?.let { put("Referer", it) }
@@ -560,6 +653,7 @@ fun IptvBrowseContent(
             iptvChannelId = channel.id,
         )
         context.startActivity(intent)
+        repository.scheduleRecent(channel.id)
     }
 
     fun playExternal(channel: IptvChannel) {
@@ -567,7 +661,6 @@ fun IptvBrowseContent(
             context.toast("Unsupported stream URL scheme")
             return
         }
-        scope.launch { repository.recordRecent(channel.id) }
         val mime = if (channel.streamUrl.substringBefore('?').endsWith(".m3u8", true)) "application/x-mpegURL" else "video/*"
         val headerPairs = buildList {
             channel.userAgent?.let { add("User-Agent"); add(it) }
@@ -579,8 +672,11 @@ fun IptvBrowseContent(
             if (headerPairs.isNotEmpty()) putExtra("headers", headerPairs.toTypedArray())
             channel.userAgent?.let { putExtra("user-agent", it) }
         }
-        runCatching { context.startActivity(Intent.createChooser(extIntent, channel.name)) }
-            .onFailure { context.toast("No external player found") }
+        runCatching {
+            IptvWorkScheduler.markPlayerLaunching(1_500L)
+            context.startActivity(Intent.createChooser(extIntent, channel.name))
+            repository.scheduleRecent(channel.id)
+        }.onFailure { context.toast("No external player found") }
     }
 
     Scaffold(
@@ -857,6 +953,7 @@ fun IptvBrowseContent(
                 val showRecs = scopeFilter == IptvScopeFilter.ALL && selectedGroup == GROUP_ALL_SENTINEL && searchQuery.isNullOrBlank() && recommended.isNotEmpty()
                 if (settings.viewMode == IptvViewMode.GRID) {
                     LazyVerticalGrid(
+                        state = gridState,
                         columns = if (settings.gridColumns in 2..6) GridCells.Fixed(settings.gridColumns) else GridCells.Adaptive(112.dp),
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(horizontal = MaterialTheme.padding.medium, vertical = 8.dp),
@@ -869,7 +966,7 @@ fun IptvBrowseContent(
                             }
                         }
                         gridItems(
-                            items = filteredChannels,
+                            items = displayedChannels,
                             key = { it.channel.id },
                             contentType = { "iptv_grid" },
                         ) { ic ->
@@ -885,6 +982,7 @@ fun IptvBrowseContent(
                 } else {
                     val isCompact = settings.viewMode == IptvViewMode.COMPACT
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(horizontal = MaterialTheme.padding.medium, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(if (isCompact) 6.dp else 10.dp),
@@ -895,7 +993,7 @@ fun IptvBrowseContent(
                             }
                         }
                         items(
-                            items = filteredChannels,
+                            items = displayedChannels,
                             key = { it.channel.id },
                             contentType = { "iptv_row" },
                         ) { ic ->
@@ -1011,6 +1109,8 @@ private fun IptvChannelLogo(
         } else {
             ImageRequest.Builder(context)
                 .data(logoUrl)
+                .memoryCacheKey(logoUrl)
+                .diskCacheKey(logoUrl)
                 .size(sizePx)
                 .crossfade(false)
                 .build()

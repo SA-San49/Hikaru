@@ -70,8 +70,14 @@ object IptvM3uParser {
 
         val fallbackUa = IptvRepoUrlHelper.sanitizeHeaderValue(defaultUserAgent)
         var rawLine: String?
+        var lineCounter = 0
         while (reader.readLine().also { rawLine = it } != null) {
             if (result.size >= maxChannels) break
+            lineCounter++
+            if ((lineCounter and 511) == 0) {
+                if (Thread.currentThread().isInterrupted) break
+                if ((lineCounter and 1023) == 0) Thread.yield()
+            }
             var line = rawLine!!.trim()
             if (isFirstLine) {
                 isFirstLine = false
