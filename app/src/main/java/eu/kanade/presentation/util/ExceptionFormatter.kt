@@ -2,6 +2,7 @@ package eu.kanade.presentation.util
 
 import android.content.Context
 import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.torrentServer.DisabledTorrServerException
 import eu.kanade.tachiyomi.util.system.isOnline
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.data.source.NoResultsException
@@ -13,6 +14,7 @@ context(Context)
 val Throwable.formattedMessage: String
     get() {
         when (this) {
+            is DisabledTorrServerException -> return message ?: "TorrServer is disabled or unreachable"
             is HttpException -> return stringResource(MR.strings.exception_http, code)
             is UnknownHostException -> {
                 return if (!isOnline()) {

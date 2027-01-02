@@ -840,7 +840,21 @@ class AnimeScreenModel(
         val state = successState ?: return
         try {
             withIOContext {
-                val networkAnime = state.source.getAnimeDetails(state.anime.toSAnime())
+                val networkAnime = if (state.anime.fetchType == FetchType.Seasons) {
+                    state.source.getAnimeSeasonUpdate(
+                        anime = state.anime.toSAnime(),
+                        seasons = emptyList(),
+                        fetchDetails = true,
+                        fetchSeasons = false,
+                    ).anime
+                } else {
+                    state.source.getAnimeEpisodeUpdate(
+                        anime = state.anime.toSAnime(),
+                        episodes = emptyList(),
+                        fetchDetails = true,
+                        fetchEpisodes = false,
+                    ).anime
+                }
                 updateAnime.awaitUpdateFromSource(state.anime, networkAnime, manualFetch)
             }
         } catch (e: Throwable) {
@@ -1031,7 +1045,9 @@ class AnimeScreenModel(
                         launch {
                             val keywords = eu.kanade.tachiyomi.util.lang.StringSimilarity.getSearchKeywords(anime.title)
                             try {
-                                val searchResult = source.getSearchAnime(1, keywords, source.getFilterList())
+                                val rawFilters = source.getFilterList()
+                                val safeFilters = if (rawFilters.isPlaceholderOrEmpty()) AnimeFilterList() else rawFilters
+                                val searchResult = source.getSearchAnime(1, keywords, safeFilters)
                                 val domainAnimes = searchResult.animes
                                     .take(12)
                                     .map { async { networkToLocalAnime.await(it.toDomainAnime(anime.source)) } }
@@ -1045,14 +1061,22 @@ class AnimeScreenModel(
                         // 3. Official Related (Source Provided)
                         launch {
                             try {
+                                val accumulated = mutableListOf<tachiyomi.domain.anime.model.Anime>()
+                                val seenUrls = HashSet<String>()
                                 getRelatedAnime.subscribe(anime).collect { (_, animes) ->
                                     if (animes.isNotEmpty()) {
-                                        kotlinx.coroutines.coroutineScope {
-                                            val domainAnimes = animes
-                                                .take(12)
-                                                .map { async { networkToLocalAnime.await(it.toDomainAnime(anime.source)) } }
-                                                .awaitAll()
-                                            updateSection(SuggestionSection.Type.Source, domainAnimes)
+                                        val remaining = (12 - accumulated.size).coerceAtLeast(0)
+                                        val fresh = animes
+                                            .filter { seenUrls.add(it.url) }
+                                            .take(remaining)
+                                        if (fresh.isNotEmpty()) {
+                                            kotlinx.coroutines.coroutineScope {
+                                                val domainAnimes = fresh
+                                                    .map { async { networkToLocalAnime.await(it.toDomainAnime(anime.source)) } }
+                                                    .awaitAll()
+                                                accumulated.addAll(domainAnimes)
+                                                updateSection(SuggestionSection.Type.Source, accumulated.toList())
+                                            }
                                         }
                                     }
                                 }
@@ -1259,7 +1283,12 @@ class AnimeScreenModel(
             val fetchWindow = fetchInterval.getWindow(java.time.ZonedDateTime.now())
             try {
                 val source = sourceManager.getOrStub(anime.source)
-                val episodes = source.getEpisodeList(anime.toSAnime())
+                val episodes = source.getAnimeEpisodeUpdate(
+                    anime = anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                ).episodes
                 syncEpisodesWithSource.await(episodes, anime, source, false, fetchWindow)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -1380,7 +1409,12 @@ class AnimeScreenModel(
         val state = successState ?: return
         try {
             withIOContext {
-                val seasons = state.source.getSeasonList(state.anime.toSAnime())
+                val seasons = state.source.getAnimeSeasonUpdate(
+                    anime = state.anime.toSAnime(),
+                    seasons = emptyList(),
+                    fetchDetails = false,
+                    fetchSeasons = true,
+                ).seasons
 
                 val newSeasons = syncSeasonsWithSource.await(
                     seasons,
@@ -1416,7 +1450,12 @@ class AnimeScreenModel(
 
         try {
             withIOContext {
-                val episodes = state.source.getEpisodeList(state.anime.toSAnime())
+                val episodes = state.source.getAnimeEpisodeUpdate(
+                    anime = state.anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                ).episodes
                 val newEpisodes = syncEpisodesWithSource.await(episodes, state.anime, state.source, manualFetch)
                 if (manualFetch) downloadNewEpisodes(newEpisodes)
             }
@@ -1459,7 +1498,12 @@ class AnimeScreenModel(
         if (episodes.isEmpty()) {
             val source = sourceManager.getOrStub(season.anime.source)
             try {
-                val fetched = source.getEpisodeList(season.anime.toSAnime())
+                val fetched = source.getAnimeEpisodeUpdate(
+                    anime = season.anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = false,
+                    fetchEpisodes = true,
+                ).episodes
                 syncEpisodesWithSource.await(fetched, season.anime, source, false)
                 episodes = getAnimeAndEpisodesAndSeasons.awaitEpisodes(season.anime.id)
             } catch (e: Exception) {

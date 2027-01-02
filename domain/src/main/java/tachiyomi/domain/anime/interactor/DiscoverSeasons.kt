@@ -8,7 +8,7 @@ import tachiyomi.domain.anime.repository.AnimeRepository
 import tachiyomi.domain.anime.service.SeasonRecognition
 import tachiyomi.domain.source.service.SourceManager
 
-import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.toList
 import tachiyomi.domain.source.interactor.GetRelatedAnime
 
 class DiscoverSeasons(
@@ -27,7 +27,7 @@ class DiscoverSeasons(
         
         return try {
             // 1. Get explicit relations from the extension (Highest Confidence)
-            val explicitRelations = getRelatedAnime.subscribe(anime).firstOrNull()?.second.orEmpty()
+            val explicitRelations = getRelatedAnime.subscribe(anime).toList().flatMap { it.second }
                 .map { it.toDomainAnime(anime.source) }
 
             // 2. Try searching for root title and original title for better coverage

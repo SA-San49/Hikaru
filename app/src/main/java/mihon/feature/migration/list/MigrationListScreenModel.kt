@@ -200,7 +200,7 @@ class MigrationListScreenModel(
 
             val localAnime = networkToLocalAnime.await(searchResult)
             try {
-                val episodes = source.getEpisodeList(localAnime.toSAnime())
+                val episodes = source.getAnimeEpisodeUpdate(localAnime.toSAnime(), emptyList(), fetchDetails = false, fetchEpisodes = true).episodes
                 syncEpisodesWithSource.await(episodes, localAnime, source)
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e)
@@ -237,7 +237,7 @@ class MigrationListScreenModel(
                 val anime = getAnime.await(target) ?: return@async null
                 try {
                     val source = sourceManager.get(anime.source)!!
-                    val episodes = source.getEpisodeList(anime.toSAnime())
+                    val episodes = source.getAnimeEpisodeUpdate(anime.toSAnime(), emptyList(), fetchDetails = false, fetchEpisodes = true).episodes
                     syncEpisodesWithSource.await(episodes, anime, source)
                 } catch (_: Exception) {
                     return@async null

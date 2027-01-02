@@ -116,6 +116,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -656,9 +658,10 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     private var trackLoadingJob: Job? = null
-    fun loadTracks() {
+    fun loadTracks(activeVideoOverride: Video? = null) {
         trackLoadingJob?.cancel()
         trackLoadingJob = viewModelScope.launch {
+            val activeVideo = activeVideoOverride ?: currentVideo.value
             val possibleTrackTypes = listOf("audio", "sub")
             val subTracks = mutableListOf<VideoTrack>()
             val audioTracks = mutableListOf<VideoTrack>(
@@ -670,14 +673,14 @@ class PlayerViewModel @JvmOverloads constructor(
                 val mpvSubNameToId = mutableMapOf<String, Int>()
                 val mpvAudioNameToId = mutableMapOf<String, Int>()
 
-                val externalSubUrls = currentVideo.value?.subtitleTracks?.flatMap { sub ->
+                val externalSubUrls = activeVideo?.subtitleTracks?.flatMap { sub ->
                     val resolvedUrl = _subtitleTracks.value
                         .filterIsInstance<VideoTrack.External>()
                         .find { it.url == sub.url }?.resolvedUrl
                     listOfNotNull(sub.url, resolvedUrl)
                 }?.toSet().orEmpty()
 
-                val externalAudioUrls = currentVideo.value?.audioTracks?.flatMap { audio ->
+                val externalAudioUrls = activeVideo?.audioTracks?.flatMap { audio ->
                     val resolvedUrl = _audioTracks.value
                         .filterIsInstance<VideoTrack.External>()
                         .find { it.url == audio.url }?.resolvedUrl
@@ -716,7 +719,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
 
                 val videoFilename = DiskUtil.buildValidFilename(currentEpisode.value?.name ?: "")
-                currentVideo.value?.subtitleTracks?.forEachIndexed { index, sub ->
+                activeVideo?.subtitleTracks?.forEachIndexed { index, sub ->
                     val cleanLang = if (sub.url.startsWith("content://") || sub.url.startsWith("file://")) {
                         sub.lang.removePrefix(videoFilename).trimStart('.')
                     } else {
@@ -745,7 +748,7 @@ class PlayerViewModel @JvmOverloads constructor(
                     )
                 }
 
-                currentVideo.value?.audioTracks?.forEachIndexed { index, audio ->
+                activeVideo?.audioTracks?.forEachIndexed { index, audio ->
                     val resolvedUrl = _audioTracks.value
                         .filterIsInstance<VideoTrack.External>()
                         .find { it.index == index }?.resolvedUrl
@@ -1163,7 +1166,7 @@ class PlayerViewModel @JvmOverloads constructor(
                 thumbnailFetchJob?.cancel()
                 thumbnailFetchJob = viewModelScope.launchIO {
                     try {
-                        val thumbnail = Bitmap.createBitmap(tileBitmap, info.x, info.y, info.width, info.height)
+                        val thumbnail = cropThumbnailTile(tileBitmap, info) ?: return@launchIO
                         val imageBitmap = thumbnail.asImageBitmap()
                         _thumbnailImage.update { _ -> imageBitmap }
                     } catch (e: Exception) {
@@ -1181,11 +1184,12 @@ class PlayerViewModel @JvmOverloads constructor(
                     try {
                         val tileUrl = thumbInfo.imageTileUrls[info.imageIndex]
                         val bitmap = source.getImageTile(tileUrl)
+                        ensureActive()
                         if (bitmap != null) {
                             synchronized(thumbnailTileCache) {
                                 thumbnailTileCache[info.imageIndex] = bitmap
                             }
-                            val thumbnail = Bitmap.createBitmap(bitmap, info.x, info.y, info.width, info.height)
+                            val thumbnail = cropThumbnailTile(bitmap, info) ?: return@launchIO
                             val imageBitmap = thumbnail.asImageBitmap()
                             _thumbnailImage.update { _ -> imageBitmap }
                         }
@@ -2271,8 +2275,8 @@ class PlayerViewModel @JvmOverloads constructor(
 
                         val video = (hosterState.value[hosterIdx] as HosterState.Ready).videoList[videoIdx]
 
-                        val success = loadVideo(source, video, hosterIdx, videoIdx)
-                        if (!success) {
+                        val result = loadVideo(source, video, hosterIdx, videoIdx)
+                        if (result == LoadVideoResult.FAILED) {
                             updateIsLoadingEpisode(false)
                             isLoading.value = false
                             setIsStopped(true)
@@ -2311,11 +2315,12 @@ class PlayerViewModel @JvmOverloads constructor(
             hasFoundPreferredVideo.set(false)
             return false
         }
-        val success = loadVideo(source, video, hosterIndex, videoIndex)
-        if (!success) {
+        val result = loadVideo(source, video, hosterIndex, videoIndex)
+        val loaded = result == LoadVideoResult.LOADED
+        if (!loaded) {
             hasFoundPreferredVideo.set(false)
         }
-        return success
+        return loaded
     }
 
     private suspend fun tryLoadRankedVideos(
@@ -2351,13 +2356,22 @@ class PlayerViewModel @JvmOverloads constructor(
         }
     }
 
-    private suspend fun loadVideo(source: AnimeSource?, video: Video, hosterIndex: Int, videoIndex: Int): Boolean {
-        val selectedHosterState = (_hosterState.value[hosterIndex] as? HosterState.Ready) ?: return false
+    private enum class LoadVideoResult {
+        LOADED,
+        RESTORED_PREVIOUS,
+        SUPERSEDED,
+        FAILED,
+    }
+
+    private suspend fun loadVideo(source: AnimeSource?, video: Video, hosterIndex: Int, videoIndex: Int): LoadVideoResult {
+        val selectedHosterState = (_hosterState.value[hosterIndex] as? HosterState.Ready) ?: return LoadVideoResult.FAILED
+        val originatingEpisodeId = currentEpisode.value?.id
         updateIsLoadingEpisode(true)
         setIsStopped(false)
 
         val oldSelectedIndex = _selectedHosterVideoIndex.value
         _selectedHosterVideoIndex.update { _ -> Pair(hosterIndex, videoIndex) }
+        val canceledPending = activity.cancelPendingHttpServerRequest()
 
         _hosterState.updateAt(
             hosterIndex,
@@ -2389,7 +2403,7 @@ class PlayerViewModel @JvmOverloads constructor(
                 if (newHosterIdx == -1) {
                     if (_hosterState.value.any { it is HosterState.Loading }) {
                         _selectedHosterVideoIndex.update { _ -> Pair(-1, -1) }
-                        return false
+                        return LoadVideoResult.FAILED
                     } else {
                         throw ExceptionWithStringResource("No available videos", MR.strings.no_available_videos)
                     }
@@ -2399,12 +2413,28 @@ class PlayerViewModel @JvmOverloads constructor(
 
                 return loadVideo(source, newVideo, newHosterIdx, newVideoIdx)
             } else {
-                _selectedHosterVideoIndex.update { _ -> oldSelectedIndex }
                 _hosterState.updateAt(
                     hosterIndex,
                     selectedHosterState.getChangedAt(videoIndex, video, Video.State.ERROR),
                 )
-                return false
+                if (_selectedHosterVideoIndex.value != Pair(hosterIndex, videoIndex)) {
+                    return LoadVideoResult.SUPERSEDED
+                }
+                _selectedHosterVideoIndex.update { _ -> oldSelectedIndex }
+                if (currentEpisode.value?.id != originatingEpisodeId) {
+                    return LoadVideoResult.SUPERSEDED
+                }
+                if (canceledPending != null) {
+                    if (currentVideo.value !== canceledPending.first) {
+                        return LoadVideoResult.SUPERSEDED
+                    }
+                    return when (activity.restorePendingHttpServerRequest(canceledPending)) {
+                        PlayerActivity.RestoreHttpServerResult.STARTED -> LoadVideoResult.RESTORED_PREVIOUS
+                        PlayerActivity.RestoreHttpServerResult.SUPERSEDED -> LoadVideoResult.SUPERSEDED
+                        PlayerActivity.RestoreHttpServerResult.FAILED -> LoadVideoResult.FAILED
+                    }
+                }
+                return LoadVideoResult.FAILED
             }
         }
 
@@ -2422,7 +2452,7 @@ class PlayerViewModel @JvmOverloads constructor(
         }
 
         activity.setVideo(resolvedVideo)
-        return true
+        return LoadVideoResult.LOADED
     }
 
     fun setCurrentVideoError() {
@@ -2444,8 +2474,8 @@ class PlayerViewModel @JvmOverloads constructor(
         val newVideo = (hosterState.value[hosterIdx] as HosterState.Ready).videoList[videoIdx]
         viewModelScope.launchIO {
             try {
-                val success = loadVideo(source, newVideo, hosterIdx, videoIdx)
-                if (!success) {
+                val result = loadVideo(source, newVideo, hosterIdx, videoIdx)
+                if (result == LoadVideoResult.FAILED) {
                     updateIsLoadingEpisode(false)
                     isLoading.value = false
                     setIsStopped(true)
@@ -2506,15 +2536,20 @@ class PlayerViewModel @JvmOverloads constructor(
 
         viewModelScope.launchIO {
             try {
-                val success = loadVideo(currentSource.value, video, hosterIndex, videoIndex)
-                if (success) {
-                    if (sheetShown.value == Sheets.QualityTracks) {
-                        dismissSheet()
+                when (loadVideo(currentSource.value, video, hosterIndex, videoIndex)) {
+                    LoadVideoResult.LOADED -> {
+                        if (sheetShown.value == Sheets.QualityTracks) {
+                            dismissSheet()
+                        }
                     }
-                } else {
-                    updateIsLoadingEpisode(false)
-                    isLoading.value = false
-                    setIsStopped(true)
+                    LoadVideoResult.RESTORED_PREVIOUS,
+                    LoadVideoResult.SUPERSEDED,
+                    -> Unit
+                    LoadVideoResult.FAILED -> {
+                        updateIsLoadingEpisode(false)
+                        isLoading.value = false
+                        setIsStopped(true)
+                    }
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -2579,6 +2614,7 @@ class PlayerViewModel @JvmOverloads constructor(
         _currentEpisode.update { _ -> chosenEpisode }
         updateEpisode(chosenEpisode)
         cancelPreload()
+        activity.cancelPendingPlaybackRequests()
 
         return withIOContext {
             val meta = preloadedMeta
@@ -3324,6 +3360,16 @@ class PlayerViewModel @JvmOverloads constructor(
         data class ShareImage(val uri: Uri, val seconds: String) : Event()
     }
 
+    private fun cropThumbnailTile(bitmap: Bitmap, info: eu.kanade.tachiyomi.animesource.model.TileInfo): Bitmap? {
+        val (scaleX, scaleY) = AnimeHttpSource.getImageTileScale(bitmap)
+        val x = (info.x * scaleX).toInt().coerceIn(0, (bitmap.width - 1).coerceAtLeast(0))
+        val y = (info.y * scaleY).toInt().coerceIn(0, (bitmap.height - 1).coerceAtLeast(0))
+        val width = (info.width * scaleX).toInt().coerceAtLeast(1).coerceAtMost(bitmap.width - x)
+        val height = (info.height * scaleY).toInt().coerceAtLeast(1).coerceAtMost(bitmap.height - y)
+        if (width <= 0 || height <= 0 || x + width > bitmap.width || y + height > bitmap.height) return null
+        return Bitmap.createBitmap(bitmap, x, y, width, height)
+    }
+
     suspend fun loadThumbnails(video: Video, source: AnimeSource?) {
         synchronized(thumbnailTileCache) {
             thumbnailTileCache.clear()
@@ -3342,6 +3388,7 @@ class PlayerViewModel @JvmOverloads constructor(
                     // Preload first 2 tilemaps
                     thumbInfo.imageTileUrls.take(2).forEachIndexed { index, tileUrl ->
                         val bitmap = source.getImageTile(tileUrl)
+                        currentCoroutineContext().ensureActive()
                         if (bitmap != null) {
                             synchronized(thumbnailTileCache) {
                                 thumbnailTileCache[index] = bitmap

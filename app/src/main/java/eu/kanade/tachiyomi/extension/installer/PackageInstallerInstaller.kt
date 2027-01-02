@@ -22,11 +22,18 @@ class PackageInstallerInstaller(private val service: Service) : Installer(servic
 
     private val packageActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+            val currentSession = activeSession
+            if (currentSession == null || currentSession.second != sessionId) {
+                logcat(LogPriority.DEBUG) { "Ignoring stale install callback for session $sessionId (active=${currentSession?.second})" }
+                return
+            }
             when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
                 PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                     val userAction = intent.getParcelableExtraCompat<Intent>(Intent.EXTRA_INTENT)
                     if (userAction == null) {
                         logcat(LogPriority.ERROR) { "Fatal error for $intent" }
+                        activeSession = null
                         continueQueue(InstallStep.Error)
                         return
                     }
@@ -34,10 +41,17 @@ class PackageInstallerInstaller(private val service: Service) : Installer(servic
                     service.startActivity(userAction)
                 }
                 PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                    activeSession = null
                     continueQueue(InstallStep.Idle)
                 }
-                PackageInstaller.STATUS_SUCCESS -> continueQueue(InstallStep.Installed)
-                else -> continueQueue(InstallStep.Error)
+                PackageInstaller.STATUS_SUCCESS -> {
+                    activeSession = null
+                    continueQueue(InstallStep.Installed)
+                }
+                else -> {
+                    activeSession = null
+                    continueQueue(InstallStep.Error)
+                }
             }
         }
     }
@@ -83,8 +97,9 @@ class PackageInstallerInstaller(private val service: Service) : Installer(servic
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to install extension ${entry.downloadId} ${entry.uri}" }
             activeSession?.let { (_, sessionId) ->
-                packageInstaller.abandonSession(sessionId)
+                abandonSessionSafely(sessionId)
             }
+            activeSession = null
             continueQueue(InstallStep.Error)
         }
     }
@@ -92,11 +107,22 @@ class PackageInstallerInstaller(private val service: Service) : Installer(servic
     override fun cancelEntry(entry: Entry): Boolean {
         activeSession?.let { (activeEntry, sessionId) ->
             if (activeEntry == entry) {
-                packageInstaller.abandonSession(sessionId)
-                return false
+                abandonSessionSafely(sessionId)
+                activeSession = null
+                return true
             }
         }
         return true
+    }
+
+    private fun abandonSessionSafely(sessionId: Int) {
+        try {
+            packageInstaller.abandonSession(sessionId)
+        } catch (e: SecurityException) {
+            logcat(LogPriority.WARN, e) { "Session $sessionId already released or inaccessible" }
+        } catch (e: IllegalStateException) {
+            logcat(LogPriority.WARN, e) { "Session $sessionId already finalized" }
+        }
     }
 
     override fun onDestroy() {
