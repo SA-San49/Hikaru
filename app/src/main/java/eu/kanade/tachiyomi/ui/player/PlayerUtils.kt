@@ -110,7 +110,7 @@ internal fun withDashDemuxerIfNeeded(
 internal fun formatMpvOptions(options: List<Pair<String, String>>): String {
     val (valid, invalid) = options.partition { (option, _) -> MPV_OPTION_NAME_REGEX.matches(option) }
     invalid.forEach { (option, _) ->
-        logcat(LogPriority.WARN) { "Ignoring mpv option with unusable name: $option" }
+        logcat("PlayerUtils", LogPriority.WARN) { "Ignoring mpv option with unusable name: $option" }
     }
     return valid.joinToString(",") { (option, value) ->
         if (MPV_PLAIN_OPTION_VALUE_REGEX.matches(value)) {
