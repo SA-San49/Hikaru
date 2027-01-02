@@ -80,7 +80,6 @@ import eu.kanade.tachiyomi.animesource.model.SerializableHoster.Companion.serial
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.data.iptv.IptvHttpProxy
 import eu.kanade.tachiyomi.data.iptv.IptvLatencyProfile
-import kotlinx.coroutines.Job
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.PlayerData
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
@@ -2289,14 +2288,6 @@ class PlayerActivity : BaseActivity() {
         }
         logcat(LogPriority.ERROR, error)
         finish()
-    }
-
-    private fun isTelegramVideo(video: Video): Boolean {
-        if (viewModel.isIptvMode()) return false
-        return video.videoUrl.contains("127.0.0.1:49731") ||
-            video.videoUrl.startsWith("http://127.0.0.1:") ||
-            viewModel.isDirectVideoMode() ||
-            viewModel.currentSource.value is ExternalCatalogueSource
     }
 
     private fun isHlsStreamUrl(url: String): Boolean {
