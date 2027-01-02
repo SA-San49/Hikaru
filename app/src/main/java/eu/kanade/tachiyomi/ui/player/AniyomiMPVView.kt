@@ -62,6 +62,9 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     var initialized = false
     private var lastAdaptiveCheckTime = 0L
     private var surfaceAttached = false
+    private var configuredVo: String = "gpu"
+    private var voTornDown: Boolean = false
+    private var savedVid: String? = null
     val isReadyForPlayback: Boolean
         get() = initialized && surfaceAttached
 
@@ -98,6 +101,7 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     fun destroy() {
         pendingVideoToPlay = null
         pendingPlayBlock = null
+        savedVid = null
         holder.removeCallback(this)
         if (surfaceAttached) surfaceDestroyed(holder)
 
@@ -114,6 +118,14 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         super.surfaceCreated(holder)
         surfaceAttached = true
         mpv?.setPropertyString("force-window", "yes")
+        if (voTornDown) {
+            runCatching { mpv?.setPropertyString("vo", configuredVo) }
+            savedVid?.takeIf { it.isNotBlank() && it != "no" }?.let { vid ->
+                runCatching { mpv?.setPropertyString("vid", vid) }
+            }
+            savedVid = null
+            voTornDown = false
+        }
         val frame = holder.surfaceFrame
         if (frame.width() > 0 && frame.height() > 0) {
             mpv?.setPropertyString("android-surface-size", "${frame.width()}x${frame.height()}")
@@ -130,6 +142,19 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         if (!surfaceAttached) return
+        if (mpv?.isInitialized == true) {
+            // Stop active video decoding before tearing down VO so zero-copy mediacodec
+            // cannot race a disappearing Surface. Audio (aid) and subtitles (sid) stay untouched.
+            if (isExiting) {
+                runCatching { mpv?.setPropertyBoolean("pause", true) }
+            } else {
+                savedVid = runCatching { mpv?.getPropertyString("vid") }.getOrNull()
+            }
+            runCatching { mpv?.setPropertyString("vid", "no") }
+            runCatching { mpv?.setPropertyString("vo", "null") }
+            runCatching { mpv?.setPropertyString("force-window", "no") }
+            voTornDown = true
+        }
         super.surfaceDestroyed(holder)
         surfaceAttached = false
     }
@@ -224,8 +249,8 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     var secondarySid: Int by TrackDelegate("secondary-sid")
     var aid: Int by TrackDelegate("aid")
 
-    private var currentMaxBytes = 192 * 1024 * 1024L
-    private var currentMaxBackBytes = 64 * 1024 * 1024L
+    @Volatile private var currentMaxBytes = 64 * 1024 * 1024L
+    @Volatile private var currentMaxBackBytes = 64 * 1024 * 1024L
 
     fun applyPlaybackStrategy() {
         val performanceProfile = decoderPreferences.performanceProfile().get()
@@ -237,11 +262,10 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         }
 
         val (maxMb, maxBackMb, readahead) = when (tier) {
-            // Keep the player bounded on devices where native decoder memory is
-            // shared with the app. Streaming can refill these smaller buffers.
-            DeviceTierManager.Tier.LOW -> Triple(48, 24, 30)
-            DeviceTierManager.Tier.MID -> Triple(64, 32, 60)
-            DeviceTierManager.Tier.HIGH -> Triple(96, 48, 90)
+            // Match AniZen's bounded mobile buffers so playback stays smooth without rebuffering.
+            DeviceTierManager.Tier.LOW -> Triple(32, 32, 30)
+            DeviceTierManager.Tier.MID -> Triple(64, 64, 60)
+            DeviceTierManager.Tier.HIGH -> Triple(96, 64, 90)
         }
 
         currentMaxBytes = maxMb * 1024 * 1024L
@@ -258,9 +282,8 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     }
 
     fun shrinkCache() {
-        val shrinkBytes = 64 * 1024 * 1024L
-        MPVLib.setPropertyString("demuxer-max-bytes", "$shrinkBytes")
-        MPVLib.setPropertyString("demuxer-max-back-bytes", "$shrinkBytes")
+        MPVLib.setPropertyString("demuxer-max-bytes", "${16 * 1024 * 1024L}")
+        MPVLib.setPropertyString("demuxer-max-back-bytes", "${8 * 1024 * 1024L}")
     }
 
     private var pendingVideoToPlay: Pair<eu.kanade.tachiyomi.animesource.model.Video, Long?>? = null
@@ -291,14 +314,23 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     }
 
     fun initOptions(vo: String) {
-        setVo(if (decoderPreferences.gpuNext().get()) "gpu-next" else "gpu")
-        
+        val targetVo = if (decoderPreferences.gpuNext().get()) "gpu-next" else "gpu"
+        configuredVo = targetVo
+        setVo(targetVo)
+
         MPVLib.setOptionString("pause", "yes")
         MPVLib.setOptionString("profile", "fast")
-        // Prefer the copy path: it avoids handing the decoder a surface that can
-        // disappear during Activity/GPU teardown, while retaining a hardware path.
-        MPVLib.setOptionString("hwdec", if (decoderPreferences.tryHWDecoding().get()) "mediacodec-copy,mediacodec" else "no")
-        
+        // Prefer zero-copy mediacodec (like AniZen); fall back to copy-back when smooth motion
+        // runs on gpu-next where copy-back avoids stalls. surfaceDestroyed tears down vo/vid safely.
+        val hwdec = if (!decoderPreferences.tryHWDecoding().get()) {
+            "no"
+        } else if (decoderPreferences.smoothMotion().get() && decoderPreferences.gpuNext().get()) {
+            "mediacodec-copy"
+        } else {
+            "mediacodec,mediacodec-copy"
+        }
+        MPVLib.setOptionString("hwdec", hwdec)
+
         // Gated Defaults with HQ toggle
         val isHighQuality = decoderPreferences.highQualityScaling().get()
         val scaler = if (isHighQuality) "spline36" else "bilinear"
@@ -306,6 +338,9 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         MPVLib.setOptionString("cscale", scaler)
         MPVLib.setOptionString("dscale", scaler)
         MPVLib.setOptionString("dither", if (isHighQuality) "fruit" else "no")
+        // Use fast bilinear swscale when CPU format=yuv420p runs so playback stays smooth
+        MPVLib.setOptionString("sws-fast", "yes")
+        MPVLib.setOptionString("sws-scaler", "fast-bilinear")
 
         if (decoderPreferences.videoDebanding().get() == Debanding.GPU) {
             MPVLib.setOptionString("deband", "yes")
@@ -328,6 +363,7 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
 
         MPVLib.setOptionString("msg-level", "all=" + if (networkPreferences.verboseLogging().get()) "v" else "warn")
         MPVLib.setOptionString("input-default-bindings", "yes")
+        MPVLib.setOptionString("idle", "yes")
         MPVLib.setOptionString("keep-open", "yes")
         MPVLib.setOptionString("ytdl", "no")
         MPVLib.setOptionString("audio-display", "no")

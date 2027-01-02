@@ -77,7 +77,6 @@ import eu.kanade.tachiyomi.data.connections.discord.PlayerData
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.data.telegram.Td
-import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
 import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.torrentServer.service.TorrentServerService
@@ -185,7 +184,9 @@ class PlayerActivity : BaseActivity() {
     private val httpServerLock = Any()
     private val videoLoadLock = Any()
     private val durationPollJob = AtomicReference<Job?>(null)
-    private var appliedTelegramStreamingOptions = false
+    private var appliedHttpOptions = false
+    private val tgScaleLock = Any()
+    private var tgScaleActive = false
     private var httpServerLease: HttpServerService.Lease? = null
     private var httpServerRequestVersion: Long = 0L
     private var videoLoadVersion: Long = 0L
@@ -232,16 +233,10 @@ class PlayerActivity : BaseActivity() {
         private const val EXTRA_DIRECT_HEADERS = "directHeaders"
         private const val EXTRA_DIRECT_WIDTH = "directWidth"
         private const val EXTRA_DIRECT_HEIGHT = "directHeight"
-        private const val TG_DEMUXER_MAX_BYTES = 20 * 1024 * 1024
-        private const val TG_DEMUXER_BACK_BYTES = 6 * 1024 * 1024
-        private const val TG_EXT_DEMUXER_MAX_BYTES = 24 * 1024 * 1024
-        private const val TG_EXT_DEMUXER_BACK_BYTES = 8 * 1024 * 1024
-        private const val DEFAULT_LAVF_PROBESIZE = "5000000"
-        private const val DEFAULT_LAVF_ANALYZE_SECS = "5"
-        private const val TG_LAVF_PROBESIZE = "5242880"
-        private const val TG_LAVF_ANALYZE_SECS = "5"
         private const val DURATION_POLL_ATTEMPTS = 15
         private const val DURATION_POLL_DELAY_MS = 300L
+        private const val SHORT_DURATION_RECHECK_SECS = 30.0
+        private const val TG_SCALE_LABEL = "@tg_scale"
         private const val TG_PROBE_ATTEMPTS = 15
         private const val TG_PROBE_DELAY_MS = 200L
         private const val ANISKIP_DURATION_POLL_ATTEMPTS = 8
@@ -654,14 +649,14 @@ class PlayerActivity : BaseActivity() {
             }
         }
 
+        // Register observers before initialize() so initial property-change events aren't dropped.
+        MPVLib.addLogObserver(playerObserver)
+        MPVLib.addObserver(playerObserver)
         player.initialize(
             configDir = configDir,
             cacheDir = applicationContext.cacheDir.path,
             logLvl = logLevel,
         )
-        MPVLib.setOptionString("idle", "yes")
-        MPVLib.addLogObserver(playerObserver)
-        MPVLib.addObserver(playerObserver)
     }
 
     private fun ensureBridgeScript() {
@@ -875,12 +870,7 @@ class PlayerActivity : BaseActivity() {
 
     override fun onResume() {
         if (player.initialized && player.paused == false) {
-            val activeVideo = viewModel.currentVideo.value
-            if (activeVideo != null && isTelegramVideo(activeVideo)) {
-                applyTelegramStreamingOptions(activeVideo)
-            } else {
-                player.restoreCache()
-            }
+            player.restoreCache()
         }
         // Reconectar Cast si estaba activo
         castManager.apply {
@@ -953,9 +943,7 @@ class PlayerActivity : BaseActivity() {
             }
             "time-pos" -> {
                 val posSeconds = value.toFloat()
-                if (viewModel.duration.value <= 0f || posSeconds > viewModel.duration.value) {
-                    refreshDurationFromMpv()
-                }
+                refreshDurationFromMpv()
                 if (!viewModel.isSeekingUI.value) {
                     viewModel.updatePlayBackPos(posSeconds)
                     viewModel.setChapter(posSeconds)
@@ -1152,12 +1140,7 @@ class PlayerActivity : BaseActivity() {
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         if (!isInPictureInPictureMode) {
-            val activeVideo = viewModel.currentVideo.value
-            if (activeVideo != null && isTelegramVideo(activeVideo)) {
-                applyTelegramStreamingOptions(activeVideo)
-            } else {
-                player.restoreCache()
-            }
+            player.restoreCache()
             pipReceiver?.let {
                 unregisterReceiver(pipReceiver)
                 pipReceiver = null
@@ -1772,7 +1755,7 @@ class PlayerActivity : BaseActivity() {
 
             if (isVideoRequestStale(video, activeRequestVersion)) return RestoreHttpServerResult.SUPERSEDED
 
-            if (viewModel.isLoadingEpisode.value) {
+            val startSeconds: Float? = if (viewModel.isLoadingEpisode.value) {
                 viewModel.currentEpisode.value?.let { episode ->
                     val preservePos = playerPreferences.preserveWatchingPosition().get()
                     val resumePosition = position
@@ -1781,12 +1764,10 @@ class PlayerActivity : BaseActivity() {
                         } else {
                             episode.last_second_seen
                         }
-                    MPVLib.command(arrayOf("set", "start", "${resumePosition / 1000F}"))
+                    resumePosition / 1000F
                 }
             } else {
-                player.timePos?.let {
-                    MPVLib.command(arrayOf("set", "start", "${player.timePos}"))
-                }
+                player.timePos?.toFloat()
             }
             if (isVideoRequestStale(video, activeRequestVersion)) return RestoreHttpServerResult.SUPERSEDED
 
@@ -1794,26 +1775,19 @@ class PlayerActivity : BaseActivity() {
                 video.videoUrl.startsWith("magnet") ||
                 video.videoUrl.endsWith(".torrent")
             ) {
-                true
+                startSeconds to true
             } else {
-                if (video.mpvArgs.isNotEmpty()) {
-                    val videoOptions = video.mpvArgs.joinToString(",") { (option, value) ->
-                        val byteLength = value.toByteArray(Charsets.UTF_8).size
-                        "$option=%$byteLength%$value"
-                    }
-                    MPVLib.command(arrayOf("loadfile", parseVideoUrl(video.videoUrl), "replace", "0", videoOptions))
-                } else {
-                    MPVLib.command(arrayOf("loadfile", parseVideoUrl(video.videoUrl)))
-                }
-                false
+                loadFile(parseVideoUrl(video.videoUrl), video.mpvArgs, startSeconds)
+                startSeconds to false
             }
         }
-        if (shouldLaunchTorrent) {
+        val (pendingStartSeconds, launchTorrent) = shouldLaunchTorrent
+        if (launchTorrent) {
             launchIO {
                 TorrentServerService.start()
                 TorrentServerService.wait(10)
                 if (isVideoRequestStale(video, activeRequestVersion)) return@launchIO
-                torrentLinkHandler(video, activeRequestVersion)
+                torrentLinkHandler(video, activeRequestVersion, pendingStartSeconds)
             }
         }
         updateDiscordRPC(exitingPlayer = false)
@@ -1834,7 +1808,27 @@ class PlayerActivity : BaseActivity() {
             latestVideo != null && expectedVideo != null && expectedVideo !== latestVideo
         }
 
-    private fun torrentLinkHandler(video: Video, requestVersion: Long) {
+    private fun loadFile(
+        url: String,
+        mpvArgs: List<Pair<String, String>> = emptyList(),
+        startSeconds: Float? = null,
+    ) {
+        // Scope `sid`, `aid`, and `start` strictly to this file so they cannot leak across loads.
+        val forcedOptions = listOf(
+            "sid" to "no",
+            "aid" to "no",
+            "start" to if (startSeconds != null && startSeconds > 0f) "$startSeconds" else "0",
+        )
+        val effectiveArgs = withDashDemuxerIfNeeded(url, mpvArgs)
+        val options = formatMpvOptions(effectiveArgs + forcedOptions)
+        MPVLib.command(arrayOf("loadfile", url, "replace", "0", options))
+    }
+
+    private fun torrentLinkHandler(
+        video: Video,
+        requestVersion: Long,
+        startSeconds: Float? = null,
+    ) {
         val videoUrl = video.videoUrl
         val quality = video.quality
         var index = 0
@@ -1846,7 +1840,7 @@ class PlayerActivity : BaseActivity() {
             val torrentUrl = TorrentServerUtils.getTorrentPlayLink(torrent, 0)
             synchronized(videoLoadLock) {
                 if (isVideoRequestStale(video, requestVersion)) return
-                MPVLib.command(arrayOf("loadfile", torrentUrl))
+                loadFile(torrentUrl, video.mpvArgs, startSeconds)
             }
             return
         }
@@ -1866,7 +1860,7 @@ class PlayerActivity : BaseActivity() {
         val videoTorrentUrl = TorrentServerUtils.getTorrentPlayLink(currentTorrent, index)
         synchronized(videoLoadLock) {
             if (isVideoRequestStale(video, requestVersion)) return
-            MPVLib.command(arrayOf("loadfile", videoTorrentUrl))
+            loadFile(videoTorrentUrl, video.mpvArgs, startSeconds)
         }
     }
 
@@ -1886,48 +1880,12 @@ class PlayerActivity : BaseActivity() {
         finish()
     }
 
-    private fun isTelegramVideo(video: Video): Boolean =
-        video.videoUrl.contains("127.0.0.1:49731") ||
-            video.videoUrl.startsWith("http://127.0.0.1:") ||
-            viewModel.isDirectVideoMode() ||
-            viewModel.currentSource.value is ExternalCatalogueSource
-
     private fun applyTelegramStreamingOptions(video: Video) {
-        val url = video.videoUrl
-        if (!isTelegramVideo(video)) {
-            if (appliedTelegramStreamingOptions) {
-                MPVLib.setOptionString("demuxer-lavf-probesize", DEFAULT_LAVF_PROBESIZE)
-                MPVLib.setOptionString("demuxer-lavf-analyzeduration", DEFAULT_LAVF_ANALYZE_SECS)
-                MPVLib.setOptionString("demuxer-lavf-o", "")
-                MPVLib.setOptionString("stream-lavf-o", "")
-                appliedTelegramStreamingOptions = false
-            }
-            return
-        }
-        appliedTelegramStreamingOptions = true
-        val isExtensionStream = url.contains("src=ext") ||
-            viewModel.currentSource.value is ExternalCatalogueSource
-        val maxBytes = if (isExtensionStream) TG_EXT_DEMUXER_MAX_BYTES else TG_DEMUXER_MAX_BYTES
-        val backBytes = if (isExtensionStream) TG_EXT_DEMUXER_BACK_BYTES else TG_DEMUXER_BACK_BYTES
-        val readaheadSecs = "60"
-        val cacheSecs = "60"
-        MPVLib.setOptionString("demuxer-lavf-probesize", TG_LAVF_PROBESIZE)
-        MPVLib.setOptionString("demuxer-lavf-analyzeduration", TG_LAVF_ANALYZE_SECS)
-        MPVLib.setOptionString("demuxer-lavf-o", "")
-        MPVLib.setOptionString(
-            "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2",
-        )
-        MPVLib.setPropertyString("cache", "yes")
-        MPVLib.setPropertyString("cache-pause", "yes")
-        MPVLib.setPropertyString("cache-pause-initial", "no")
-        MPVLib.setPropertyString("cache-pause-wait", "1")
-        MPVLib.setPropertyString("network-timeout", "90")
-        MPVLib.setPropertyString("demuxer-max-bytes", "$maxBytes")
-        MPVLib.setPropertyString("demuxer-max-back-bytes", "$backBytes")
-        MPVLib.setPropertyString("demuxer-readahead-secs", readaheadSecs)
-        MPVLib.setPropertyString("cache-secs", cacheSecs)
-        applyTelegramVideoFilter(url)
+        // Keep MPV's native demuxer/lavf defaults and full buffer (matching AniZen).
+        // Overriding probesize, analyzeduration, stream-lavf-o reconnect, or shrinking
+        // demuxer-max-bytes to 20-24 MB slows startup, hurts buffering, and breaks probing.
+        player.restoreCache()
+        applyTelegramVideoFilter(video.videoUrl)
     }
 
     @Suppress("MagicNumber")
@@ -1937,18 +1895,25 @@ class PlayerActivity : BaseActivity() {
         } else {
             0
         }
-        val qParam = Uri.parse(url).getQueryParameter("q").orEmpty()
-        when {
-            qParam == "original" || qParam == "hls" || qParam == "auto" -> {
-                MPVLib.setPropertyString("vf", "")
-            }
-            else -> {
-                val targetQ = qParam.toIntOrNull()
-                if (targetQ != null && targetQ in 240..2160 && (actualShort == 0 || targetQ < actualShort)) {
-                    MPVLib.setPropertyString("vf", "scale=-2:$targetQ")
-                } else {
-                    MPVLib.setPropertyString("vf", "")
+        val qParam = if (url.contains("127.0.0.1:49731")) {
+            Uri.parse(url).getQueryParameter("q").orEmpty()
+        } else {
+            ""
+        }
+        val targetQ = qParam.toIntOrNull()
+        val needsScale = targetQ != null &&
+            targetQ in 240..2160 &&
+            (actualShort == 0 || targetQ < actualShort)
+        synchronized(tgScaleLock) {
+            if (needsScale) {
+                if (tgScaleActive) {
+                    MPVLib.command(arrayOf("vf", "remove", TG_SCALE_LABEL))
                 }
+                MPVLib.command(arrayOf("vf", "add", "$TG_SCALE_LABEL:scale=-2:$targetQ"))
+                tgScaleActive = true
+            } else if (tgScaleActive) {
+                MPVLib.command(arrayOf("vf", "remove", TG_SCALE_LABEL))
+                tgScaleActive = false
             }
         }
     }
@@ -1958,17 +1923,34 @@ class PlayerActivity : BaseActivity() {
             ?: videoUrl
     }
 
+    private fun clearHttpOptionsIfApplied() {
+        if (!appliedHttpOptions) return
+        MPVLib.setOptionString("http-header-fields", "")
+        MPVLib.setOptionString("user-agent", "")
+        appliedHttpOptions = false
+    }
+
     private fun setHttpOptions(video: Video) {
-        if (viewModel.isEpisodeOnline() != true) return
+        if (viewModel.isEpisodeOnline() != true) {
+            clearHttpOptionsIfApplied()
+            return
+        }
         val source = viewModel.currentSource.value as? AnimeHttpSource
 
-        val rawHeaders = video.headers ?: source?.headers ?: return
+        val rawHeaders = video.headers ?: source?.headers
+        if (rawHeaders == null) {
+            clearHttpOptionsIfApplied()
+            return
+        }
         val headers = rawHeaders
             .toMultimap()
             .mapValues { it.value.firstOrNull() ?: "" }
             .toMutableMap()
 
-        if (headers.isEmpty()) return
+        if (headers.isEmpty()) {
+            clearHttpOptionsIfApplied()
+            return
+        }
 
         if (headers["User-Agent"].isNullOrEmpty()) {
             headers["User-Agent"] = networkHelper.defaultUserAgentProvider()
@@ -1984,6 +1966,7 @@ class PlayerActivity : BaseActivity() {
         headers["User-Agent"]?.let {
             MPVLib.setOptionString("user-agent", it)
         }
+        appliedHttpOptions = true
     }
 
     /**
@@ -2074,9 +2057,11 @@ class PlayerActivity : BaseActivity() {
         setupChapters()
         ensureRealVideoTrackSelected()
         setupTracks()
+        // Reset global `start` after normal load completes so it cannot leak into later loads.
+        runCatching { MPVLib.setPropertyString("start", "0") }
         val expectedLoadVersion = synchronized(httpServerLock) { videoLoadVersion }
         val loadedDuration = refreshDurationFromMpv(expectedLoadVersion)
-        if (loadedDuration == null || loadedDuration <= 0.0) {
+        if (loadedDuration == null || loadedDuration < SHORT_DURATION_RECHECK_SECS) {
             scheduleDurationRefresh(expectedLoadVersion)
         }
         viewModel.isLoading.update { viewModel.pausedForCache.value }
@@ -2138,7 +2123,9 @@ class PlayerActivity : BaseActivity() {
     private fun updateDurationFromMpv(rawDuration: Double) {
         if (!rawDuration.isFinite() || rawDuration <= 0.0) return
         val seconds = rawDuration.toFloat()
-        viewModel.duration.update { seconds }
+        if (viewModel.duration.value != seconds) {
+            viewModel.duration.update { seconds }
+        }
     }
 
     private fun refreshDurationFromMpv(
@@ -2176,7 +2163,7 @@ class PlayerActivity : BaseActivity() {
                 }
                 if (!stillCurrent) break
                 val current = refreshDurationFromMpv(expectedLoadVersion)
-                if (current != null && current > 0.0) break
+                if (current != null && current >= SHORT_DURATION_RECHECK_SECS) break
                 delay(DURATION_POLL_DELAY_MS)
                 tries++
             }
