@@ -13,9 +13,9 @@ class PlayerObserver(val activity: PlayerActivity) :
     MPVLib.LogObserver {
 
     private fun postToPlayer(block: () -> Unit) {
-        if (activity.player.isExiting || !activity.player.initialized) return
+        if (activity.isFinishing || activity.isDestroyed || activity.player.isExiting || !activity.player.initialized) return
         activity.runOnUiThread {
-            if (activity.player.isExiting || !activity.player.initialized) return@runOnUiThread
+            if (activity.isFinishing || activity.isDestroyed || activity.player.isExiting || !activity.player.initialized) return@runOnUiThread
             try {
                 block()
             } catch (e: Exception) {
@@ -81,8 +81,9 @@ class PlayerObserver(val activity: PlayerActivity) :
         if (text.contains("HTTP error")) httpError = text
         logcat.logcat("mpv/$prefix", logPriority) { text }
 
-        if (level == MPVLib.mpvLogLevel.MPV_LOG_LEVEL_ERROR || level == MPVLib.mpvLogLevel.MPV_LOG_LEVEL_FATAL ||
-            text.contains("Cannot open", ignoreCase = true) || text.contains("failed to open", ignoreCase = true)
+        if (!activity.player.isExiting && activity.player.initialized &&
+            (level == MPVLib.mpvLogLevel.MPV_LOG_LEVEL_ERROR || level == MPVLib.mpvLogLevel.MPV_LOG_LEVEL_FATAL ||
+                text.contains("Cannot open", ignoreCase = true) || text.contains("failed to open", ignoreCase = true))
         ) {
             postToPlayer { activity.viewModel.handleMpvLogFailure(text) }
         }

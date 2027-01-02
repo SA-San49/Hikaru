@@ -315,6 +315,11 @@ class PlayerViewModel @JvmOverloads constructor(
     // False because the video shouldn't start paused
     private val _pausedState = MutableStateFlow<Boolean?>(false)
     val pausedState = _pausedState.asStateFlow()
+    @Volatile private var userPaused: Boolean = false
+    fun isUserPaused(): Boolean = userPaused
+
+    fun clearUserPaused() { userPaused = false }
+    fun markUserPaused() { userPaused = true }
 
     private val _controlsShown = MutableStateFlow(!playerPreferences.hideControls().get())
     val controlsShown = _controlsShown.asStateFlow()
@@ -431,23 +436,57 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     private var directVideoMode: Boolean = false
+    private var directIptvMode: Boolean = false
+    private var directLiveMode: Boolean = false
     private var directBaseUrl: String = ""
     private var directHeaders: okhttp3.Headers? = null
     private var telegramQualityManuallySelected: Boolean = false
 
     fun isDirectVideoMode(): Boolean = directVideoMode
 
-    fun initDirectVideo(title: String, sourceLabel: String, videos: List<Video>) {
+    fun isIptvMode(): Boolean = directIptvMode
+
+    fun isLiveStreamMode(): Boolean = directLiveMode
+
+    /** Resets direct/IPTV/live state when a singleTask PlayerActivity switches to an episode intent. */
+    fun clearDirectVideoMode() {
+        directVideoMode = false
+        directIptvMode = false
+        directLiveMode = false
+        directBaseUrl = ""
+        directHeaders = null
+        telegramQualityManuallySelected = false
+    }
+
+    private fun isSupportedDirectUrl(url: String): Boolean =
+        url.startsWith("http", ignoreCase = true) ||
+            url.startsWith("rtsp", ignoreCase = true) ||
+            url.startsWith("rtmp", ignoreCase = true) ||
+            url.startsWith("srt", ignoreCase = true)
+
+    fun initDirectVideo(
+        title: String,
+        sourceLabel: String,
+        videos: List<Video>,
+        isIptv: Boolean = false,
+        isLiveStream: Boolean = false,
+    ) {
         val primary = videos.firstOrNull { it.preferred } ?: videos.first()
         directVideoMode = true
+        directIptvMode = isIptv || isLiveStream
+        directLiveMode = isLiveStream
         telegramQualityManuallySelected = false
         directBaseUrl = primary.videoUrl.substringBefore("&q=").substringBefore("?q=")
         directHeaders = primary.headers
         mediaTitle.update { title }
         animeTitle.update { sourceLabel }
-        _isEpisodeOnline.update { primary.videoUrl.startsWith("http") }
+        _isEpisodeOnline.update { isSupportedDirectUrl(primary.videoUrl) }
         _currentVideo.update { primary }
-        val hosterName = "$sourceLabel HLS Stream"
+        val hosterName = when {
+            isLiveStream -> "$sourceLabel Live"
+            directIptvMode -> "$sourceLabel IPTV"
+            else -> "$sourceLabel HLS Stream"
+        }
         _hosterList.update {
             listOf(
                 Hoster(
@@ -469,6 +508,9 @@ class PlayerViewModel @JvmOverloads constructor(
         _hosterExpandedList.update { listOf(true) }
         _selectedHosterVideoIndex.update { 0 to 0 }
         _isLoadingHosters.update { false }
+        setIsStopped(false)
+        userPaused = false
+        _pausedState.update { false }
         _isLoadingEpisode.update { true }
         isLoading.update { true }
         _hasPreviousEpisode.update { false }
@@ -551,7 +593,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
     fun isEpisodeOnline(): Boolean? {
         if (directVideoMode) {
-            return currentVideo.value?.videoUrl?.startsWith("http") == true
+            return currentVideo.value?.videoUrl?.let(::isSupportedDirectUrl) == true
         }
         val anime = currentAnime.value ?: return null
         val episode = currentEpisode.value ?: return null
@@ -768,7 +810,11 @@ class PlayerViewModel @JvmOverloads constructor(
             }
 
             if (!isLoadingTracks.value) {
-                onFinishLoadingTracks()
+                runCatching { onFinishLoadingTracks() }.onFailure {
+                    isLoadingTracks.update { _ -> true }
+                    updateIsLoadingEpisode(false)
+                    setPausedState()
+                }
             }
         }
     }
@@ -1201,7 +1247,8 @@ class PlayerViewModel @JvmOverloads constructor(
         }
     }
 
-    fun pause() {
+    fun pause(userInitiated: Boolean = true) {
+        if (userInitiated) userPaused = true
         activity.player.paused = true
         _paused.update { true }
         runCatching {
@@ -1210,8 +1257,19 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     fun unpause() {
+        userPaused = false
         activity.player.paused = false
         _paused.update { false }
+    }
+
+    /** Updates observed pause state in the UI without writing a command back into MPV. */
+    fun syncPausedFromObserver(isPaused: Boolean) {
+        _paused.update { isPaused }
+        if (isPaused) {
+            runCatching {
+                activity.setPictureInPictureParams(activity.createPipParams())
+            }
+        }
     }
 
     private val showStatusBar = playerPreferences.showSystemStatusBar().get()
@@ -2322,7 +2380,8 @@ class PlayerViewModel @JvmOverloads constructor(
 
         // Pause until everything has loaded
         updatePausedState()
-        pause()
+        activity.resetLivePauseTracking()
+        pause(userInitiated = false)
         if (source !is ExternalCatalogueSource && !directVideoMode) {
             kotlinx.coroutines.delay(500)
         }

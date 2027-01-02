@@ -1,7 +1,9 @@
 package eu.kanade.tachiyomi.ui.browse
 
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.Panorama
 import androidx.compose.material.icons.outlined.Refresh
@@ -22,7 +24,9 @@ import eu.kanade.domain.ui.UiPreferences
 import eu.kanade.domain.ui.model.PanoramaMode
 import eu.kanade.presentation.anime.components.LocalPanoramaCover
 import eu.kanade.presentation.components.AppBar
+import eu.kanade.presentation.browse.iptv.IptvBrowseContent
 import eu.kanade.presentation.components.TabbedScreen
+import eu.kanade.presentation.more.settings.screen.browse.ExtensionReposScreen
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.data.connections.discord.DiscordRPCService
 import eu.kanade.tachiyomi.data.connections.discord.DiscordScreen
@@ -84,6 +88,7 @@ data object BrowseTab : Tab {
         val navigator = LocalNavigator.currentOrThrow
         val uiPreferences = remember { Injekt.get<UiPreferences>() }
         val showFeedInBrowse by uiPreferences.showFeedInBrowse().collectAsStatePref()
+        val browseIptvMode by uiPreferences.browseIptvMode().collectAsStatePref()
 
         // Hoisted for extensions tab's search bar
         val extensionsScreenModel = rememberScreenModel { ExtensionsScreenModel() }
@@ -205,15 +210,36 @@ data object BrowseTab : Tab {
 
         val state = rememberPagerState { tabs.size }
 
-        TabbedScreen(
-            titleRes = MR.strings.browse,
-            tabs = tabs,
-            state = state,
-            searchQuery = extensionSearchQuery,
-            onChangeSearchQuery = extensionsScreenModel::search,
-            scrollable = false,
-            testTagPrefix = "browse",
-        )
+        AnimatedContent(
+            targetState = browseIptvMode,
+            label = "browse_mode_switch",
+        ) { isIptv ->
+            if (isIptv) {
+                IptvBrowseContent(
+                    onSwitchToRegular = { uiPreferences.browseIptvMode().set(false) },
+                    onManageRepos = {
+                        navigator.push(ExtensionReposScreen(initialTab = ExtensionReposScreen.TAB_IPTV))
+                    },
+                )
+            } else {
+                TabbedScreen(
+                    titleRes = MR.strings.browse,
+                    tabs = tabs,
+                    state = state,
+                    searchQuery = extensionSearchQuery,
+                    onChangeSearchQuery = extensionsScreenModel::search,
+                    scrollable = false,
+                    testTagPrefix = "browse",
+                    globalActions = persistentListOf(
+                        AppBar.Action(
+                            title = "Switch to IPTV",
+                            icon = Icons.Outlined.LiveTv,
+                            onClick = { uiPreferences.browseIptvMode().set(true) },
+                        ),
+                    ),
+                )
+            }
+        }
         LaunchedEffect(state, showFeedInBrowse) {
             switchToExtensionTabChannel.receiveAsFlow()
                 .collectLatest { 

@@ -184,5 +184,6 @@ class AppModule(val app: Application) : InjektModule {
         addSingletonFactory { eu.kanade.tachiyomi.data.comments.CommentMediaResolver(get(), get(), get()) }
         addSingletonFactory { eu.kanade.tachiyomi.data.comments.CommentImageUploader(app, get(), get(), get()) }
         addSingletonFactory { eu.kanade.tachiyomi.data.comments.KlipyGifClient(get()) }
+        addSingletonFactory { eu.kanade.tachiyomi.data.iptv.IptvRepository(app, get(), get()) }
     }
 }
