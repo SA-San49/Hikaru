@@ -40,6 +40,8 @@ data class IptvChannel(
     val tvgId: String? = null,
     val country: String? = null,
     val language: String? = null,
+    val resolution: String? = null,
+    val qualityLabel: String? = null,
     val userAgent: String? = null,
     val referrer: String? = null,
     val origin: String? = null,
@@ -53,6 +55,7 @@ data class IptvUserState(
     val repos: List<IptvRepo> = emptyList(),
     val favoriteChannelIds: Set<String> = emptySet(),
     val recentChannelIds: List<String> = emptyList(),
+    val defaultsSeeded: Boolean = false,
 )
 
 @Serializable
@@ -74,8 +77,44 @@ data class IptvCatalogPlaylistJson(
 data class IptvQuickAddPreset(val name: String, val url: String, val description: String)
 
 object IptvPresets {
-    val starterPresets = listOf(
-        IptvQuickAddPreset("IPTV-Org Global", "https://iptv-org.github.io/iptv/index.m3u", "Worldwide public channels"),
-        IptvQuickAddPreset("IPTV-Org Animation", "https://iptv-org.github.io/iptv/categories/animation.m3u", "Animation & anime channels"),
+    val starterPresets: List<IptvQuickAddPreset> = emptyList()
+}
+
+object IptvDefaultRepos {
+    const val WORKING_URL = "https://raw.githubusercontent.com/SA-San49/Hikaru-IPTV/main/generated/Hikaru-IPTV(Working).m3u"
+    const val ALL_URL = "https://raw.githubusercontent.com/SA-San49/Hikaru-IPTV/main/generated/Hikaru-IPTV(All).m3u"
+    const val INCONSISTENT_URL = "https://raw.githubusercontent.com/SA-San49/Hikaru-IPTV/main/generated/Hikaru-IPTV(Inconsistent).m3u"
+
+    fun createDefaults(): List<IptvRepo> = listOf(
+        IptvRepo(
+            id = IptvRepoUrlHelper.stableId("iptv", WORKING_URL),
+            name = "Hikaru IPTV (Working)",
+            url = WORKING_URL,
+            type = IptvRepoType.M3U,
+            isVisible = true,
+            hasCustomName = true,
+        ),
+        IptvRepo(
+            id = IptvRepoUrlHelper.stableId("iptv", ALL_URL),
+            name = "Hikaru IPTV (All)",
+            url = ALL_URL,
+            type = IptvRepoType.M3U,
+            isVisible = false,
+            hasCustomName = true,
+        ),
+        IptvRepo(
+            id = IptvRepoUrlHelper.stableId("iptv", INCONSISTENT_URL),
+            name = "Hikaru IPTV (Inconsistent)",
+            url = INCONSISTENT_URL,
+            type = IptvRepoType.M3U,
+            isVisible = false,
+            hasCustomName = true,
+        ),
     )
 }
+
+@Serializable
+data class IptvMeasuredQuality(
+    val height: Int = 0,
+    val bitrateKbps: Int = 0,
+)

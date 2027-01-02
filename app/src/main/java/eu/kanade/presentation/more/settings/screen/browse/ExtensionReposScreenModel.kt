@@ -87,6 +87,7 @@ class ExtensionReposScreenModel(
                 IptvRepository.AddResult.AlreadyExists -> _events.send(RepoEvent.Message("IPTV repo already exists"))
                 is IptvRepository.AddResult.Updated -> _events.send(RepoEvent.Message("IPTV repo updated"))
                 is IptvRepository.AddResult.Success -> _events.send(RepoEvent.Message("IPTV repo added"))
+                IptvRepository.AddResult.StorageError -> _events.send(RepoEvent.Message("Could not save IPTV data: saved state file could not be read"))
             }
         }
     }
@@ -106,6 +107,7 @@ class ExtensionReposScreenModel(
                 IptvRepository.AddResult.AlreadyExists -> _events.send(RepoEvent.Message("IPTV account already exists"))
                 is IptvRepository.AddResult.Updated -> _events.send(RepoEvent.Message("Xtream IPTV repo updated"))
                 is IptvRepository.AddResult.Success -> _events.send(RepoEvent.Message("Xtream IPTV repo added"))
+                IptvRepository.AddResult.StorageError -> _events.send(RepoEvent.Message("Could not save IPTV data: saved state file could not be read"))
             }
         }
     }
@@ -145,7 +147,9 @@ class ExtensionReposScreenModel(
 
     fun deleteIptvRepo(repoId: String) {
         screenModelScope.launchIO {
-            iptvRepository.deleteRepo(repoId)
+            if (!iptvRepository.deleteRepo(repoId)) {
+                _events.send(RepoEvent.Message("Could not save IPTV data: saved state file could not be read"))
+            }
         }
     }
 
@@ -157,7 +161,9 @@ class ExtensionReposScreenModel(
 
     fun onToggleIptvRepoVisibility(repoId: String, isVisible: Boolean) {
         screenModelScope.launchIO {
-            iptvRepository.toggleRepoVisibility(repoId, isVisible)
+            if (!iptvRepository.toggleRepoVisibility(repoId, isVisible)) {
+                _events.send(RepoEvent.Message("Could not save IPTV data: saved state file could not be read"))
+            }
         }
     }
 

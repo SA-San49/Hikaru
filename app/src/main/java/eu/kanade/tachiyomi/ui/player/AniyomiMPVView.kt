@@ -64,6 +64,8 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
     private var surfaceAttached = false
     val isReadyForPlayback: Boolean
         get() = initialized && surfaceAttached
+    val currentEngine: MPV?
+        get() = mpv
 
     fun initialize(
         configDir: String,
@@ -95,18 +97,27 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         flushPendingPlayback()
     }
 
-    fun destroy() {
+    /**
+     * Detaches the Android surface and unbinds observers immediately on the UI thread,
+     * returning the native engine so callers can run blocking `engine.close()` off-thread.
+     */
+    fun detachAndUnbindForAsyncClose(): MPV? {
         pendingVideoToPlay = null
         pendingPlayBlock = null
         holder.removeCallback(this)
         if (surfaceAttached) surfaceDestroyed(holder)
 
         initialized = false
-        mpv?.let { engine ->
-            MPVLib.unbind(engine)
-            engine.close()
-        }
+        val engine = mpv
         mpv = null
+        if (engine != null) {
+            MPVLib.unbind(engine)
+        }
+        return engine
+    }
+
+    fun destroy() {
+        detachAndUnbindForAsyncClose()?.close()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {

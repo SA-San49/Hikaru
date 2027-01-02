@@ -111,4 +111,119 @@ class IptvParserTest {
         assertEquals("https://example.com/news.m3u", catalog.playlists[0].url)
         assertEquals("News", catalog.playlists[0].category)
     }
+
+    @Test
+    fun channelMetaQualityLanguageCountryAndRecommendations() {
+        assertEquals(2160, IptvChannelMeta.extractQualityHeight("Sony 4K UHD"))
+        assertEquals(1080, IptvChannelMeta.extractQualityHeight("Al Mashhad (1080p)"))
+        assertEquals(720, IptvChannelMeta.extractQualityHeight("Ajman TV HD"))
+        assertEquals("Al Arabiya Business", IptvChannelMeta.cleanDisplayName("Al Arabiya Business (1080p) [Geo-blocked]"))
+        assertEquals(setOf("ara", "eng"), IptvChannelMeta.extractLanguageCodes("ara;en"))
+        assertEquals(setOf("eng", "fra"), IptvChannelMeta.extractLanguageCodes("English;fre"))
+        assertEquals("1!", IptvChannelMeta.formatCountryLabel("1!"))
+        assertEquals("India IPTV", IptvRepoUrlHelper.deriveRepoName("https://iptv-org.github.io/iptv/countries/in.m3u"))
+        assertTrue(IptvChannelMeta.isUndefinedGroup("Undefined"))
+        assertTrue(IptvChannelMeta.isUndefinedGroup("General"))
+        assertFalse(IptvFilterSettings().ipRecommendationsEnabled)
+
+        val localCh = IptvChannel("1", 1, "India News (1080p)", "https://a.example/1.m3u8", "News", logoUrl = "https://a.example/1.png", country = "IN", language = "hin;eng")
+        val otherCh = IptvChannel("2", 2, "Other TV", "https://a.example/2.m3u8", "Undefined", country = "ZZ", language = "cat")
+        val prefs = IptvFilterSettings(preferredLanguages = setOf("eng"), strictLanguageFilter = true, minQuality = IptvQualityFilter.HD_720P)
+        assertEquals(2, prefs.activeFilterCount())
+        assertEquals(0, IptvChannelMeta.extractQualityHeight("4Kids TV"))
+        assertEquals(0, IptvChannelMeta.extractQualityHeight("2Kings News"))
+        val prefsScore = IptvFilterSettings(preferredLanguages = setOf("eng"))
+        val base = IptvChannel("3", 3, "News (1080p)", "https://a.example/3.m3u8", "News", logoUrl = "https://a.example/3.png", country = "ZZ", language = "cat")
+        val sameCountry = base.copy(country = "IN")
+        val sameLang = base.copy(language = "eng")
+        assertTrue(IptvChannelMeta.recommendationScore(sameCountry, prefsScore, "IN", 1080, setOf("cat")) > IptvChannelMeta.recommendationScore(base, prefsScore, "IN", 1080, setOf("cat")))
+        assertTrue(IptvChannelMeta.recommendationScore(sameLang, prefsScore, "IN", 1080, setOf("eng")) > IptvChannelMeta.recommendationScore(base, prefsScore, "IN", 1080, setOf("cat")))
+        val localScore = IptvChannelMeta.recommendationScore(localCh, prefs, "IN", 1080, setOf("hin", "eng"))
+        val otherScore = IptvChannelMeta.recommendationScore(otherCh, prefs, "IN", 0, setOf("cat"))
+        assertTrue(localScore > otherScore)
+        assertEquals(setOf("US", "CA", "GB"), IptvChannelMeta.extractCountryCodes("US;ca, GB"))
+        val multiCountryCh = base.copy(country = "US;IN")
+        assertTrue(IptvChannelMeta.recommendationScore(multiCountryCh, prefsScore, "IN", 1080, setOf("cat")) > IptvChannelMeta.recommendationScore(base, prefsScore, "IN", 1080, setOf("cat")))
+    }
+
+    @Test
+    fun filterResetAndSafeLatencyProfilesWork() {
+        val customized = IptvFilterSettings(
+            preferredLanguages = setOf("hin"),
+            strictLanguageFilter = true,
+            ipRecommendationsEnabled = true,
+            manualCountryCode = "IN",
+            selectedCountries = setOf("IN"),
+            streamType = IptvStreamTypeFilter.LIVE_ONLY,
+            minQuality = IptvQualityFilter.FHD_1080P,
+            hideUndefinedGroups = true,
+            hideWithoutLogos = true,
+            deduplicateByName = true,
+            sortOrder = IptvSortOrder.QUALITY,
+        )
+        assertTrue(customized.hasActiveChanges())
+        assertEquals(7, customized.activeFilterCount())
+        val reset = customized.resetFiltersOnly()
+        assertFalse(reset.hasActiveChanges())
+        assertEquals(0, reset.activeFilterCount())
+        assertNull(reset.manualCountryCode)
+        assertTrue(reset.ipRecommendationsEnabled)
+        IptvLatencyProfile.entries.forEach { profile ->
+            assertTrue(profile.probeSize >= 262_144)
+            assertTrue(profile.analyzeSecs.toDouble() >= 1.0)
+            assertTrue(profile.timeoutSecs >= 10)
+        }
+    }
+
+    @Test
+    fun parsesInlineHeadersResolutionQualityDefaultsAndSrt() {
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 tvg-id="1Plus1.ua@SD" tvg-resolution="1920x1080" tvg-quality="1080p" http-user-agent="InlineAgent/1.0" http-referrer="https://ref.example.com/" http-origin="https://ref.example.com" group-title="News",1+1 Marafon
+            https://stream.example.com/1plus1.m3u8
+            #EXTINF:-1 tvg-resolution="1024x576" tvg-quality="576p" http-user-agent="InlineAgent/1.0",Override Test
+            #EXTVLCOPT:http-user-agent=VlcAgent/2.0
+            srt://102.89.119.176:4001
+        """.trimIndent()
+        val initialBatches = mutableListOf<Int>()
+        val channels = IptvM3uParser.parse(
+            BufferedReader(StringReader(m3u)),
+            repoId = "r1",
+            repoName = "Hikaru IPTV",
+            initialBatchSize = 1,
+            onInitialBatch = { initialBatches.add(it.size) },
+        )
+        assertEquals(listOf(1), initialBatches)
+        assertEquals(2, channels.size)
+        val first = channels[0]
+        assertEquals("1920x1080", first.resolution)
+        assertEquals("1080p", first.qualityLabel)
+        assertEquals("InlineAgent/1.0", first.userAgent)
+        assertEquals("https://ref.example.com/", first.referrer)
+        assertEquals("https://ref.example.com", first.origin)
+        assertEquals(1080, IptvChannelMeta.resolveQualityHeight(first.name, first.resolution, first.qualityLabel))
+        assertEquals(576, IptvChannelMeta.parseResolutionHeight(channels[1].resolution, channels[1].qualityLabel))
+        assertEquals("576p", IptvChannelMeta.formatQualityBadge(576))
+        assertEquals("VlcAgent/2.0", channels[1].userAgent)
+        assertTrue(IptvRepoUrlHelper.isAllowedStreamUrl("srt://102.89.119.176:4001"))
+
+        assertEquals("~1080p", IptvChannelMeta.formatAccurateQualityBadge(1080, isVerified = false))
+        assertEquals("1080p · Low", IptvChannelMeta.formatAccurateQualityBadge(1080, isVerified = true, bitrateKbps = 2998))
+        assertEquals("1080p", IptvChannelMeta.formatAccurateQualityBadge(1080, isVerified = true, bitrateKbps = 5500))
+        assertTrue(IptvChannelMeta.isLowBitrateForHeight(2160, 4500))
+        assertFalse(IptvChannelMeta.isLowBitrateForHeight(720, 2200))
+
+        assertTrue(IptvPresets.starterPresets.isEmpty())
+        val defaults = IptvDefaultRepos.createDefaults()
+        assertEquals(3, defaults.size)
+        assertEquals(1, defaults.count { it.isVisible })
+        assertTrue(defaults.first { it.isVisible }.url.contains("Hikaru-IPTV(Working).m3u"))
+        assertEquals(2, defaults.count { !it.isVisible })
+
+        val s = IptvFilterSettings(gridColumns = 4)
+        assertEquals(4, s.resetFiltersOnly().gridColumns)
+        val strictOnly = IptvFilterSettings(strictLanguageFilter = true)
+        assertTrue(strictOnly.hasActiveChanges())
+        assertFalse(strictOnly.resetFiltersOnly().strictLanguageFilter)
+    }
 }
