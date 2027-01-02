@@ -77,8 +77,8 @@ import eu.kanade.tachiyomi.data.connections.discord.PlayerData
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.data.telegram.Td
-import eu.kanade.tachiyomi.data.cloud.ExternalCatalogueSource
 import eu.kanade.tachiyomi.data.telegram.TelegramCatalogueSource
+import eu.kanade.tachiyomi.data.player.service.HttpServerService
 import eu.kanade.tachiyomi.data.torrentServer.service.TorrentServerService
 import eu.kanade.tachiyomi.databinding.PlayerLayoutBinding
 import eu.kanade.tachiyomi.network.NetworkHelper
@@ -104,12 +104,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import logcat.LogPriority
 import tachiyomi.domain.anime.model.asAnimeCover
 import tachiyomi.core.common.i18n.stringResource
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicReference
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.launchNonCancellable
 import tachiyomi.core.common.util.lang.launchUI
@@ -178,6 +181,18 @@ class PlayerActivity : BaseActivity() {
     }
 
     private var pipReceiver: BroadcastReceiver? = null
+    private val httpServerLock = Any()
+    private val videoLoadLock = Any()
+    private val durationPollJob = AtomicReference<Job?>(null)
+    private var appliedHttpOptions = false
+    private val tgScaleLock = Any()
+    private var tgScaleActive = false
+    private var httpServerLease: HttpServerService.Lease? = null
+    private var httpServerRequestVersion: Long = 0L
+    private var videoLoadVersion: Long = 0L
+    private var currentHttpServerVideo: Video? = null
+    private var currentHttpServerOriginalVideo: Video? = null
+    private var pendingHttpServerVideo: Pair<Video, Long?>? = null
 
     val isTv by lazy {
         packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
@@ -194,18 +209,34 @@ class PlayerActivity : BaseActivity() {
     }
 
     companion object {
+        private val SAFE_METADATA_MPV_OPTIONS = setOf(
+            "user-agent",
+            "referrer",
+            "http-header-fields",
+            "network-timeout",
+            "force-seekable",
+            "correct-pts",
+            "video-aspect-override",
+            "demuxer-max-bytes",
+            "demuxer-readahead-secs",
+            "cache",
+            "cache-secs",
+            "hwdec",
+            "audio-delay",
+            "sub-delay",
+            "volume",
+            "speed",
+        )
         private const val EXTRA_DIRECT_URL = "directUrl"
         private const val EXTRA_DIRECT_TITLE = "directTitle"
         private const val EXTRA_DIRECT_SOURCE = "directSource"
         private const val EXTRA_DIRECT_HEADERS = "directHeaders"
         private const val EXTRA_DIRECT_WIDTH = "directWidth"
         private const val EXTRA_DIRECT_HEIGHT = "directHeight"
-        private const val TG_DEMUXER_MAX_BYTES = 20 * 1024 * 1024
-        private const val TG_DEMUXER_BACK_BYTES = 6 * 1024 * 1024
-        private const val TG_EXT_DEMUXER_MAX_BYTES = 24 * 1024 * 1024
-        private const val TG_EXT_DEMUXER_BACK_BYTES = 8 * 1024 * 1024
-        private const val TG_LAVF_PROBESIZE = "2097152"
-        private const val TG_LAVF_ANALYZE_SECS = "2.5"
+        private const val DURATION_POLL_ATTEMPTS = 15
+        private const val DURATION_POLL_DELAY_MS = 300L
+        private const val SHORT_DURATION_RECHECK_SECS = 30.0
+        private const val TG_SCALE_LABEL = "@tg_scale"
         private const val TG_PROBE_ATTEMPTS = 15
         private const val TG_PROBE_DELAY_MS = 200L
         private const val ANISKIP_DURATION_POLL_ATTEMPTS = 8
@@ -449,8 +480,18 @@ class PlayerActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
-        player.isExiting = true
+        durationPollJob.getAndSet(null)?.cancel()
         PlayerStats.reset()
+        val leaseToRelease = synchronized(httpServerLock) {
+            player.isExiting = true
+            httpServerRequestVersion++
+            videoLoadVersion++
+            currentHttpServerVideo = null
+            currentHttpServerOriginalVideo = null
+            pendingHttpServerVideo = null
+            httpServerLease.also { httpServerLease = null }
+        }
+        leaseToRelease?.let { HttpServerService.release(this, it) }
 
         audioFocusRequest?.let {
             AudioManagerCompat.abandonAudioFocusRequest(audioManager, it)
@@ -488,7 +529,9 @@ class PlayerActivity : BaseActivity() {
             return
         }
 
-        player.isExiting = true
+        synchronized(httpServerLock) {
+            player.isExiting = true
+        }
         if (isFinishing) {
             MPVLib.command(arrayOf("stop"))
         } else {
@@ -606,14 +649,14 @@ class PlayerActivity : BaseActivity() {
             }
         }
 
+        // Register observers before initialize() so initial property-change events aren't dropped.
+        MPVLib.addLogObserver(playerObserver)
+        MPVLib.addObserver(playerObserver)
         player.initialize(
             configDir = configDir,
             cacheDir = applicationContext.cacheDir.path,
             logLvl = logLevel,
         )
-        MPVLib.setOptionString("idle", "yes")
-        MPVLib.addLogObserver(playerObserver)
-        MPVLib.addObserver(playerObserver)
     }
 
     private fun ensureBridgeScript() {
@@ -827,12 +870,7 @@ class PlayerActivity : BaseActivity() {
 
     override fun onResume() {
         if (player.initialized && player.paused == false) {
-            val activeVideo = viewModel.currentVideo.value
-            if (activeVideo != null && isTelegramVideo(activeVideo)) {
-                applyTelegramStreamingOptions(activeVideo)
-            } else {
-                player.restoreCache()
-            }
+            player.restoreCache()
         }
         // Reconectar Cast si estaba activo
         castManager.apply {
@@ -847,8 +885,14 @@ class PlayerActivity : BaseActivity() {
             return
         }
 
-        player.isExiting = false
+        val pending = synchronized(httpServerLock) {
+            player.isExiting = false
+            pendingHttpServerVideo.also { pendingHttpServerVideo = null }
+        }
         super.onResume()
+        pending?.let { (video, position) ->
+            setVideo(video, position)
+        }
 
         viewModel.currentVolume.update {
             audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).also {
@@ -898,16 +942,18 @@ class PlayerActivity : BaseActivity() {
                 viewModel.coreIdle.update { value == 1L }
             }
             "time-pos" -> {
+                val posSeconds = value.toFloat()
+                refreshDurationFromMpv()
                 if (!viewModel.isSeekingUI.value) {
-                    viewModel.updatePlayBackPos(value.toFloat())
-                    viewModel.setChapter(value.toFloat())
+                    viewModel.updatePlayBackPos(posSeconds)
+                    viewModel.setChapter(posSeconds)
                 }
             }
             "demuxer-cache-time" -> viewModel.updateReadAhead(value = value)
             "volume" -> viewModel.setMPVVolume(value.toInt())
             "volume-max" -> viewModel.volumeBoostCap = value.toInt() - 100
             // "chapter" -> viewModel.updateChapter(value)
-            "duration" -> viewModel.duration.update { value.toFloat() }
+            "duration" -> updateDurationFromMpv(value.toDouble())
             "user-data/current-anime/intro-length" -> viewModel.setAnimeSkipIntroLength(value)
         }
     }
@@ -928,7 +974,8 @@ class PlayerActivity : BaseActivity() {
                 viewModel.loadChapters()
                 viewModel.updateChapter(0)
             }
-            "track-list" -> viewModel.loadTracks()
+            "track-list" -> viewModel.loadTracks(synchronized(httpServerLock) { currentHttpServerVideo })
+            "duration" -> refreshDurationFromMpv()
         }
     }
 
@@ -1015,6 +1062,7 @@ class PlayerActivity : BaseActivity() {
     internal fun onObserverEvent(property: String, value: Double) {
         if (player.isExiting || !player.initialized) return
         when (property) {
+            "duration" -> updateDurationFromMpv(value)
             "speed" -> viewModel.playbackSpeed.update { value.toFloat() }
             "video-zoom" -> viewModel.videoZoom.update { value.toFloat() }
             "video-pan-x" -> viewModel.videoPanX.update { value.toFloat() }
@@ -1040,12 +1088,14 @@ class PlayerActivity : BaseActivity() {
                 viewModel.viewModelScope.launchIO { fileLoaded() }
             }
             MPVLib.mpvEventId.MPV_EVENT_VIDEO_RECONFIG -> {
+                refreshDurationFromMpv()
                 runOnUiThread { player.ensureSurfaceSynced() }
                 viewModel.restoreAspectRatio()
             }
             MPVLib.mpvEventId.MPV_EVENT_SEEK -> viewModel.isLoading.update { true }
             MPVLib.mpvEventId.MPV_EVENT_PLAYBACK_RESTART -> {
                 player.isExiting = false
+                refreshDurationFromMpv()
                 runOnUiThread { player.ensureSurfaceSynced() }
                 viewModel.restoreAspectRatio()
             }
@@ -1090,12 +1140,7 @@ class PlayerActivity : BaseActivity() {
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         if (!isInPictureInPictureMode) {
-            val activeVideo = viewModel.currentVideo.value
-            if (activeVideo != null && isTelegramVideo(activeVideo)) {
-                applyTelegramStreamingOptions(activeVideo)
-            } else {
-                player.restoreCache()
-            }
+            player.restoreCache()
             pipReceiver?.let {
                 unregisterReceiver(pipReceiver)
                 pipReceiver = null
@@ -1489,64 +1534,303 @@ class PlayerActivity : BaseActivity() {
         )
     }
 
+    fun cancelPendingHttpServerRequest(): Pair<Video, Long?>? =
+        synchronized(httpServerLock) {
+            httpServerRequestVersion++
+            pendingHttpServerVideo.also { pendingHttpServerVideo = null }
+        }
+
+    fun cancelPendingPlaybackRequests() {
+        synchronized(httpServerLock) {
+            httpServerRequestVersion++
+            videoLoadVersion++
+            pendingHttpServerVideo = null
+        }
+    }
+
+    enum class RestoreHttpServerResult {
+        STARTED,
+        SUPERSEDED,
+        FAILED,
+    }
+
+    fun restorePendingHttpServerRequest(pending: Pair<Video, Long?>): RestoreHttpServerResult =
+        setVideoInternal(pending.first, pending.second, queuePendingIfExiting = true)
+
     fun setVideo(video: Video?, position: Long? = null) {
-        if (player.isExiting) return
-        if (video == null) return
+        setVideoInternal(video, position, queuePendingIfExiting = false)
+    }
+
+    private fun setVideoInternal(
+        video: Video?,
+        position: Long? = null,
+        queuePendingIfExiting: Boolean,
+    ): RestoreHttpServerResult {
+        if (video == null) return RestoreHttpServerResult.FAILED
+
+        val initialResult = synchronized(httpServerLock) {
+            if (isDestroyed) {
+                RestoreHttpServerResult.FAILED
+            } else if (player.isExiting) {
+                if (queuePendingIfExiting && video.usesHttpServer()) {
+                    val latestVideo = viewModel.currentVideo.value
+                    if (latestVideo == null || video === latestVideo) {
+                        pendingHttpServerVideo = video to position
+                        RestoreHttpServerResult.STARTED
+                    } else {
+                        RestoreHttpServerResult.SUPERSEDED
+                    }
+                } else {
+                    RestoreHttpServerResult.SUPERSEDED
+                }
+            } else {
+                null
+            }
+        }
+        if (initialResult != null) return initialResult
 
         if (!player.isReadyForPlayback) {
             player.queueOrPlayVideo(video, position) { v, pos ->
                 runOnUiThread { setVideo(v, pos) }
             }
-            return
+            return RestoreHttpServerResult.STARTED
         }
 
-        // Re-apply saved subtitle properties before every file load. Some mpv
-        // runtime defaults can overwrite options set during initialization.
-        player.ensureSurfaceSynced()
-        player.applySubtitlePreferences()
-        MPVLib.setPropertyString("audio-display", "no")
-        MPVLib.setPropertyString("vid", "auto")
-        setHttpOptions(video)
-        applyTelegramStreamingOptions(video)
-
-        // Set mime-type for TV or if provided
-        val mime = video.mimeType ?: if (isTv) "video/mp4" else null
-        mime?.let {
-            MPVLib.setOptionString("android-mime-type", it)
-        }
-
-        if (viewModel.isLoadingEpisode.value) {
-            viewModel.currentEpisode.value?.let { episode ->
-                val preservePos = playerPreferences.preserveWatchingPosition().get()
-                val resumePosition = position
-                    ?: if (episode.seen && !preservePos) {
-                        0L
-                    } else {
-                        episode.last_second_seen
+        // Start the extension's local HTTP server if this video references the placeholder host.
+        if (video.usesHttpServer()) {
+            val expectedSelection = viewModel.selectedHosterVideoIndex.value
+            val requestVersion = synchronized(httpServerLock) {
+                if (isDestroyed) return RestoreHttpServerResult.FAILED
+                val latestVideo = viewModel.currentVideo.value
+                if (latestVideo != null && video !== latestVideo) {
+                    return RestoreHttpServerResult.SUPERSEDED
+                }
+                if (player.isExiting) {
+                    if (queuePendingIfExiting) {
+                        pendingHttpServerVideo = video to position
+                        return RestoreHttpServerResult.STARTED
                     }
-                MPVLib.command(arrayOf("set", "start", "${resumePosition / 1000F}"))
+                    return RestoreHttpServerResult.SUPERSEDED
+                }
+                pendingHttpServerVideo = video to position
+                ++httpServerRequestVersion
             }
-        } else {
-            player.timePos?.let {
-                MPVLib.command(arrayOf("set", "start", "${player.timePos}"))
+            val sourceId = viewModel.currentSource.value?.id
+            if (sourceId != null) {
+                launchIO {
+                    val lease = HttpServerService.acquire(this@PlayerActivity, sourceId)
+                    if (lease != null && lease.port > 1) {
+                        val rewrittenVideo = video.copyHttpServer(lease.port)
+                        runOnUiThread {
+                            var releaseNewLease = false
+                            var previousLease: HttpServerService.Lease? = null
+                            synchronized(httpServerLock) {
+                                val latestVideo = viewModel.currentVideo.value
+                                val selectionChanged = viewModel.selectedHosterVideoIndex.value != expectedSelection
+                                if (isDestroyed || requestVersion != httpServerRequestVersion || selectionChanged || (latestVideo != null && video !== latestVideo)) {
+                                    if (requestVersion == httpServerRequestVersion && selectionChanged) {
+                                        pendingHttpServerVideo = null
+                                    }
+                                    releaseNewLease = true
+                                } else if (player.isExiting) {
+                                    // Keep pendingHttpServerVideo so onResume() retries playback.
+                                    releaseNewLease = true
+                                } else {
+                                    previousLease = httpServerLease
+                                    httpServerLease = lease
+                                    currentHttpServerVideo = rewrittenVideo
+                                    currentHttpServerOriginalVideo = video
+                                    pendingHttpServerVideo = null
+                                }
+                            }
+                            if (releaseNewLease) {
+                                HttpServerService.release(this@PlayerActivity, lease)
+                                return@runOnUiThread
+                            }
+                            if (previousLease != null && previousLease != lease) {
+                                HttpServerService.release(this@PlayerActivity, previousLease)
+                            }
+                            setVideo(rewrittenVideo, position)
+                        }
+                    } else {
+                        runOnUiThread {
+                            val shouldReportError = synchronized(httpServerLock) {
+                                if (requestVersion == httpServerRequestVersion) {
+                                    val latestVideo = viewModel.currentVideo.value
+                                    val selectionMatches = viewModel.selectedHosterVideoIndex.value == expectedSelection
+                                    val videoMatches = latestVideo == null || video === latestVideo
+                                    if (isDestroyed || !selectionMatches || !videoMatches) {
+                                        pendingHttpServerVideo = null
+                                        false
+                                    } else if (player.isExiting) {
+                                        // Keep pendingHttpServerVideo so onResume() retries playback.
+                                        false
+                                    } else {
+                                        pendingHttpServerVideo = null
+                                        true
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            if (shouldReportError) {
+                                onVideoError("Failed to start extension HTTP server for source $sourceId")
+                            }
+                        }
+                    }
+                }
+            } else {
+                val shouldReportError = synchronized(httpServerLock) {
+                    if (requestVersion == httpServerRequestVersion) {
+                        val latestVideo = viewModel.currentVideo.value
+                        val selectionMatches = viewModel.selectedHosterVideoIndex.value == expectedSelection
+                        val videoMatches = latestVideo == null || video === latestVideo
+                        if (isDestroyed || !selectionMatches || !videoMatches) {
+                            pendingHttpServerVideo = null
+                            false
+                        } else if (player.isExiting) {
+                            false
+                        } else {
+                            pendingHttpServerVideo = null
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                if (shouldReportError) {
+                    onVideoError("Cannot start extension HTTP server: current source is null")
+                }
+            }
+            return RestoreHttpServerResult.STARTED
+        }
+        val activeRequestVersion: Long
+        val leaseToRelease = synchronized(httpServerLock) {
+            if (video !== currentHttpServerVideo) {
+                val latestVideo = viewModel.currentVideo.value
+                if (latestVideo != null && video !== latestVideo) {
+                    return RestoreHttpServerResult.SUPERSEDED
+                }
+                httpServerRequestVersion++
+                activeRequestVersion = ++videoLoadVersion
+                currentHttpServerVideo = null
+                currentHttpServerOriginalVideo = null
+                pendingHttpServerVideo = null
+                httpServerLease.also { httpServerLease = null }
+            } else {
+                val latestVideo = viewModel.currentVideo.value
+                val originalVideo = currentHttpServerOriginalVideo
+                if (isDestroyed) {
+                    return RestoreHttpServerResult.FAILED
+                }
+                if (latestVideo != null && originalVideo != null && originalVideo !== latestVideo) {
+                    return RestoreHttpServerResult.SUPERSEDED
+                }
+                activeRequestVersion = ++videoLoadVersion
+                null
             }
         }
-        if (video.videoUrl.startsWith(TorrentServerUtils.hostUrl) ||
-            video.videoUrl.startsWith("magnet") ||
-            video.videoUrl.endsWith(".torrent")
-        ) {
+        leaseToRelease?.let { HttpServerService.release(this, it) }
+
+        val shouldLaunchTorrent = synchronized(videoLoadLock) {
+            if (isVideoRequestStale(video, activeRequestVersion)) return RestoreHttpServerResult.SUPERSEDED
+
+            durationPollJob.getAndSet(null)?.cancel()
+            viewModel.duration.update { 0f }
+
+            // Re-apply saved subtitle properties before every file load. Some mpv
+            // runtime defaults can overwrite options set during initialization.
+            player.ensureSurfaceSynced()
+            player.applySubtitlePreferences()
+            MPVLib.setPropertyString("audio-display", "no")
+            MPVLib.setPropertyString("vid", "auto")
+            setHttpOptions(video)
+            applyTelegramStreamingOptions(video)
+
+            // Set mime-type for TV or if provided
+            val mime = video.mimeType ?: if (isTv) "video/mp4" else null
+            mime?.let {
+                MPVLib.setOptionString("android-mime-type", it)
+            }
+
+            if (isVideoRequestStale(video, activeRequestVersion)) return RestoreHttpServerResult.SUPERSEDED
+
+            val startSeconds: Float? = if (viewModel.isLoadingEpisode.value) {
+                viewModel.currentEpisode.value?.let { episode ->
+                    val preservePos = playerPreferences.preserveWatchingPosition().get()
+                    val resumePosition = position
+                        ?: if (episode.seen && !preservePos) {
+                            0L
+                        } else {
+                            episode.last_second_seen
+                        }
+                    resumePosition / 1000F
+                }
+            } else {
+                player.timePos?.toFloat()
+            }
+            if (isVideoRequestStale(video, activeRequestVersion)) return RestoreHttpServerResult.SUPERSEDED
+
+            if (video.videoUrl.startsWith(TorrentServerUtils.hostUrl) ||
+                video.videoUrl.startsWith("magnet") ||
+                video.videoUrl.endsWith(".torrent")
+            ) {
+                startSeconds to true
+            } else {
+                loadFile(parseVideoUrl(video.videoUrl), video.mpvArgs, startSeconds)
+                startSeconds to false
+            }
+        }
+        val (pendingStartSeconds, launchTorrent) = shouldLaunchTorrent
+        if (launchTorrent) {
             launchIO {
                 TorrentServerService.start()
                 TorrentServerService.wait(10)
-                torrentLinkHandler(video.videoUrl, video.quality)
+                if (isVideoRequestStale(video, activeRequestVersion)) return@launchIO
+                torrentLinkHandler(video, activeRequestVersion, pendingStartSeconds)
             }
-        } else {
-            MPVLib.command(arrayOf("loadfile", parseVideoUrl(video.videoUrl)))
         }
         updateDiscordRPC(exitingPlayer = false)
+        return RestoreHttpServerResult.STARTED
     }
 
-    private fun torrentLinkHandler(videoUrl: String, quality: String) {
+    private fun isVideoRequestStale(video: Video, loadVersion: Long): Boolean =
+        synchronized(httpServerLock) {
+            if (isDestroyed || loadVersion != videoLoadVersion) {
+                return true
+            }
+            val expectedVideo = if (video === currentHttpServerVideo) {
+                currentHttpServerOriginalVideo
+            } else {
+                video
+            }
+            val latestVideo = viewModel.currentVideo.value
+            latestVideo != null && expectedVideo != null && expectedVideo !== latestVideo
+        }
+
+    private fun loadFile(
+        url: String,
+        mpvArgs: List<Pair<String, String>> = emptyList(),
+        startSeconds: Float? = null,
+    ) {
+        // Scope `sid`, `aid`, and `start` strictly to this file so they cannot leak across loads.
+        val forcedOptions = listOf(
+            "sid" to "no",
+            "aid" to "no",
+            "start" to if (startSeconds != null && startSeconds > 0f) "$startSeconds" else "0",
+        )
+        val effectiveArgs = withDashDemuxerIfNeeded(url, mpvArgs)
+        val options = formatMpvOptions(effectiveArgs + forcedOptions)
+        MPVLib.command(arrayOf("loadfile", url, "replace", "0", options))
+    }
+
+    private fun torrentLinkHandler(
+        video: Video,
+        requestVersion: Long,
+        startSeconds: Float? = null,
+    ) {
+        val videoUrl = video.videoUrl
+        val quality = video.quality
         var index = 0
 
         // check if link is from localSource
@@ -1554,7 +1838,10 @@ class PlayerActivity : BaseActivity() {
             val videoInputStream = applicationContext.contentResolver.openInputStream(Uri.parse(videoUrl))
             val torrent = TorrentServerApi.uploadTorrent(videoInputStream!!, quality, "", "", false)
             val torrentUrl = TorrentServerUtils.getTorrentPlayLink(torrent, 0)
-            MPVLib.command(arrayOf("loadfile", torrentUrl))
+            synchronized(videoLoadLock) {
+                if (isVideoRequestStale(video, requestVersion)) return
+                loadFile(torrentUrl, video.mpvArgs, startSeconds)
+            }
             return
         }
 
@@ -1571,7 +1858,10 @@ class PlayerActivity : BaseActivity() {
 
         val currentTorrent = TorrentServerApi.addTorrent(videoUrl, quality, "", "", false)
         val videoTorrentUrl = TorrentServerUtils.getTorrentPlayLink(currentTorrent, index)
-        MPVLib.command(arrayOf("loadfile", videoTorrentUrl))
+        synchronized(videoLoadLock) {
+            if (isVideoRequestStale(video, requestVersion)) return
+            loadFile(videoTorrentUrl, video.mpvArgs, startSeconds)
+        }
     }
 
     /**
@@ -1590,38 +1880,12 @@ class PlayerActivity : BaseActivity() {
         finish()
     }
 
-    private fun isTelegramVideo(video: Video): Boolean =
-        video.videoUrl.contains("127.0.0.1:49731") ||
-            video.videoUrl.startsWith("http://127.0.0.1:") ||
-            viewModel.isDirectVideoMode() ||
-            viewModel.currentSource.value is ExternalCatalogueSource
-
     private fun applyTelegramStreamingOptions(video: Video) {
-        val url = video.videoUrl
-        if (!isTelegramVideo(video)) return
-        val isExtensionStream = url.contains("src=ext") ||
-            viewModel.currentSource.value is ExternalCatalogueSource
-        val maxBytes = if (isExtensionStream) TG_EXT_DEMUXER_MAX_BYTES else TG_DEMUXER_MAX_BYTES
-        val backBytes = if (isExtensionStream) TG_EXT_DEMUXER_BACK_BYTES else TG_DEMUXER_BACK_BYTES
-        val readaheadSecs = "60"
-        val cacheSecs = "60"
-        MPVLib.setOptionString("demuxer-lavf-probesize", TG_LAVF_PROBESIZE)
-        MPVLib.setOptionString("demuxer-lavf-analyzeduration", TG_LAVF_ANALYZE_SECS)
-        MPVLib.setOptionString("demuxer-lavf-o", "fflags=+fastseek")
-        MPVLib.setOptionString(
-            "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2",
-        )
-        MPVLib.setPropertyString("cache", "yes")
-        MPVLib.setPropertyString("cache-pause", "yes")
-        MPVLib.setPropertyString("cache-pause-initial", "no")
-        MPVLib.setPropertyString("cache-pause-wait", "1")
-        MPVLib.setPropertyString("network-timeout", "90")
-        MPVLib.setPropertyString("demuxer-max-bytes", "$maxBytes")
-        MPVLib.setPropertyString("demuxer-max-back-bytes", "$backBytes")
-        MPVLib.setPropertyString("demuxer-readahead-secs", readaheadSecs)
-        MPVLib.setPropertyString("cache-secs", cacheSecs)
-        applyTelegramVideoFilter(url)
+        // Keep MPV's native demuxer/lavf defaults and full buffer (matching AniZen).
+        // Overriding probesize, analyzeduration, stream-lavf-o reconnect, or shrinking
+        // demuxer-max-bytes to 20-24 MB slows startup, hurts buffering, and breaks probing.
+        player.restoreCache()
+        applyTelegramVideoFilter(video.videoUrl)
     }
 
     @Suppress("MagicNumber")
@@ -1631,18 +1895,25 @@ class PlayerActivity : BaseActivity() {
         } else {
             0
         }
-        val qParam = Uri.parse(url).getQueryParameter("q").orEmpty()
-        when {
-            qParam == "original" || qParam == "hls" || qParam == "auto" -> {
-                MPVLib.setPropertyString("vf", "")
-            }
-            else -> {
-                val targetQ = qParam.toIntOrNull()
-                if (targetQ != null && targetQ in 240..2160 && (actualShort == 0 || targetQ < actualShort)) {
-                    MPVLib.setPropertyString("vf", "scale=-2:$targetQ")
-                } else {
-                    MPVLib.setPropertyString("vf", "")
+        val qParam = if (url.contains("127.0.0.1:49731")) {
+            Uri.parse(url).getQueryParameter("q").orEmpty()
+        } else {
+            ""
+        }
+        val targetQ = qParam.toIntOrNull()
+        val needsScale = targetQ != null &&
+            targetQ in 240..2160 &&
+            (actualShort == 0 || targetQ < actualShort)
+        synchronized(tgScaleLock) {
+            if (needsScale) {
+                if (tgScaleActive) {
+                    MPVLib.command(arrayOf("vf", "remove", TG_SCALE_LABEL))
                 }
+                MPVLib.command(arrayOf("vf", "add", "$TG_SCALE_LABEL:scale=-2:$targetQ"))
+                tgScaleActive = true
+            } else if (tgScaleActive) {
+                MPVLib.command(arrayOf("vf", "remove", TG_SCALE_LABEL))
+                tgScaleActive = false
             }
         }
     }
@@ -1652,17 +1923,34 @@ class PlayerActivity : BaseActivity() {
             ?: videoUrl
     }
 
+    private fun clearHttpOptionsIfApplied() {
+        if (!appliedHttpOptions) return
+        MPVLib.setOptionString("http-header-fields", "")
+        MPVLib.setOptionString("user-agent", "")
+        appliedHttpOptions = false
+    }
+
     private fun setHttpOptions(video: Video) {
-        if (viewModel.isEpisodeOnline() != true) return
+        if (viewModel.isEpisodeOnline() != true) {
+            clearHttpOptionsIfApplied()
+            return
+        }
         val source = viewModel.currentSource.value as? AnimeHttpSource
 
-        val rawHeaders = video.headers ?: source?.headers ?: return
+        val rawHeaders = video.headers ?: source?.headers
+        if (rawHeaders == null) {
+            clearHttpOptionsIfApplied()
+            return
+        }
         val headers = rawHeaders
             .toMultimap()
             .mapValues { it.value.firstOrNull() ?: "" }
             .toMutableMap()
 
-        if (headers.isEmpty()) return
+        if (headers.isEmpty()) {
+            clearHttpOptionsIfApplied()
+            return
+        }
 
         if (headers["User-Agent"].isNullOrEmpty()) {
             headers["User-Agent"] = networkHelper.defaultUserAgentProvider()
@@ -1678,6 +1966,7 @@ class PlayerActivity : BaseActivity() {
         headers["User-Agent"]?.let {
             MPVLib.setOptionString("user-agent", it)
         }
+        appliedHttpOptions = true
     }
 
     /**
@@ -1730,8 +2019,35 @@ class PlayerActivity : BaseActivity() {
     // at void eu.kanade.tachiyomi.ui.player.PlayerActivity.fileLoaded() (PlayerActivity.kt:1874)
     // at void eu.kanade.tachiyomi.ui.player.PlayerActivity.event(int) (PlayerActivity.kt:1566)
     // at void is.xyz.mpv.MPVLib.event(int) (MPVLib.java:86)
+    private fun setMpvOptions() {
+        if (player.isExiting) return
+        val video = viewModel.currentVideo.value ?: return
+        if (listOf("file", "content", "data").none { video.videoUrl.startsWith(it) }) {
+            return
+        }
+        try {
+            val rawMetadata = MPVLib.getPropertyString("metadata") ?: return
+            val metadata = Json.decodeFromString<Map<String, String>>(rawMetadata)
+            val opts = metadata[Video.MPV_ARGS_TAG]
+                ?.split(";")
+                ?.mapNotNull { entry ->
+                    val parts = entry.split("=", limit = 2)
+                    if (parts.size == 2 && parts[0].isNotBlank()) parts[0] to parts[1] else null
+                }
+                ?: return
+            opts.forEach { (option, value) ->
+                if (option in SAFE_METADATA_MPV_OPTIONS) {
+                    MPVLib.setPropertyString(option, value)
+                }
+            }
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Failed to read video metadata" }
+        }
+    }
+
     private fun fileLoaded() {
         if (player.isExiting) return
+        setMpvOptions()
         // Apply after mpv has created the subtitle tracks as well as before
         // loadfile; per-file subtitle defaults can otherwise win at this point.
         player.applySubtitlePreferences()
@@ -1741,6 +2057,13 @@ class PlayerActivity : BaseActivity() {
         setupChapters()
         ensureRealVideoTrackSelected()
         setupTracks()
+        // Reset global `start` after normal load completes so it cannot leak into later loads.
+        runCatching { MPVLib.setPropertyString("start", "0") }
+        val expectedLoadVersion = synchronized(httpServerLock) { videoLoadVersion }
+        val loadedDuration = refreshDurationFromMpv(expectedLoadVersion)
+        if (loadedDuration == null || loadedDuration < SHORT_DURATION_RECHECK_SECS) {
+            scheduleDurationRefresh(expectedLoadVersion)
+        }
         viewModel.isLoading.update { viewModel.pausedForCache.value }
         val activeVideoUrl = viewModel.currentVideo.value?.videoUrl.orEmpty()
         val isTelegramStream = viewModel.isDirectVideoMode() ||
@@ -1797,6 +2120,64 @@ class PlayerActivity : BaseActivity() {
         updateDiscordRPC(exitingPlayer = false)
     }
 
+    private fun updateDurationFromMpv(rawDuration: Double) {
+        if (!rawDuration.isFinite() || rawDuration <= 0.0) return
+        val seconds = rawDuration.toFloat()
+        if (viewModel.duration.value != seconds) {
+            viewModel.duration.update { seconds }
+        }
+    }
+
+    private fun refreshDurationFromMpv(
+        expectedLoadVersion: Long = synchronized(httpServerLock) { videoLoadVersion },
+    ): Double? {
+        if (!player.initialized || player.isExiting) return null
+        val doubleDuration = MPVLib.getPropertyDouble("duration")
+            ?.takeIf { it.isFinite() && it > 0.0 }
+        val resolved = doubleDuration
+            ?: MPVLib.getPropertyInt("duration")?.takeIf { it > 0 }?.toDouble()
+        if (resolved != null) {
+            synchronized(videoLoadLock) {
+                val stillCurrent = synchronized(httpServerLock) {
+                    !isDestroyed && !player.isExiting && videoLoadVersion == expectedLoadVersion
+                }
+                if (!stillCurrent) return null
+                updateDurationFromMpv(resolved)
+            }
+        }
+        return resolved
+    }
+
+    private fun scheduleDurationRefresh(
+        expectedLoadVersion: Long = synchronized(httpServerLock) { videoLoadVersion },
+    ) {
+        val stillCurrentBeforeLaunch = synchronized(httpServerLock) {
+            !isDestroyed && !player.isExiting && videoLoadVersion == expectedLoadVersion
+        }
+        if (!stillCurrentBeforeLaunch) return
+        val newJob = lifecycleScope.launchIO {
+            var tries = 0
+            while (tries < DURATION_POLL_ATTEMPTS && !player.isExiting) {
+                val stillCurrent = synchronized(httpServerLock) {
+                    !isDestroyed && !player.isExiting && videoLoadVersion == expectedLoadVersion
+                }
+                if (!stillCurrent) break
+                val current = refreshDurationFromMpv(expectedLoadVersion)
+                if (current != null && current >= SHORT_DURATION_RECHECK_SECS) break
+                delay(DURATION_POLL_DELAY_MS)
+                tries++
+            }
+        }
+        val jobToCancel = synchronized(httpServerLock) {
+            if (isDestroyed || player.isExiting || videoLoadVersion != expectedLoadVersion) {
+                newJob
+            } else {
+                durationPollJob.getAndSet(newJob)
+            }
+        }
+        jobToCancel?.cancel()
+    }
+
     @Suppress("CyclomaticComplexMethod")
     private fun ensureRealVideoTrackSelected() {
         val count = MPVLib.getPropertyInt("track-list/count") ?: 0
@@ -1830,7 +2211,7 @@ class PlayerActivity : BaseActivity() {
     private fun setupTracks() {
         if (player.isExiting) return
         viewModel.isLoadingTracks.update { _ -> false }
-        viewModel.loadTracks()
+        viewModel.loadTracks(synchronized(httpServerLock) { currentHttpServerVideo })
     }
 
     private fun setupChapters() {

@@ -74,6 +74,7 @@ fun SeekbarWithTimers(
     modifier: Modifier = Modifier,
 ) {
     val clickEvent = LocalPlayerButtonsClickEvent.current
+    val safeDuration = duration.takeIf { it.isFinite() && it > 0f } ?: 0f
     Row(
         modifier = modifier.height(48.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -89,14 +90,14 @@ fun SeekbarWithTimers(
             modifier = Modifier.width(92.dp),
         )
         Seeker(
-            value = position.coerceIn(0f, duration),
-            range = 0f..duration,
+            value = if (safeDuration > 0f) position.coerceIn(0f, safeDuration) else 0f,
+            range = 0f..safeDuration,
             onValueChange = onValueChange,
             onValueChangeFinished = onValueChangeFinished,
             readAheadValue = readAheadValue,
-            segments = remember(chapters, duration) {
+            segments = remember(chapters, safeDuration) {
                 chapters
-                    .filter { it.start in 0f..duration }
+                    .filter { it.start in 0f..safeDuration }
                     .let {
                         // add an extra segment at 0 if it doesn't exist.
                         if (it.isNotEmpty() && it[0].start != 0f) {
@@ -115,8 +116,12 @@ fun SeekbarWithTimers(
             ),
         )
         VideoTimer(
-            value = if (timersInverted.second) position - duration else duration,
-            isInverted = timersInverted.second,
+            value = when {
+                safeDuration <= 0f -> 0f
+                timersInverted.second -> (position - safeDuration).coerceAtMost(0f)
+                else -> safeDuration
+            },
+            isInverted = timersInverted.second && safeDuration > 0f,
             onClick = {
                 clickEvent()
                 durationTimerOnCLick()

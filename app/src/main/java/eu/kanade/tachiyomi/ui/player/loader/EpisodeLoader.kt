@@ -7,6 +7,8 @@ import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.toHosterList
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import exh.source.DelegatedHttpSource
+import exh.source.EnhancedHttpSource
 import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.ui.player.controls.components.sheets.HosterState
@@ -44,7 +46,7 @@ class EpisodeLoader {
             val isDownloaded = isDownload(episode, anime)
             return when {
                 isDownloaded -> getHostersOnDownloaded(episode, anime, source)
-                source is AnimeHttpSource -> getHostersOnHttp(episode, source)
+                source is AnimeHttpSource -> getHostersOnHttp(anime, episode, source)
                 else -> error("source not supported")
             }
         }
@@ -67,7 +69,16 @@ class EpisodeLoader {
         }
 
         private fun checkHasHosters(source: AnimeHttpSource): Boolean {
-            var current: Class<in AnimeHttpSource> = source.javaClass
+            var target: AnimeHttpSource = source
+            val visited = HashSet<AnimeHttpSource>()
+            while (visited.add(target)) {
+                target = when (target) {
+                    is EnhancedHttpSource -> target.source()
+                    is DelegatedHttpSource -> target.delegate
+                    else -> break
+                }
+            }
+            var current: Class<in AnimeHttpSource> = target.javaClass
             while (true) {
                 if (current == ParsedAnimeHttpSource::class.java ||
                     current == AnimeHttpSource::class.java ||
@@ -92,10 +103,10 @@ class EpisodeLoader {
          * @param episode the episode being parsed.
          * @param source the online source of the episode.
          */
-        private suspend fun getHostersOnHttp(episode: Episode, source: AnimeHttpSource): List<Hoster> {
+        private suspend fun getHostersOnHttp(anime: Anime, episode: Episode, source: AnimeHttpSource): List<Hoster> {
             // TODO(1.6): Remove else block when dropping support for ext lib <1.6
             return if (checkHasHosters(source)) {
-                source.getHosterList(episode.toSEpisode())
+                source.getHosterList(anime.toSAnime(), episode.toSEpisode())
                     .let { source.run { it.sortHosters() } }
             } else {
                 source.getVideoList(episode.toSEpisode())

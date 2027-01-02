@@ -3,7 +3,9 @@ package eu.kanade.tachiyomi.animesource.online
 import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import android.graphics.BitmapFactory
 import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.HttpServer
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -11,24 +13,31 @@ import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.ProgressListener
 import eu.kanade.tachiyomi.network.asObservableSuccess
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.newCachelessCallWithProgress
 import exh.pref.DelegateSourcePreferences
 import exh.source.DelegatedHttpSource
 import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import rx.Observable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import tachiyomi.core.common.util.lang.awaitSingle
 import android.graphics.Bitmap
 import eu.kanade.tachiyomi.animesource.model.ThumbnailInfo
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
+import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.URISyntaxException
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.WeakHashMap
 
 /**
  * A simple implementation for sources from a website.
@@ -44,6 +53,13 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * Base url of the website without the trailing slash, like: http://mysite.com
      */
     abstract val baseUrl: String
+
+    /**
+     * Returns the home page URL for the source. Defaults to [baseUrl].
+     *
+     * @since extensions-lib 17
+     */
+    open fun getHomeUrl(): String = baseUrl
 
     /**
      * Version id used to generate the source id. If the site completely changes and urls are
@@ -354,6 +370,39 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     protected abstract fun episodeVideoParse(response: Response): SEpisode
 
     /**
+     * Get all the available seasons for an anime.
+     *
+     * @since extensions-lib 16
+     * @param anime the anime to look for seasons.
+     * @return the seasons for the anime.
+     */
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> {
+        return client.newCall(seasonListRequest(anime))
+            .awaitSuccess()
+            .let { response ->
+                seasonListParse(response)
+            }
+    }
+
+    /**
+     * Returns the request for updating the season list.
+     *
+     * @since extensions-lib 16
+     */
+    protected open fun seasonListRequest(anime: SAnime): Request {
+        return GET(baseUrl + anime.url, headers)
+    }
+
+    /**
+     * Parses the response from the site and returns a list of seasons.
+     * Kept open so older extensions and internal sources remain compatible.
+     *
+     * @since extensions-lib 16
+     */
+    protected open fun seasonListParse(response: Response): List<SAnime> =
+        throw UnsupportedOperationException()
+
+    /**
      * Get the list of hoster for an episode. The first hoster in the list should
      * be the preferred hoster.
      *
@@ -442,6 +491,16 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      */
     open suspend fun resolveVideo(video: Video): Video? {
         return video
+    }
+
+    /**
+     * Enable the use of a local http server for this extension.
+     * Return an instance of [HttpServer]; the app manages starting and stopping it.
+     *
+     * @since extensions-lib 17
+     */
+    open fun createHttpServer(): HttpServer? {
+        return null
     }
 
     /**
@@ -556,8 +615,64 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         return null
     }
 
+    /**
+     * Fetch and decode an image tile used by seek thumbnail preview.
+     *
+     * @since extensions-lib 17
+     */
     open suspend fun getImageTile(url: String): Bitmap? {
-        return null
+        currentCoroutineContext().ensureActive()
+        val maxBytes = 10 * 1024 * 1024
+        val maxDimension = 4096
+        val tileHeaders = run {
+            val targetUrl = url.toHttpUrlOrNull()
+            val originUrl = baseUrl.toHttpUrlOrNull()
+            val isSameOrigin = targetUrl != null && originUrl != null &&
+                targetUrl.scheme.equals(originUrl.scheme, ignoreCase = true) &&
+                targetUrl.host.equals(originUrl.host, ignoreCase = true) &&
+                targetUrl.port == originUrl.port
+            if (isSameOrigin) headers else Headers.Builder().build()
+        }
+        val bytes = client.newCall(GET(url, tileHeaders)).await().use { response ->
+            currentCoroutineContext().ensureActive()
+            if (!response.isSuccessful) return@use null
+            val declaredLength = response.body.contentLength()
+            if (declaredLength > maxBytes) return@use null
+            response.body.byteStream().use { input ->
+                val buffer = ByteArray(8192)
+                val out = ByteArrayOutputStream()
+                var total = 0
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    total += read
+                    if (total > maxBytes) return@use null
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+        } ?: return null
+        currentCoroutineContext().ensureActive()
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while (
+            bounds.outWidth / sampleSize > maxDimension ||
+            bounds.outHeight / sampleSize > maxDimension
+        ) {
+            sampleSize *= 2
+        }
+        val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
+        if (bitmap != null && sampleSize > 1) {
+            val scaleX = bitmap.width.toFloat() / bounds.outWidth.toFloat()
+            val scaleY = bitmap.height.toFloat() / bounds.outHeight.toFloat()
+            recordImageTileScale(bitmap, scaleX, scaleY)
+        }
+        currentCoroutineContext().ensureActive()
+        return bitmap
     }
 
     /**
@@ -582,11 +697,11 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     ): Long {
         val headers = Headers.Builder().addAll(video.headers ?: headers).add("Range", "bytes=0-1").build()
         val request = GET(video.videoUrl!!, headers)
-        val response = client.newCall(request).execute()
-        // parse the response headers to get the size of the video, in particular the content-range header
-        val contentRange = response.header("Content-Range")
+        val contentRange = client.newCall(request).execute().use { response ->
+            response.header("Content-Range")
+        }
         if (contentRange != null) {
-            return contentRange.split("/")[1].toLong()
+            contentRange.split("/").getOrNull(1)?.toLongOrNull()?.let { return it }
         }
         if (tries > 0) {
             return getVideoSize(video, tries - 1)
@@ -745,4 +860,16 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         this.delegate = delegate
     }
     // EXH <--
+
+    companion object {
+        private val tileScales = Collections.synchronizedMap(WeakHashMap<Bitmap, Pair<Float, Float>>())
+
+        private fun recordImageTileScale(bitmap: Bitmap, scaleX: Float, scaleY: Float) {
+            tileScales[bitmap] = scaleX to scaleY
+        }
+
+        fun getImageTileScale(bitmap: Bitmap): Pair<Float, Float> {
+            return tileScales[bitmap] ?: (1f to 1f)
+        }
+    }
 }
